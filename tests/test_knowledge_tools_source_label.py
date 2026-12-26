@@ -8,7 +8,14 @@ from app import config
 from app.tools import knowledge_tools
 
 
-def _hit(source_path: str, *, text: str = "茶叶蛋做法", chunk_id: str = "c1", content_type: str = "text", image_path: str = ""):
+def _hit(
+    source_path: str,
+    *,
+    text: str = "茶叶蛋做法",
+    chunk_id: str = "c1",
+    content_type: str = "text",
+    image_path: str = "",
+):
     return {
         "id": chunk_id,
         "entity": {
