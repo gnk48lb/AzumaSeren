@@ -519,10 +519,11 @@ def test_c4_path_normalization():
             ):
                 assert _data_file(bad) == "", f"应当拒绝 {bad!r}"
 
-            # ② _build_context：带反斜杠的假命中 -> 读得到完整小作文，meta_str 与 image_paths 内容原样
+            # ② _build_context：带反斜杠的假命中 -> 读得到完整小作文，展示标签只留文件名，image_paths 内部路径保持原样
             docs, images = _build_context([(0.9, entity("source\\essay.md", "images\\pic.png"))])
             assert len(docs) == 1 and "ESSAY_MARK_C4" in docs[0] and "chunk-text" not in docs[0], docs
-            assert docs[0].startswith("[source\\essay.md] (c1): "), docs[0]
+            assert docs[0].startswith("[来源：essay.md] (c1): "), docs[0]
+            assert "\\" not in docs[0] and "source/" not in docs[0], docs[0]
             assert images == ["images\\pic.png"]
             # 越界 / 绝对路径的 source_path：不读，保留命中里自带的片段
             for bad in ("..\\outside.md", outside_md, "/etc/passwd"):

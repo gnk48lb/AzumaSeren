@@ -44,6 +44,16 @@ def _data_file(rel: str) -> str:
     return full
 
 
+def _source_label(source_path: object) -> str:
+    """把知识库元数据里的 source_path 转成仅用于展示出处的文件名（先统一斜杠再取末段）。"""
+    if not isinstance(source_path, str):
+        return ""
+    norm = source_path.replace("\\", "/").strip().rstrip("/")
+    if not norm:
+        return ""
+    return norm.rsplit("/", 1)[-1].strip()
+
+
 def _build_context(best_hits) -> tuple[list[str], list[str]]:
     context_docs = []
     image_paths = []
@@ -78,7 +88,8 @@ def _build_context(best_hits) -> tuple[list[str], list[str]]:
             if image_path not in image_paths:
                 image_paths.append(image_path)
 
-        meta_str = f"[{source_path}] " if source_path else ""
+        source_label = _source_label(source_path)
+        meta_str = f"[来源：{source_label}] " if source_label else ""
         meta_str += f"({chunk_id}): " if chunk_id else ""
         context_docs.append(f"{meta_str}{text}")
 
@@ -103,7 +114,7 @@ def is_below_threshold(best_hits: list, min_score: float) -> bool:
 
 @tool
 def rag(query: str):
-    """检索本地知识库（Milvus）。库内只有三类资料：①《英魂之刃》——火神战姬、范海辛两个英雄的属性成长与技能介绍，以及 2月6日（15.3）、3月20日（15.9）、4月3日（15.11）、4月17日（V16.0）四份平衡调整公告；② 五道家常菜谱——煎饺、茶叶蛋、腊肉蛋炒饭、炸薯条、西红柿炒鸡蛋；③ 少量聊天图片的文字描述。历史、科学、地理、其他游戏、其他菜系都不在库内，问这些不要调用本工具。公告只有日期和版本号、没有年份。每次委派最多只能调用本工具 1 次：把要问的多个方面合并进一个 query（如"火神战姬 Q技能 W技能 力量智力敏捷成长"），不要拆成多次查询。"""
+    """检索本地知识库（Milvus）。库内只有三类资料：①《英魂之刃》——火神战姬、范海辛两个英雄的属性成长与技能介绍，以及 2月6日（15.3）、3月20日（15.9）、4月3日（15.11）、4月17日（V16.0）四份平衡调整公告；② 五道家常菜谱——煎饺、茶叶蛋、腊肉蛋炒饭、炸薯条、西红柿炒鸡蛋；③ 少量聊天图片的文字描述。历史、科学、地理、其他游戏、其他菜系都不在库内，问这些不要调用本工具。公告只有日期和版本号、没有年份。每次委派最多只能调用本工具 1 次：把要问的多个方面合并进一个 query（如"火神战姬 Q技能 W技能 力量智力敏捷成长"），不要拆成多次查询。来源文件名只用于说明出处，正文已在结果里；它不是可以用 read_file 打开的路径。"""
     logger.debug(f"[Tool Call: rag] Original Query: {query}")
 
     try:
