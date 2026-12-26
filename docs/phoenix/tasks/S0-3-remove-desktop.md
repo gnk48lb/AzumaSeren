@@ -1,12 +1,19 @@
 # S0-3 删除 desktop / owner 本机路径
 
-仓库 `gnk48lb/AzumaSeren`，前置：S0-2 已合入。开工前读 `AGENTS.md`、`docs/phoenix-contract.md` §0、§19。
+仓库 `gnk48lb/AzumaSeren`，前置：S0-2 已合入（`57dc162`）。开工前读 `AGENTS.md`、`docs/phoenix-contract.md` §0、§19。
 
 **本卡要求先交实施计划**：列出要删和要改的文件、要删改的测试及等价断言、验证步骤。计划贴给用户转架构师确认后再动代码。
 
 ## 目标
 
 仓库只剩 cloud 形态。对 cloud 下的 QQ、Web 用户，行为完全不变。这是一次删除，不做顺手重构。
+
+## 顺手收尾（单独一个提交，与删除分开）
+
+`app/runtime/trace_recorder.py` 的 `_is_error_content`：
+- 只有 `error` 值非空（不是 `None`、`""`、`False`）才算出错；
+- 删掉 `ast.literal_eval` 回退（真实工具返回字典时内容是 JSON 字符串）；
+- 测试里的 `dict_err` 用例换成 `{"result": 1, "error": null}` 应判为 `success`。
 
 ## 删除清单（以实际引用为准，删前逐个 grep）
 
@@ -32,7 +39,7 @@
 
 ## 测试
 
-- `tests/conftest.py` 目前把 `DEPLOY_MODE` 钉为 `desktop`，改为 cloud。架构师试跑过：只改这一行，共享道有 9 个失败加 17 个错误，集中在编排图、cloud 模式的 desktop 回归、Modal 拒绝 owner、交付工具；隔离道全过。可据此估算工作量。
+- `tests/conftest.py` 目前把 `DEPLOY_MODE` 钉为 `desktop`，改为 cloud。架构师在 `57dc162` 上试跑过：只改这一行，共享道 11 个失败加 17 个错误（`smoke_orchestrator` 17 个错误；`smoke_cloud_mode` 6、`smoke_modal` 4、`smoke_delivery_tools` 1 个失败），隔离道全过。可据此估算工作量。
 - 只测 owner 本机能力的用例删除；测到云端共用逻辑的用例改写保留。特别留意 `smoke_sandbox.py` 里是否有测数据类的用例。
 - 每删一条结构或权限断言，写明由哪条云端断言覆盖；没有覆盖就补。
 - 同步 `tests/_lanes.py` 的 `EXPECTED_CASES` 并注明原因。
