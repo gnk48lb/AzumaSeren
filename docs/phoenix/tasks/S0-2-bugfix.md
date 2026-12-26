@@ -1,7 +1,12 @@
 # S0-2 四个小 bug
 
-仓库 `gnk48lb/AzumaSeren`，前置：S0-1 已合入。开工前读 `AGENTS.md`、`docs/phoenix-contract.md` §19，缺陷线索见 `docs/phoenix/baseline.md`。
+仓库 `gnk48lb/AzumaSeren`，前置：S0-1 已合入（`ad2ebd8`）。开工前读 `AGENTS.md`、`docs/phoenix-contract.md` §19，缺陷线索见 `docs/phoenix/baseline.md`。
 本卡即已确认的计划，可直接实施。每个 bug 一个提交，各带一条能在改动前失败的测试。
+
+## 开工前顺手清理（单独一个提交）
+
+- `git rm phoenix-docs.zip`（交付包误提交到了仓库根目录）。
+- `tests/_fake_modal.py` 顶部注释里的 `modal 1.6.4` 改成 `1.7.0`。
 
 ## A. 知识库来源被当成可读文件
 
@@ -38,4 +43,4 @@
 
 ## 验收与汇报
 
-全量检查全绿。汇报 commit hash、检查数字、偏差、遗留问题。
+全量检查全绿（Windows 本机的已知失败见契约 §19，除此之外不得有失败）。汇报 commit hash、检查数字、偏差、遗留问题。

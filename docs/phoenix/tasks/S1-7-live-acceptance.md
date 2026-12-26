@@ -5,7 +5,7 @@
 ## 准备
 
 1. 在 QQ 开放平台建独立测试机器人（新 AppID / Secret）。
-2. 测试环境单独一份 `.env`：测试机器人凭据、独立的 `storage/` 目录；Modal 账号可沿用。
+2. 测试环境单独一份 `.env`：测试机器人凭据、独立的 `storage/` 目录；Modal 账号可沿用。跑在 Linux 或 WSL2 上：Windows 原生环境下 `milvus-lite` 写入会报错，长期记忆和知识库用例测不准。
 3. openid 按 AppID 区分，启动后用 `/whoami` 取测试机器人下的 openid，填进 `OWNER_USER_IDS`。
 4. 在 QQ 里打开“允许主动发送消息”。
 

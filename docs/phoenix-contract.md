@@ -1,6 +1,7 @@
-# Phoenix-Muse 全局接口契约 v1
+# Phoenix-Muse 全局接口契约 v1.1
 
-> 日期：2026-12-26。代码基线：`AzumaSeren@8cdfa70`。
+> 日期：2026-12-26（v1.1）。起始代码基线：`AzumaSeren@8cdfa70`。
+> v1.1：§19 补充 Windows 本机已知失败。
 > 地位：重构期间唯一的接口基线。与方向稿、补充说明、Muse 参考冲突时，以本文为准；任务卡与本文冲突时也以本文为准，并停下汇报。
 > 修改权：coding agent 不改本文。必须偏离时写进完成汇报的“偏差”一节，由架构师修订。
 
@@ -347,6 +348,7 @@ class DeliveryAdapter(Protocol):
 - 提示词哈希基线只能有意识地更新并加注释。
 - 提交前：`ruff check`、`ruff format --check`、`mypy`、`run_tests.py --check-collection`、`run_tests.py` 全绿。
 - 一张卡一个或几个聚焦的提交；只 commit 不 push（仓库 `AGENTS.md` 约定）。
+- Windows 本机有 15 条已知失败：`smoke_knowledge.py` 5 条、`smoke_memory.py` 10 条（`milvus-lite` 3.0 在 Windows 上报 `WinError 183`）。此外的失败必须处理；是否全绿以 push 后的 Linux CI 为准。
 
 ## 20. 后续步骤（未冻结）
 
