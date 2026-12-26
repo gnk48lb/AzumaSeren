@@ -133,9 +133,11 @@ class Trace:
         self.outcome = str(self.end.get("outcome") or ("ok" if self.has_end else "incomplete"))
         self.dur = self.end.get("dur")
         self.reply_text = str(self.end.get("reply_text") or "")
-        self.unended: list[dict[str, Any]] = list(self.end.get("unended") or [])
+        self.unended: list[dict[str, Any]] = [
+            u for u in (self.end.get("unended") or []) if u.get("agent") != "MemoryExtractor"
+        ]
 
-        self.llm_count = sum(1 for e in events if e.get("event") == "llm_start")
+        self.llm_count = sum(1 for e in events if e.get("event") == "llm_start" and e.get("agent") != "MemoryExtractor")
         self.tool_count = sum(1 for e in events if e.get("event") == "tool_start")
         self.started_call_ids = {str(e.get("tool_call_id") or "") for e in events if e.get("event") == "tool_start"}
         self.started_call_ids.discard("")

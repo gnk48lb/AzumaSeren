@@ -475,3 +475,64 @@ def test_nonzero_exit_shows_exit_code_without_error_flag(tv, tmp_path, capsys):
     assert code == 0
     assert "status=`nonzero_exit`" in out
     assert "exit_code=`2`" in out
+
+
+def test_legacy_memory_extractor_ignored_in_unended_and_llm_count(tv, tmp_path, capsys):
+    base = tmp_path / "traces"
+    _write_trace(
+        base,
+        "2026-12-23",
+        "140000-mem001.jsonl",
+        [
+            {
+                "event": "turn_start",
+                "time": "2026-12-23 14:00:00.000",
+                "turn": "mem001",
+                "sid": "66666666bbbb",
+                "uid": "owner",
+                "channel": "chat",
+                "user_text": "我喜欢喝茶",
+            },
+            {
+                "event": "llm_start",
+                "time": "2026-12-23 14:00:00.100",
+                "run_id": "r-sup",
+                "ns": "model:1",
+                "agent": "主管",
+                "model": "sup-m",
+                "new_messages": [],
+            },
+            {
+                "event": "llm_start",
+                "time": "2026-12-23 14:00:00.200",
+                "run_id": "r-mem",
+                "ns": "",
+                "agent": "MemoryExtractor",
+                "model": "ext-m",
+                "new_messages": [],
+            },
+            {
+                "event": "turn_end",
+                "time": "2026-12-23 14:00:00.300",
+                "turn": "mem001",
+                "sid": "66666666bbbb",
+                "outcome": "ok",
+                "awaiting_approval": False,
+                "dur": 0.3,
+                "reply_text": "好呀",
+                "unended": [
+                    {"kind": "llm", "run_id": "r-mem", "name": "ext-m", "agent": "MemoryExtractor", "elapsed": 0.1},
+                ],
+            },
+        ],
+    )
+    tr = tv.load_trace(base / "2026-12-23" / "140000-mem001.jsonl")
+    assert tr.unended == []
+    assert tr.has_unended is False
+    assert "未结束" not in tr.flags
+    assert tr.llm_count == 1
+    code, out, _ = _run(tv, capsys, "--dir", str(base), "show", "mem001")
+    assert code == 0
+    assert "模型：1 次" in out
+    assert "### 未结束的调用" not in out
+    assert "**[未结束]**" not in out

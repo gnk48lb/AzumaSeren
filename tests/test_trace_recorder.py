@@ -12,6 +12,7 @@
   9  prune_traces：按保留天数与总量上限从最旧目录删起，永不删当天；日期切换时触发清理；异常被吞
   10 channel 归一（chat / web / scheduled）、end_turn 幂等、MemoryExtractor 归属、cfg["metadata"] 未被改动
   11 tool_end 状态判定：status="error"、dict/JSON 顶层 error 键、"Error:" 前缀、artifact.exit_code 非 0（nonzero_exit）与 0
+  12 慢速假记忆提取器不继承本回合轨迹上下文（unended 与事件里均无 MemoryExtractor）
 """
 
 import asyncio
@@ -560,3 +561,57 @@ def test_tool_end_classifies_error_and_nonzero_exit(trace_env):
     assert by_name["err_and_nonzero"]["exit_code"] == 1
     assert by_name["plain_ok"]["status"] == "success"
     assert "exit_code" not in by_name["plain_ok"]
+
+
+async def test_slow_memory_extractor_does_not_leak_into_turn_trace(trace_env, tmp_path, monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    seen_fields: list[logctx.LogFields] = []
+
+    async def _slow_extract(text: str, *, user_id: str) -> None:
+        seen_fields.append(logctx.current_fields())
+        entered.set()
+        handler = trace_recorder.TraceCallbackHandler()
+        rid = uuid.uuid4()
+        handler.on_chat_model_start(
+            {"kwargs": {"model": "ext-model"}},
+            [[SystemMessage(content="你是个人隐私与偏好提取官")]],
+            run_id=rid,
+            metadata={},
+        )
+        await release.wait()
+        handler.on_llm_end(ChatResult(generations=[ChatGeneration(message=AIMessage(content="{}"))]), run_id=rid)
+
+    monkeypatch.setattr(injector, "build_initial_messages", lambda q, *a, **k: [HumanMessage(content=q)])
+    monkeypatch.setattr(extractor, "extract_and_store_memory", _slow_extract)
+
+    saver = await checkpointer.open_checkpointer(str(tmp_path / "cp_mem.db"))
+    store = SessionStore(str(tmp_path / "sess_mem.db"))
+    session_store.set_store(store)
+    sid = store.get_active_session_id(user_id="owner")
+    agent = create_deep_agent(
+        model=_ScriptedModel(script=[AIMessage(content="记下了")]),
+        checkpointer=saver,
+        subagents=[],
+    )
+    try:
+        with logctx.log_scope(session_id=sid, user_id="owner", turn="m00001"):
+            cfg = chat_state._run_config(sid, "owner")
+            cli_logger.log_turn_start("我喜欢冰美式", channel="chat")
+            seq = store.emit_event(sid, "user_message", {"text": "我喜欢冰美式", "has_image": False})
+            ev_obj = next(e for e in store.get_events(sid) if e.seq == seq)
+            await chat_round._run_user_message(sid, "owner", ev_obj, agent, cfg, time.perf_counter())
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        release.set()
+        if chat_state._background_tasks:
+            await asyncio.gather(*list(chat_state._background_tasks), return_exceptions=True)
+    finally:
+        await checkpointer.close_checkpointer(saver)
+        session_store.close_store()
+
+    assert seen_fields == [logctx.LogFields(session_id=None, user_id="owner", turn=None)]
+    (trace_file,) = _read_traces(trace_env)
+    events = _load_events(trace_file)
+    end_ev = next(e for e in events if e["event"] == "turn_end")
+    assert end_ev["unended"] == []
+    assert all(e.get("agent") != "MemoryExtractor" for e in events)

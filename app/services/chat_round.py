@@ -1,6 +1,7 @@
 """wake 与一轮对话的执行 (所在层: L5)"""
 
 import asyncio
+import contextvars
 import logging
 import re
 import time
@@ -32,6 +33,7 @@ from app.services.chat_state import (
     _steering_active,
 )
 from app.services.chat_types import ChatReply, OutgoingFile
+from app.utils import logctx
 from app.utils.context import RequestContext, reset_request_context, set_request_context
 from app.utils.identity import (
     OWNER_USER_ID,
@@ -558,6 +560,12 @@ def _final_text_of(state_msgs) -> str:
     return ""
 
 
+async def _run_memory_extract(memory_text: str, user_id: str) -> None:
+    """在独立空上下文里跑后台记忆提取：只绑定日志用的 user_id，避免继承回合 turn id 串进轨迹。"""
+    with logctx.log_scope(user_id=user_id):
+        await extractor.extract_and_store_memory(memory_text, user_id=user_id)
+
+
 async def _finalize_round(
     session_id: str,
     user_id: str,
@@ -628,7 +636,10 @@ async def _finalize_round(
 
     try:
         if memory_text:
-            mem_task = asyncio.create_task(extractor.extract_and_store_memory(memory_text, user_id=user_id))
+            mem_task = asyncio.create_task(
+                _run_memory_extract(memory_text, user_id),
+                context=contextvars.Context(),
+            )
             _background_tasks.add(mem_task)
             mem_task.add_done_callback(_background_tasks.discard)
     except Exception as bg_err:
