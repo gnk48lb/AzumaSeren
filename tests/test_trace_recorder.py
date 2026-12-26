@@ -11,6 +11,7 @@
   8  APP_TRACE=0 时不创建文件
   9  prune_traces：按保留天数与总量上限从最旧目录删起，永不删当天；日期切换时触发清理；异常被吞
   10 channel 归一（chat / web / scheduled）、end_turn 幂等、MemoryExtractor 归属、cfg["metadata"] 未被改动
+  11 tool_end 状态判定：status="error"、dict/JSON 顶层 error 键、"Error:" 前缀、artifact.exit_code 非 0（nonzero_exit）与 0
 """
 
 import asyncio
@@ -28,6 +29,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
+from langgraph.types import Command
 
 from app import config
 from app.agents import budget
@@ -491,3 +493,70 @@ def test_end_turn_is_idempotent_and_memory_extractor_attributed(trace_env):
     turn_ends = [e for e in events if e["event"] == "turn_end"]
     assert len(turn_ends) == 1
     assert turn_ends[0]["outcome"] == "ok" and turn_ends[0]["reply_text"] == "done"
+
+
+def test_tool_end_classifies_error_and_nonzero_exit(trace_env):
+    handler = trace_recorder.TraceCallbackHandler()
+    cases = [
+        ("status_err", ToolMessage(content="ok text", tool_call_id="c1", status="error")),
+        ("raw_dict_err", {"error": "boom"}),
+        ("dict_err", ToolMessage(content={"error": "boom"}, tool_call_id="c2", status="success")),
+        ("json_err", ToolMessage(content='{"error": "bad param", "code": 400}', tool_call_id="c3", status="success")),
+        ("prefix_err", ToolMessage(content="Error: file not found", tool_call_id="c4", status="success")),
+        (
+            "cmd_err",
+            Command(update={"messages": [ToolMessage(content='{"error": "nested"}', tool_call_id="c5")]}),
+        ),
+        (
+            "exec_nonzero",
+            ToolMessage(
+                content="Traceback...",
+                tool_call_id="c6",
+                status="success",
+                artifact={"exit_code": 2, "truncated": False},
+            ),
+        ),
+        (
+            "exec_zero",
+            ToolMessage(
+                content="hello",
+                tool_call_id="c7",
+                status="success",
+                artifact={"exit_code": 0, "truncated": False},
+            ),
+        ),
+        (
+            "err_and_nonzero",
+            ToolMessage(
+                content="Error: failed",
+                tool_call_id="c8",
+                status="error",
+                artifact={"exit_code": 1},
+            ),
+        ),
+        ("plain_ok", ToolMessage(content='{"result": "not an error"}', tool_call_id="c9", status="success")),
+    ]
+    with logctx.log_scope(session_id="sid-status", user_id="owner", turn="st0001"):
+        trace_recorder.start_turn("测试工具状态")
+        for name, output in cases:
+            rid = uuid.uuid4()
+            handler.on_tool_start({"name": name}, "", run_id=rid, inputs={}, tool_call_id=name)
+            handler.on_tool_end(output, run_id=rid)
+        trace_recorder.end_turn(reply_text="done", outcome="ok", elapsed=0.1)
+
+    (trace_file,) = _read_traces(trace_env)
+    by_name = {e["name"]: e for e in _load_events(trace_file) if e["event"] == "tool_end"}
+    assert by_name["status_err"]["status"] == "error"
+    assert by_name["raw_dict_err"]["status"] == "error"
+    assert by_name["dict_err"]["status"] == "error"
+    assert by_name["json_err"]["status"] == "error"
+    assert by_name["prefix_err"]["status"] == "error"
+    assert by_name["cmd_err"]["status"] == "error"
+    assert by_name["exec_nonzero"]["status"] == "nonzero_exit"
+    assert by_name["exec_nonzero"]["exit_code"] == 2
+    assert by_name["exec_zero"]["status"] == "success"
+    assert by_name["exec_zero"]["exit_code"] == 0
+    assert by_name["err_and_nonzero"]["status"] == "error"
+    assert by_name["err_and_nonzero"]["exit_code"] == 1
+    assert by_name["plain_ok"]["status"] == "success"
+    assert "exit_code" not in by_name["plain_ok"]

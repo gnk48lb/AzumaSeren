@@ -553,8 +553,9 @@ def render_trace_markdown(trace: Trace, *, full: bool = False) -> str:
                 status = str(e.get("status") or "success")
                 dur = e.get("dur")
                 dur_part = f" · {float(dur):.2f}s" if isinstance(dur, (int, float)) else ""
+                exit_part = f" exit_code=`{e['exit_code']}`" if e.get("exit_code") is not None else ""
                 lines.append(
-                    f"{pad}- `[{ts_short}]` **{agent}** 工具结束 `{name}` (id=`{cid}`) status=`{status}`{dur_part}"
+                    f"{pad}- `[{ts_short}]` **{agent}** 工具结束 `{name}` (id=`{cid}`) status=`{status}`{exit_part}{dur_part}"
                 )
                 res_str = _clip_chars(_content_text(e.get("result", "")), _DEFAULT_BLOCK_CHARS, full=full)
                 lines.append(f"{sub}- 结果：{res_str}")

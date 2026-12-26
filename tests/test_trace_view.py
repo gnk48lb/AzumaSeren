@@ -414,3 +414,64 @@ def test_cancelled_error_is_not_flagged_as_error(tv, tmp_path, capsys):
     lines = {line.split()[2]: line for line in out.splitlines()[1:]}
     assert "出错" not in lines["stop01"]
     assert "出错" in lines["err001"]
+
+
+def test_nonzero_exit_shows_exit_code_without_error_flag(tv, tmp_path, capsys):
+    base = tmp_path / "traces"
+    _write_trace(
+        base,
+        "2026-12-23",
+        "130000-nz0001.jsonl",
+        [
+            {
+                "event": "turn_start",
+                "time": "2026-12-23 13:00:00.000",
+                "turn": "nz0001",
+                "sid": "55555555aaaa",
+                "uid": "owner",
+                "channel": "web",
+                "user_text": "跑脚本",
+            },
+            {
+                "event": "tool_start",
+                "time": "2026-12-23 13:00:00.100",
+                "run_id": "r-exec",
+                "ns": "tools:1",
+                "agent": "CodeAgent#1",
+                "name": "execute",
+                "tool_call_id": "ex1",
+                "args": {"command": "python a.py"},
+            },
+            {
+                "event": "tool_end",
+                "time": "2026-12-23 13:00:00.300",
+                "run_id": "r-exec",
+                "ns": "tools:1",
+                "agent": "CodeAgent#1",
+                "name": "execute",
+                "tool_call_id": "ex1",
+                "status": "nonzero_exit",
+                "exit_code": 2,
+                "result": "syntax error",
+                "dur": 0.2,
+            },
+            {
+                "event": "turn_end",
+                "time": "2026-12-23 13:00:00.400",
+                "turn": "nz0001",
+                "sid": "55555555aaaa",
+                "outcome": "ok",
+                "awaiting_approval": False,
+                "dur": 0.4,
+                "reply_text": "已修复",
+                "unended": [],
+            },
+        ],
+    )
+    tr = tv.load_trace(base / "2026-12-23" / "130000-nz0001.jsonl")
+    assert tr.has_error is False
+    assert "出错" not in tr.flags
+    code, out, _ = _run(tv, capsys, "--dir", str(base), "show", "nz0001")
+    assert code == 0
+    assert "status=`nonzero_exit`" in out
+    assert "exit_code=`2`" in out

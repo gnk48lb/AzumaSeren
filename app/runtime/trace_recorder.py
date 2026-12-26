@@ -9,6 +9,7 @@
 - 任何异常都不会影响回合，只在第一次出错时 WARNING 一行。
 """
 
+import ast
 import contextvars
 import hashlib
 import json
@@ -251,19 +252,61 @@ def _extract_stop_reason(gen: Any, message: Any) -> str:
     return ""
 
 
-def _unwrap_tool_output(output: Any) -> tuple[Any, str]:
+def _extract_exit_code(artifact: Any) -> int | None:
+    if isinstance(artifact, dict):
+        code = artifact.get("exit_code")
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return None
+
+
+def _is_error_content(content: Any) -> bool:
+    if isinstance(content, dict):
+        return "error" in content
+    if isinstance(content, str):
+        text = content.strip()
+        if text.startswith("Error:"):
+            return True
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                parsed = json.loads(text)
+                return isinstance(parsed, dict) and "error" in parsed
+            except (ValueError, TypeError):
+                pass
+            if len(text) <= 65536:
+                try:
+                    parsed = ast.literal_eval(text)
+                    return isinstance(parsed, dict) and "error" in parsed
+                except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+                    return False
+    return False
+
+
+def _classify_tool_output(content: Any, raw_status: str, artifact: Any) -> tuple[str, int | None]:
+    exit_code = _extract_exit_code(artifact)
+    if raw_status == "error" or _is_error_content(content):
+        return "error", exit_code
+    if exit_code is not None and exit_code != 0:
+        return "nonzero_exit", exit_code
+    return raw_status or "success", exit_code
+
+
+def _unwrap_tool_output(output: Any) -> tuple[Any, str, int | None]:
+    msg: Any = output
     if isinstance(output, Command) and isinstance(output.update, dict):
         messages = output.update.get("messages")
         if isinstance(messages, (list, tuple)):
-            for msg in reversed(messages):
-                if isinstance(msg, ToolMessage):
-                    status = str(getattr(msg, "status", None) or "success")
-                    return msg.content, status
-    if isinstance(output, ToolMessage):
-        status = str(getattr(output, "status", None) or "success")
-        return output.content, status
-    status = str(getattr(output, "status", None) or "success")
-    return output, status
+            for item in reversed(messages):
+                if isinstance(item, ToolMessage):
+                    msg = item
+                    break
+    if isinstance(msg, ToolMessage):
+        raw_status = str(getattr(msg, "status", None) or "success")
+        status, exit_code = _classify_tool_output(msg.content, raw_status, getattr(msg, "artifact", None))
+        return msg.content, status, exit_code
+    raw_status = str(getattr(output, "status", None) or "success")
+    status, exit_code = _classify_tool_output(output, raw_status, getattr(output, "artifact", None))
+    return output, status, exit_code
 
 
 def _hash_digest(payload: Any) -> str:
@@ -882,7 +925,7 @@ class TraceCallbackHandler(BaseCallbackHandler):
             rid = str(run_id)
             info = trace.pop_call(rid)
             elapsed = time.perf_counter() - float(info.get("start", time.perf_counter()))
-            raw_result, status = _unwrap_tool_output(output)
+            raw_result, status, exit_code = _unwrap_tool_output(output)
             record: dict[str, Any] = {
                 "event": "tool_end",
                 "run_id": rid,
@@ -895,6 +938,8 @@ class TraceCallbackHandler(BaseCallbackHandler):
                 "result": _sanitize_value(raw_result, _field_max_chars()),
                 "dur": round(max(0.0, elapsed), 3),
             }
+            if exit_code is not None:
+                record["exit_code"] = exit_code
             if info.get("target_agent"):
                 record["target_agent"] = str(info["target_agent"])
             trace.write(record)
