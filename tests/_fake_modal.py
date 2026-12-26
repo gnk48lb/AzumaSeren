@@ -1,7 +1,7 @@
 """测试公用：一个忠实的 FakeModal（只给 tests/ 下的脚本用，不属于 app/）。
 
 `FakeModal()` 的实例就当作 `modal` 模块，通过 `modal_sandbox.set_modal_module(fake)` 注入（传 None 恢复真实导入）。
-它的价值取决于有多像真的 SDK，尤其要重现会让天真实现出错的行为（modal 1.6.4 源码核对过）：
+它的价值取决于有多像真的 SDK，尤其要重现会让天真实现出错的行为（modal 1.7.0 源码核对过）：
   - `ContainerProcess.returncode` 在 `wait()` 之前访问抛 InvalidError；没有 `kill`
   - exec 的 timeout 是客户端兜底 deadline：到点后 wait() / poll() 返回 -1，输出流静默结束，**不抛异常**
   - modal.exception 里的 ConnectionError / TimeoutError 是与内建同名的新类，不继承内建
