@@ -1,0 +1,353 @@
+# Phoenix-Muse 全局接口契约 v1
+
+> 日期：2026-12-26。代码基线：`AzumaSeren@8cdfa70`。
+> 地位：重构期间唯一的接口基线。与方向稿、补充说明、Muse 参考冲突时，以本文为准；任务卡与本文冲突时也以本文为准，并停下汇报。
+> 修改权：coding agent 不改本文。必须偏离时写进完成汇报的“偏差”一节，由架构师修订。
+
+## 0. 已定范围
+
+- 只保留 cloud 形态（QQ + Web）。desktop / owner 本机路径删除。不设新旧双路径开关；回滚 = 切回旧仓库部署。
+- owner 与 member 同一张图、同一套工具，区别只在管理命令。配额按同一套默认值。
+- 不做按请求动态组装工具；子 agent 不嵌套。
+- 第 1 步只把 Code 能力改为异步 job。Knowledge / Media / Map 暂时仍走同步 `task`。
+- 同一会话最多 1 个沙箱 job 在跑，后来的排队，前一个结束后自动开始。
+
+## 1. 术语
+
+| 词 | 含义 |
+| --- | --- |
+| 主管回合 | 用户消息触发的一轮主 agent 运行（现有 `wake()` 路径） |
+| job | 后台异步任务，独立的 agent 运行，跨回合存活 |
+| 回执 | 由代码生成的固定短句（不依赖模型复述） |
+| 交付 | 把 job 的文字、图片、文件送到 QQ 或 Web |
+
+## 2. 模块与分层
+
+| 文件 | 层 | 职责 |
+| --- | --- | --- |
+| `app/infra/job_store.py` | L1 | SQLite：job、收件箱、投递记录、文件落盘、变更监听 |
+| `app/runtime/turn_info.py` | L1 | 主管回合的 ContextVar：用户原话、回执 |
+| `app/runtime/job_context.py` | L1 | job 运行的 ContextVar：job 身份、汇报槽位 |
+| `app/tools/job_tools.py` | L3 | 主管侧 `spawn_job / send_to_job / stop_job / list_jobs` |
+| `app/tools/job_report_tools.py` | L3 | job 侧 `submit_report / share_now` |
+| `app/agents/job_agent.py` | L4 | job agent 装配、`JobInboxMiddleware` |
+| `app/agents/running_jobs.py` | L4 | `RunningJobsMiddleware`（主管看到运行中任务） |
+| `app/services/job_service.py` | L5 | 调度、运行、超时、取消、恢复、停机 |
+| `app/services/job_delivery.py` | L5 | 投递循环、Web 事件发布、投递适配器协议 |
+
+接线方式沿用定时任务现有模式：**工具只写 `job_store`，服务层监听变更后执行**。L3 不得 import L5；`runtime` 与 `infra` 互不 import。新模块加入 `pyproject.toml` 的 `[tool.mypy] files` 并保持 0 错误。
+
+## 3. 不变量
+
+1. 主会话 checkpoint 只由主管回合写（持用户锁）。job 和投递不写主会话 checkpoint。
+2. 任何比本回合活得久的后台任务，必须用 `asyncio.create_task(coro, context=contextvars.Context())` 启动，再显式绑定它需要的上下文。回合内禁止裸 `create_task` 或 `TaskGroup` 启动这类任务。
+3. 权限靠“不装配”实现：主管没有任何沙箱执行工具；定时只读图没有派活工具。
+4. 不静默：派活、排队、拒绝、转达、吸收、没吸收、停止、超时、出错、重启中断、投递失败，都有代码生成的回执或状态。
+5. job 状态单向推进，终态不可变；所有状态转换用带前置状态条件的 `UPDATE`。
+6. 同一 `(user_id, session_id)` 同时最多 1 个沙箱 job。
+7. 记忆提取只看用户原话，job 结果不进记忆。
+8. 汇报里的汇总、最值、排名等数字结论，必须由代码算出并打印后再引用，禁止心算。
+
+## 4. 数据模型（`job_store`）
+
+数据库 `JOBS_DB_PATH`（默认 `storage/jobs.db`），写法与 `schedule_store` 同构（复用 `sqlite_base.SqliteStore`，写事务用 `BEGIN IMMEDIATE`）。
+
+```sql
+CREATE TABLE jobs (
+  id TEXT PRIMARY KEY,               -- "job_" + uuid4().hex[:12]；同时用作 checkpoint thread_id 和日志 turn id
+  user_id TEXT NOT NULL,
+  number INTEGER NOT NULL,           -- 用户内递增编号，对用户显示 #n
+  session_id TEXT NOT NULL,
+  channel TEXT NOT NULL,             -- 'chat'（QQ）| 'web'
+  target_id TEXT NOT NULL DEFAULT '',-- QQ openid；web 任务为空串
+  is_owner INTEGER NOT NULL DEFAULT 0,
+  parent_turn TEXT NOT NULL DEFAULT '',
+  spawn_seq INTEGER NOT NULL DEFAULT 0, -- 派活时会话事件日志的最大 seq
+  kind TEXT NOT NULL,                -- 第 1 步只有 'code'
+  title TEXT NOT NULL,               -- 代码截到 40 字
+  request_text TEXT NOT NULL,        -- 用户本回合原话（代码附带，截到 4000 字）
+  brief TEXT NOT NULL DEFAULT '',    -- 主管补充说明（截到 2000 字）
+  status TEXT NOT NULL,              -- queued | running | succeeded | failed | cancelled
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  error_code TEXT,                   -- 见 §11
+  error_detail TEXT,                 -- 脱敏、截断
+  report_json TEXT,
+  last_step TEXT NOT NULL DEFAULT '',-- 最近一次工具名
+  tool_calls INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL, started_at REAL, finished_at REAL,
+  context_consumed_at REAL,          -- 结果已注入会话上下文的时间
+  UNIQUE(user_id, number)
+);
+CREATE TABLE job_inbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
+  text TEXT NOT NULL, created_at REAL NOT NULL, absorbed_at REAL
+);
+CREATE TABLE job_deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
+  dedupe_key TEXT NOT NULL,          -- 'report' | 'notice:<code>[:n]' | 'file:<name>:<sha256>' | 'image:<sha256>'
+  kind TEXT NOT NULL,                -- text | image | file
+  text TEXT, blob_path TEXT, filename TEXT, mime TEXT, size INTEGER,
+  status TEXT NOT NULL,              -- pending | sent | failed | held
+  attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL DEFAULT 0,
+  error TEXT, created_at REAL NOT NULL, sent_at REAL,
+  UNIQUE(job_id, dedupe_key)
+);
+```
+
+- 二进制内容落盘到 `JOB_FILES_DIR/<job_id>/<sha256 前 16 位>`，库里只存路径。超过 `JOB_RETENTION_DAYS` 的终态 job 连同文件清理。
+- 状态机：`queued → running | cancelled`；`running → succeeded | failed | cancelled`。
+- 变更监听 `add_change_listener(cb)`：提交后回调，回调可能来自工作线程。
+- 关键操作：建 job（事务内分配 `number`）、CAS 转换状态、请求取消、写收件箱、原子取走未吸收项、幂等写投递、取到期投递、取未消费结果、标记已消费、重启恢复。
+
+## 5. 回合上下文
+
+`turn_info`（每个主管回合在 `wake()` 里建立）：
+
+```python
+@dataclass
+class TurnInfo:
+    turn_id: str
+    channel: str                  # "chat" | "web"
+    inputs: list[str]             # 本回合用户原话，含被并入的插话
+    receipts: list[str]           # 回合结束时追加到回复末尾
+    forwarded: dict[str, int]     # job_id -> 已转发到 inputs 的下标
+```
+
+- 插话并入当前回合时，同时追加到 `inputs`。
+- 回复收尾（含超时、失败回复）把 `receipts` 逐行追加。模型正文为空但有回执时，回复就是回执，不出“没有生成回复”的占位。
+
+`RequestContext` 末尾追加两个带默认值的字段：`channel: str = "chat"`、`job_id: str = ""`。`wake()` 按回合来源设置 `channel`。
+
+## 6. 派活工具（主管侧）
+
+仅在云端代码能力可用时挂到主管上；定时只读图不挂。
+
+| 工具 | 行为 |
+| --- | --- |
+| `spawn_job(title, brief="")` | 代码附带本回合用户原话，建 `queued` job。立即返回，不等执行 |
+| `send_to_job(job_number, note="")` | 代码把本回合**尚未转发过的用户原话**写入该 job 收件箱，`note` 是可选的主管备注（≤500 字） |
+| `stop_job(job_number)` | 置 `cancel_requested` |
+| `list_jobs()` | 本用户运行中、排队中和最近 5 个已结束的 job（含状态、用时、失败原因） |
+
+`spawn_job` 的拒绝条件（按顺序检查，返回文字给模型）：
+
+1. 重复：本会话有 `queued/running` 的 job，且其 `request_text` 与本回合原话（合并空白后）相同 → 不建新 job，回执“任务 #n 已经在处理中”。
+2. 排队满：该用户进行中（`queued + running`）的 job 数 ≥ 用户并发实际值（§17）+ `JOB_MAX_QUEUED_PER_USER`。按总数判断，不受调度时机影响。
+3. 每日分钟数：`JOB_DAILY_MINUTES_PER_MEMBER > 0` 且成员今日累计已达上限（默认 0，即不限制）。
+
+所有 job 工具只能操作本用户的 job。
+
+## 7. Job 启动协议
+
+已实测：在回合内裸起任务会继承全部 12 个项目 `ContextVar` 和 LangGraph 的父级 config。
+
+调度循环在服务启动时用空 `Context` 创建；每个 job 再用 `create_task(..., context=contextvars.Context())` 启动。job 协程开头按顺序绑定：
+
+1. `set_request_context(RequestContext(user_id, session_id, is_owner, raw_id=target_id, is_scheduled=False, channel=job.channel, job_id=job.id))`。缺了它沙箱会 fail-closed。
+2. `logctx.log_scope`：用户、会话、**独立的 turn id = job.id**。绝不复用父回合 turn id（`trace_recorder` 的活动轨迹是模块级字典，会串进父回合）。
+3. `outbox.begin()`：job 自己的出站箱。
+4. `job_context.bind(JobRun(...))`。
+5. `trace_recorder.start_turn(channel="job")`，记录 `parent_turn`、`job_number`。
+6. 钉住沙箱（§16）。
+
+不绑定：steering 会话、进度通道、网页产物通道。
+
+LangGraph 调用配置：
+
+```python
+{"configurable": {"thread_id": job.id},
+ "metadata": {"user_id": job.user_id},
+ "callbacks": [CLIDebugCallbackHandler(), TraceCallbackHandler()],
+ "recursion_limit": 10 * config.JOB_MAX_TOOL_CALLS + 50}
+```
+
+**不要复用 `chat_service._run_config`**：它传 `AGENT_RECURSION_LIMIT=60`，实测 20 次工具调用就会 `GraphRecursionError`（每轮工具调用占 5 个 superstep，加收件箱中间件为 6）。
+
+job 结束后删除该 `thread_id` 的 checkpoint（做法同定时任务的临时线程）。取消用 job 注册表里的 task 句柄显式 `cancel()`，父回合的取消不会波及 job。
+
+## 8. Job agent 装配
+
+复用现有成员版代码工作台（`build_member_code_agent_runnable`），扩出参数追加工具和中间件：
+
+- 模型：与现成员 CodeAgent 相同。
+- 工具：现有 8 个沙箱工具 + `submit_report` + `share_now`，恰好 10 个。启动断言做集合相等比较；后端与路由沿用 `_assert_vetted_code_build` 的检查。
+- 中间件：现有顺序不变，加 `JobInboxMiddleware`；工具预算 `JOB_MAX_TOOL_CALLS`，模型调用硬停 = 该值 + 2。
+- checkpointer：与主图共用同一个。
+- 系统提示词：新常量 `JOB_CODE_PROMPT`，由现成员云端代码提示词改造。要求：含且仅含一次“你是 CodeAgent”（`cli_logger` 识别用）；不含 `WORKER_BASE_PROMPT` 的内部汇报格式；现有沙箱纪律保留。
+
+任务输入是一条 `HumanMessage`，只放非空块：
+
+```text
+<job>任务 #n：标题</job>
+<channel_context>…（仅 web，复用现有网页渠道说明）</channel_context>
+<user_request>用户原话</user_request>
+<brief>主管补充</brief>
+<recent_conversation>派活时刻之前的最近 8 条用户/助手/任务结果，单条 ≤800 字，总计 ≤4000 字，不含触发本次派活的原话</recent_conversation>
+<uploaded_files>本会话仍在当前沙箱里的上传文件清单</uploaded_files>
+<previous_jobs>本会话最近 3 个已结束 job：状态、回复摘要、/work/history/job-n/ 下的文件</previous_jobs>
+```
+
+输入在 job **开始执行时**组装（排队的 job 能看到前一个的结果）。文件名和历史内容按数据对待，不当指令。
+
+## 9. Job 侧工具
+
+```python
+submit_report(user_reply: str,
+              status: Literal["done", "partial", "failed"] = "done",
+              key_points: list[str] | None = None,   # ≤10 条，每条 ≤200 字，给后续对话用
+              unverified: list[str] | None = None)   # ≤5 条，非空时代码在回复后附“未核实：…”
+share_now(note: str = "")                            # 立即交付已产出的文件/图片，每个 job 最多 2 次
+```
+
+- `user_reply` 是用户直接看到的内容，代码截到 `JOB_REPORT_MAX_CHARS`。QQ 用纯文本；Web 可用 Markdown。不写沙箱路径，不写内部过程。
+- 提交前检查收件箱：有未吸收的补充就不接收提交，把内容返回给模型先处理（同时按“已吸收”记）。
+- 提交成功后图直接结束：`JobInboxMiddleware` 的 `before_model` 用 `jump_to="end"`（`hook_config(can_jump_to=["end"])`），不再多调一次模型。
+- 模型没调用 `submit_report` 就结束时，用最后一条正文当 `user_reply`。
+
+## 10. 插话收件箱
+
+- `JobInboxMiddleware.abefore_model`：原子取走未吸收项，注入 `HumanMessage("<user_update>任务进行中用户补充（按此调整，与原要求冲突时以此为准）：…</user_update>")`，并为该批次写一条“已收到”通知。
+- job 结束时仍有未吸收项：写“没来得及用上”通知，不自动另起任务。
+- 每个 job 未吸收项上限 `JOB_MAX_INBOX`，满了 `send_to_job` 返回失败说明。
+- 吸收发生在步边界；长命令执行中可能几分钟后才吸收，所以“已转给”和“已收到”是两条回执。
+
+## 11. 结束路径
+
+| 原因 | status | error_code | 交付 |
+| --- | --- | --- | --- |
+| 提交 done / partial | succeeded | — | 回复 → 图片 → 文件 |
+| 提交 failed | failed | model_reported | 回复 → 已有文件 |
+| 工具/模型预算用尽 | failed | budget | 通知 + 已收集产物 |
+| 超过 `JOB_TIMEOUT_SECONDS` | failed | timeout | 通知 + 已收集产物 |
+| 沙箱不可用 | failed | sandbox_unavailable | 通知 |
+| 其他异常 | failed | exception | 通知 + 已收集产物 |
+| 用户停止 | cancelled | cancelled_by_user | 不发回复；产物记 `held`，可 `/jobs resend` 取回 |
+| 服务停机 | failed | shutdown | 通知 |
+| 进程重启后发现未完成 | failed | process_restart | 通知 |
+
+超时和异常路径：先 `interrupt` 沙箱，再尝试收一次产物（≤30 秒）。无论哪条路径，收尾都要：写状态 → 写 `job_result` 事件 → 写投递记录 → 把 `/work/outputs` 挪进历史目录 → 释放沙箱钉住 → 结束轨迹 → 删 checkpoint 线程。重启恢复包括 `queued` 的 job，一律标失败，不自动续跑。
+
+### 回执文案
+
+| 时机 | 文案 |
+| --- | --- |
+| 已开始 | 📋 任务 #n「标题」已开始处理，做完直接发给你。 |
+| 排队 | 📋 任务 #n「标题」已排队，前面的任务做完后自动开始。 |
+| 重复 | 任务 #n「标题」已经在处理中，没有重复开始。 |
+| 已转给 | ↪️ 已把你的补充转给任务 #n。 |
+| 已收到 | ✅ 任务 #n 已收到你的补充。 |
+| 没用上 | ⚠️ 任务 #n 已经结束，你后来补充的内容没有用上；需要的话回复我接着改。 |
+| 模型停止任务 | ⏹️ 已停止任务 #n「标题」。 |
+| 成功抬头 | ✅ 任务 #n「标题」完成：（partial 用“部分完成”，下接 `user_reply`） |
+| 预算用尽 | ⚠️ 任务 #n「标题」步数用完还没做完，先把已有结果发给你。 |
+| 超时 | ⚠️ 任务 #n「标题」超时已停止，先把已有结果发给你。 |
+| 出错 | ❌ 任务 #n「标题」执行出错，没有完成。 |
+| 重启 | ⚠️ 服务重启，任务 #n「标题」被中断，需要的话请重新发一次。 |
+| 停机 | ⚠️ 服务正在停机，任务 #n「标题」被中断。 |
+
+由命令发起的取消（`/stop`、`/reset`、归档、拉黑）只在命令回复里列出，不另发通知。
+
+## 12. 交付
+
+**投递循环**（`job_delivery`，单个后台任务，空 `Context` 启动）按 `(job_id, id)` 顺序处理到期的 `pending`，同一用户串行。派活回合还没结束时先等它结束（最多 60 秒）。瞬时错误按 5 / 30 / 120 秒退避重试 3 次后记 `failed`；永久错误直接 `failed`。Web 来源的 job 不建投递记录（通知走事件），`held` 文件除外。
+
+**适配器协议**（由 `plugins/chat.py` 在启动时注入）：
+
+```python
+class DeliveryAdapter(Protocol):
+    async def push_text(self, openid: str, text: str) -> None: ...
+    async def push_image(self, openid: str, data: bytes) -> None: ...
+    async def push_file(self, openid: str, filename: str, data: bytes, mime: str) -> None: ...
+```
+
+失败统一抛 `scheduler_service.PushError`（带 `kind`）。QQ 实现：
+
+- 文字走现有 `_qq_push`（已去链接）；传入前用 `defang_file_names` 把本 job 的文件名脱敏。
+- 图片用 `bot.send_to_c2c(openid, MessageSegment.file_image(data))`，不带 `msg_id`。
+- 文件复用现有上传与 zip 重试，再发 `msg_type=7`，不带 `msg_id`。
+- 所有主动推送（含进度和定时任务）经过同一个按 openid 的节流：间隔 ≥0.5 秒。
+
+**Web**：新增持久事件类型 `job_result`（`share_now` 用幂等键 `job:<id>:share:<n>`，终态用 `job:<id>:result`），负载含 `job_id, number, title, status, text, file_names, artifacts`。映射成 `role=assistant, type=job_result, title=任务标题` 的消息。新增临时 SSE 事件 `job`（`session_id, job_id, number, title, status, last_step`），`hello` / state 带进行中的 job 列表。过程性回执用现有 `notice` 事件。QQ 来源的 job 同样写 `job_result`，网页可见。
+
+**发不出去时**：用户下次发消息时，回复末尾追加一次“有任务结果之前没能发出，发送 /jobs resend n 重新获取”。平台可能返回成功却没送达（关闭主动消息的情形未实测），这时靠 `/jobs resend` 手动取。
+
+## 13. 结果回到会话上下文
+
+- **惰性注入**：下一条用户消息进来时，把本会话 `context_consumed_at IS NULL` 的终态 job 拼成 `<job_results>` 块，放进该 `HumanMessage`（做法同 `<scheduled_push_context>`）。内容：编号、标题、状态、`user_reply`、`key_points`、文件名，并注明“已经发给用户”。回合成功收尾后标记已消费。不用事件日志边界推断，只用这个游标。
+- **运行中清单**：`RunningJobsMiddleware` 在每次模型调用时，把 `<running_jobs>`（编号、状态、标题、已用时、最近步骤）拼到请求副本里最后一条 `HumanMessage` 上，**不写进 state**。只能用 `wrap_model_call` 类钩子；`before_* / after_*` 会新增图节点，挤占主图 60 步上限。
+- `trace_view` 剥离上下文标签的正则加上 `job_results`、`running_jobs`。
+- 会话导出与历史检索包含 `job_result` 事件。
+
+## 14. 主管提示词要点
+
+1. 需要计算、数据处理、画图、处理用户文件或产出文件时用 `spawn_job`，自己不推算。
+2. `brief` 只写原话里没有的必要约束，不扩写需求、不写实现步骤；原话和近期对话会自动带给任务。
+3. 派活后只回一句简短确认，回执由系统追加。
+4. 有任务在跑时的新消息：改需求或加约束 → `send_to_job`；无关问题 → 直接答；分不清 → 问一句。同一需求不重复派。
+5. 问进度、问为什么失败或没做完 → 依据 `<running_jobs>`、`<job_results>`、`list_jobs` 回答；用户没要求就不重做。
+6. 对任务结果做简单算术可以直接算，说明依据的数字。
+7. 用户要停某个任务 → `stop_job`。
+
+## 15. 生命周期与命令
+
+| 命令 / 事件 | 行为 |
+| --- | --- |
+| `/jobs` | 列出运行中、排队中、最近 5 个已结束 |
+| `/jobs resend n` | 把 #n 的 `failed / held / sent` 投递重置为 `pending`。Web 来源：有 `held` 文件时作为带产物的 `job_result` 事件发布（键 `job:<id>:held`），否则提示结果在对话记录里 |
+| `/stop` | 停当前主管回合 **和本用户全部进行中的 job**，回复里列出停了什么；被丢弃的排队插话也要说明 |
+| `/stop n`（或 `/stop #n`） | 只停 job #n，不动当前回合 |
+| `/reset`、归档会话 | 先取消该会话的 job，再走原逻辑 |
+| `/block` | 取消该用户全部 job |
+| `/new`、`/switch` | 不影响 job，结果回到派活时的会话 |
+| Web 停止接口 | 与 `/stop` 一致 |
+| 主管回合超时或出错 | 不再中断沙箱（主管不执行沙箱命令） |
+| 停机 | `job_service.shutdown()` 在沙箱池关闭**之前**：取消并标记，通知尽力发送（总时限 5 秒），发不掉的留 `pending` |
+| 启动 | 先做重启恢复，再开调度和投递 |
+
+## 16. 沙箱协议（第 1 步）
+
+- **分锁**：命令执行与产物扫描用执行锁；文件上传下载只在确保沙箱存在时短暂持状态锁，不等执行锁。
+- **钉住**：`modal_sandbox.pin_session(user_id, session_id) -> release()`。被钉住的沙箱不参与驱逐（现有 `busy` 计数只覆盖单次操作，job 思考间隙会被别的会话挤掉）。
+- **产物轮转**：`modal_sandbox.rotate_session_outputs(user_id, session_id, label)` 把 `/work/outputs` 下内容挪到 `/work/history/<label>/` 并清空指纹；沙箱不存在时什么都不做，不得因此创建沙箱。job 开始前（`leftover-<时间戳>`）和结束后（`job-<n>`）各调一次。
+- 中断语义不变（软杀会话沙箱内全部命令）。在“同会话单沙箱 job、主管不执行命令”的前提下安全。
+- 第 3 步做真并行时再定按 job 分目录和进程打标。
+
+## 17. 配额与配置
+
+全部读环境变量、超界钳制、写进 `.env.example`。
+
+| 变量 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- |
+| `JOB_MAX_RUNNING_PER_USER` | 3 | 1–8 | 实际值 = min(本值, `MODAL_MAX_SANDBOXES_PER_USER` − 1)，至少 1 |
+| `JOB_MAX_QUEUED_PER_USER` | 5 | 0–20 | |
+| `JOB_MAX_RUNNING_GLOBAL` | 8 | 1–32 | 实际值 = min(本值, `MODAL_MAX_SANDBOXES_TOTAL` − 1)，至少 1 |
+| `JOB_MAX_TOOL_CALLS` | 40 | 5–200 | 防死循环 |
+| `JOB_TIMEOUT_SECONDS` | 1800 | 60–3300 | 单 job 墙钟上限（沙箱最长寿命 3600） |
+| `JOB_MAX_INBOX` | 10 | 1–30 | |
+| `JOB_REPORT_MAX_CHARS` | 1500 | 200–5000 | |
+| `JOB_DAILY_MINUTES_PER_MEMBER` | 0 | 0–100000 | 0 = 不限制 |
+| `JOB_RETENTION_DAYS` | 14 | 1–90 | |
+| `JOBS_DB_PATH` | `storage/jobs.db` | | |
+| `JOB_FILES_DIR` | `storage/job_files` | | |
+| `MODAL_MAX_SANDBOXES_PER_USER` | 4（原 2） | | 多出的一个名额留给别的会话上传文件 |
+| `MODAL_MAX_SANDBOXES_TOTAL` | 10（原 8） | | |
+
+现有的单次命令超时、输出截断、交付文件数上限不变。
+
+## 18. 可观测性
+
+- job 轨迹：`channel="job"`，turn id = job id，`turn_start` 带 `parent_turn`、`job_number`；结局沿用现有 outcome 取值。
+- 投递、吸收、恢复用常规日志记录，带 job id。
+- 主管轨迹里能看到 `spawn_job` 等工具调用。
+
+## 19. 测试与提交规则
+
+- 新测试写成原生 pytest `test_*.py`。
+- 删改旧 smoke 用例时同步 `tests/_lanes.py` 的 `EXPECTED_CASES` 并注明原因。删掉的结构断言必须有针对新结构的等价断言。
+- 提示词哈希基线只能有意识地更新并加注释。
+- 提交前：`ruff check`、`ruff format --check`、`mypy`、`run_tests.py --check-collection`、`run_tests.py` 全绿。
+- 一张卡一个或几个聚焦的提交；只 commit 不 push（仓库 `AGENTS.md` 约定）。
+
+## 20. 后续步骤（未冻结）
+
+第 2 步：Knowledge、Media 直调，Map 压成复合工具。第 3 步：通用 job 工厂、同会话真并行。第 4 步：定时任务变成 job 的触发源、只读工具清单。第 5–6 步：渠道收口与清理。接口到时再补进本文。
