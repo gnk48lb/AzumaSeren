@@ -165,7 +165,11 @@ class Trace:
                     self.hit_limit = True
 
         self.has_error = self.outcome in ("error", "timeout", "recursion_limit") or any(
-            (e.get("event") in ("llm_error", "tool_error") and not e.get("is_interrupt"))
+            (
+                e.get("event") in ("llm_error", "tool_error")
+                and not e.get("is_interrupt")
+                and e.get("error_type") != "CancelledError"
+            )
             or (e.get("event") == "tool_end" and e.get("status") == "error")
             for e in events
         )

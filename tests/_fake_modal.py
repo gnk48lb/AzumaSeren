@@ -822,7 +822,6 @@ class FakeModal:
             "image",
             "env",
             "secrets",
-            "network_file_systems",
             "timeout",
             "idle_timeout",
             "workdir",

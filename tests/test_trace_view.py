@@ -321,3 +321,96 @@ def test_show_handles_missing_turn_end_and_bad_json_lines(tv, tmp_path, capsys):
     assert code == 0
     assert "未收到 `turn_end` 事件" in out
     assert "跳过 1 行损坏 JSON" in out
+
+
+def test_cancelled_error_is_not_flagged_as_error(tv, tmp_path, capsys):
+    base = tmp_path / "traces"
+    _write_trace(
+        base,
+        "2026-12-23",
+        "120000-stop01.jsonl",
+        [
+            {
+                "event": "turn_start",
+                "time": "2026-12-23 12:00:00.000",
+                "turn": "stop01",
+                "sid": "44444444eeee",
+                "uid": "owner",
+                "channel": "chat",
+                "user_text": "长任务",
+            },
+            {
+                "event": "tool_error",
+                "time": "2026-12-23 12:00:01.000",
+                "run_id": "r-t1",
+                "ns": "tools:1",
+                "agent": "主管",
+                "name": "task",
+                "error_type": "CancelledError",
+                "error": "",
+                "is_interrupt": False,
+            },
+            {
+                "event": "turn_end",
+                "time": "2026-12-23 12:00:01.100",
+                "turn": "stop01",
+                "sid": "44444444eeee",
+                "outcome": "user_stop",
+                "awaiting_approval": False,
+                "dur": 1.1,
+                "reply_text": "（已被用户中止）",
+                "unended": [],
+            },
+        ],
+    )
+    _write_trace(
+        base,
+        "2026-12-23",
+        "120100-err001.jsonl",
+        [
+            {
+                "event": "turn_start",
+                "time": "2026-12-23 12:01:00.000",
+                "turn": "err001",
+                "sid": "44444444eeee",
+                "uid": "owner",
+                "channel": "chat",
+                "user_text": "出错任务",
+            },
+            {
+                "event": "tool_error",
+                "time": "2026-12-23 12:01:01.000",
+                "run_id": "r-t2",
+                "ns": "tools:1",
+                "agent": "主管",
+                "name": "task",
+                "error_type": "RuntimeError",
+                "error": "boom",
+                "is_interrupt": False,
+            },
+            {
+                "event": "turn_end",
+                "time": "2026-12-23 12:01:01.100",
+                "turn": "err001",
+                "sid": "44444444eeee",
+                "outcome": "ok",
+                "awaiting_approval": False,
+                "dur": 1.1,
+                "reply_text": "已处理",
+                "unended": [],
+            },
+        ],
+    )
+    stop_tr = tv.load_trace(base / "2026-12-23" / "120000-stop01.jsonl")
+    assert stop_tr.has_error is False
+    assert "出错" not in stop_tr.flags
+
+    err_tr = tv.load_trace(base / "2026-12-23" / "120100-err001.jsonl")
+    assert err_tr.has_error is True
+    assert "出错" in err_tr.flags
+
+    code, out, _ = _run(tv, capsys, "--dir", str(base), "list", "--all")
+    assert code == 0
+    lines = {line.split()[2]: line for line in out.splitlines()[1:]}
+    assert "出错" not in lines["stop01"]
+    assert "出错" in lines["err001"]

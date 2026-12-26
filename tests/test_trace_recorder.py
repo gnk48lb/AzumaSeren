@@ -292,9 +292,10 @@ async def test_timeout_and_next_turn_repaired_tool_message_in_traces(trace_env, 
 
     end1 = ev1_list[-1]
     assert end1["event"] == "turn_end" and end1["outcome"] == "timeout"
-    unended_names = {item["name"] for item in end1["unended"]}
-    assert "task" in unended_names and "slow_tool" in unended_names
-    assert any(item["agent"] == "FileAgent#1" for item in end1["unended"])
+    assert end1["unended"] == []
+    cancelled_errors = [e for e in ev1_list if e["event"] == "tool_error" and e.get("error_type") == "CancelledError"]
+    assert sorted(e["name"] for e in cancelled_errors) == ["slow_tool", "task"]
+    assert any(e["name"] == "slow_tool" and e["agent"] == "FileAgent#1" for e in cancelled_errors)
 
     llm_starts_2 = [e for e in ev2_list if e["event"] == "llm_start"]
     msgs_2 = llm_starts_2[0]["new_messages"]
