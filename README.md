@@ -302,8 +302,6 @@ owner 和 member 都可以在 QQ 私聊里用自然语言让机器人定时做�
 - owner 暂停别人的任务时原因记为 `admin`，member 不能自己恢复（回复“该任务被管理员暂停，请联系管理员”），owner 可以；一次性任务的时间已过则拒绝恢复并提示重建；恢复 cron 任务时从现在重新计算下次触发。
 - `/block` 封禁成功后会暂停该用户进行中的任务（原因 `admin`，回复里说明暂停了几个）；`/unblock` **不自动恢复**，回复里提示用 `/tasks resume <编号前缀>` 逐个确认后恢复。
 
-**命令行**：`uv run python main.py --run-scheduler`（需要 `SCHEDULER_ENABLED=true`，否则打印警告并忽略）在本进程里运行 CLI 调度器，只领取目标为 `cli` 的任务（owner 在命令行里创建的任务），到点打印到控制台；它**不会领取任何 QQ 用户的任务**，所以不会“偷走”提醒，`bot.py` 的调度器同样不会领取 `cli` 的任务。
-
 **真机实测（2026-11-26，`tests/live_qq_push.py`，目标是一个已和机器人聊过的好友）**：无 `msg_id` 的主动文本能发出；间隔 1 秒的相同内容没有被去重；一次运行连发 17 条（其中 8 条无间隔）没有触发限频，所以旧资料里“每月只能主动发 4 条”的说法在这个机器人 / 用户上不适用（这是单个机器人 / 用户的观察，不是平台保证）；`https://example.com` 与裸域名都没有被拒收（仍保留抹掉链接的做法，保守）；4000 字的文本可以发出。**没有量到的**：用户关闭“允许主动发送消息”之后的错误码（那次运行时发送仍然成功），所以 `plugins/chat.py` 错误码表里的 permanent 组仍是平台文档的说法、标注“未实测”；“刚聊完 / 隔 1 天 / 隔 7 天”的互动窗口也只测了第一档。
 
 ### 2.13 部署形态（仅保留 cloud）
@@ -338,7 +336,7 @@ cloud 面向一台 Linux 云主机（7×24 小时运行）：这台机器不开�
 
 **从 desktop 迁到 cloud 要知道的**：`sessions.db` 里 Windows 时代留下的文件事件路径是 `/workspace/inbox/...`，cloud 下会被判为失效（清单块会请用户重新发送），这是预期行为；Modal 令牌没配齐时，cloud 里没有 CodeAgent，所有人的文件附件都会收到“当前未启用云端代码环境……”。对应的离线测试是 `tests/smoke_cloud_mode.py`（配置、编排、提示词、Modal 门控）与 `tests/smoke_cloud_service.py`（服务层），见第 8 节。
 
-**迁到 cloud 时的数据步骤**：把 Windows 上的 Milvus Lite 目录整个复制到云主机后，`av_works` 已经有数据，启动时的 `init_av_graph_rag` 只在 `av_works` 为空时才建图（非空只补约束），所以云主机上的 Neo4j 是空的，MediaAgent 的图谱查询会全空却不报错。用 `uv run python scripts/rebuild_av_graph.py [--file PATH] [--batch-size N]` 按 `data/graphrag/work.jsonl` 重建：只写 Neo4j（约束、`MERGE`、权重的 `SET`），不碰 Milvus、不调嵌入模型、不读写 BM25 文件；没有清库选项，重复运行结果不变。迁完用 `uv run python scripts/verify_cloud_data.py` 一次校验：文件齐不齐、Milvus Lite / Neo4j / MySQL 的数量（与 `deploy/cloud/expected_counts.json` 里 2026-11-26 Windows 本机快照比较，`--no-compare` 可以不比）、MySQL 账号是不是只读、知识库元数据里的 Windows 反斜杠路径在 Linux 上能不能解析到真实文件；对三个库都只读，有 FAIL 时退出码为 1，`--skip-milvus`、`--skip-neo4j`、`--skip-mysql` 可以跳过某一项。Milvus Lite 目录同一时刻只允许一个进程打开，校验前先 `sudo systemctl stop gnk48-bot` 并确认没有在跑 `main.py`。对应的离线测试是 `tests/smoke_cloud_data.py`，见第 8 节。完整的云主机部署资产（只有 Neo4j 与 MySQL 的 compose、systemd 单元、更新 / 回退 / 备份脚本）与逐步操作见 [deploy/cloud/README.md](deploy/cloud/README.md)；在云主机上的操作以这份运行手册为准。Windows 生成的 Milvus Lite，每个集合的 `manifest.json` 里数据文件清单用的是反斜杠路径，复制到 Linux 后必须先运行 `uv run python scripts/fix_lite_paths.py` 修复（先不带参数预演，确认无误后加 `--backup-dir` 与 `--write`；修好之前不能有任何进程打开这个 Lite，没修就打开会读出 0 条，还会把分区目录下的数据文件当成孤儿文件清走）。`get_client` 在非 Windows 上遇到还没修的 manifest 会直接拒绝并给出提示，`verify_cloud_data.py` 也会先检查、不去打开它。
+**迁到 cloud 时的数据步骤**：把 Windows 上的 Milvus Lite 目录整个复制到云主机后，`av_works` 已经有数据，启动时的 `init_av_graph_rag` 只在 `av_works` 为空时才建图（非空只补约束），所以云主机上的 Neo4j 是空的，MediaAgent 的图谱查询会全空却不报错。用 `uv run python scripts/rebuild_av_graph.py [--file PATH] [--batch-size N]` 按 `data/graphrag/work.jsonl` 重建：只写 Neo4j（约束、`MERGE`、权重的 `SET`），不碰 Milvus、不调嵌入模型、不读写 BM25 文件；没有清库选项，重复运行结果不变。迁完用 `uv run python scripts/verify_cloud_data.py` 一次校验：文件齐不齐、Milvus Lite / Neo4j / MySQL 的数量（与 `deploy/cloud/expected_counts.json` 里 2026-11-26 Windows 本机快照比较，`--no-compare` 可以不比）、MySQL 账号是不是只读、知识库元数据里的 Windows 反斜杠路径在 Linux 上能不能解析到真实文件；对三个库都只读，有 FAIL 时退出码为 1，`--skip-milvus`、`--skip-neo4j`、`--skip-mysql` 可以跳过某一项。Milvus Lite 目录同一时刻只允许一个进程打开，校验前先 `sudo systemctl stop gnk48-bot` 并确认没有在跑 `scripts/rebuild_knowledge.py`。对应的离线测试是 `tests/smoke_cloud_data.py`，见第 8 节。完整的云主机部署资产（只有 Neo4j 与 MySQL 的 compose、systemd 单元、更新 / 回退 / 备份脚本）与逐步操作见 [deploy/cloud/README.md](deploy/cloud/README.md)；在云主机上的操作以这份运行手册为准。Windows 生成的 Milvus Lite，每个集合的 `manifest.json` 里数据文件清单用的是反斜杠路径，复制到 Linux 后必须先运行 `uv run python scripts/fix_lite_paths.py` 修复（先不带参数预演，确认无误后加 `--backup-dir` 与 `--write`；修好之前不能有任何进程打开这个 Lite，没修就打开会读出 0 条，还会把分区目录下的数据文件当成孤儿文件清走）。`get_client` 在非 Windows 上遇到还没修的 manifest 会直接拒绝并给出提示，`verify_cloud_data.py` 也会先检查、不去打开它。
 
 ### 2.14 运行中插话（steering）
 原来的行为（desktop，以及 `STEERING_ENABLED=false`）：同一用户的锁被一轮普通对话占着时，新消息立刻收到“上一条消息还在处理中……”。cloud 下用户常常在机器人还没回复时又补一句（“再加一个条件”“算了，改成明天的”），所以 cloud 默认让补充**并入正在跑的那一轮**，最终只回 **1 条**，内容基于原请求加补充；尽量不出现“先回 A（无视 B），再单独回 B”。补充到得太晚、来不及并入时，退化为排队：A 回完后，补充自己再跑一轮。
@@ -494,7 +492,7 @@ Modal 的默认值随镜像 v2 一起调整：CPU `(0.25, 4.0)`、内存 `(512, 
 
 **为什么这样接**
 - **文案来自主管的同一条回复**（一句话 + `task` 调用，由中间件取出）：不做显式 notify 工具（多一次模型到工具的往返，主管多一个工具要动启动期断言与工具集测试，历史里还多一条 `ToolMessage`），也不把 `ainvoke` 改成 `astream`。这句话属于带 `tool_calls` 的 `AIMessage`，`session_log.mirror_messages` 对它只记 `tool_call` 事件、不记正文，所以不进事件日志和 `/export`；`chat_service._final_text_of` 取最终回复时跳过带 `tool_calls` 的消息，最终回复为空时进度句不会被当成回复发出去。
-- **经主动推送而不是被动回复**：`plugins/chat.py` 的 `_progress_push` 调 `_qq_push` 发无 `msg_id` 的纯文本，不占被动回复额度 `QQ_PASSIVE_REPLY_LIMIT`（要留给最终文字与文件交付，且这个上限从未真机实测）；2.12 记录了无 `msg_id` 的主动文本在 2026-11-26 真机可发。前提是用户没有关闭“允许主动发送消息”。`_send_delivered_files`、`_next_reply_seq` 与 matcher 的被动回复路径一行没动。接入层用 contextvars 绑定推送函数（`chat_service.bind_progress_sink`），所以 `process_message` 的签名不变；本地 CLI（`main.py`）绑定的是一个打印函数，用来直接观察真实模型的表现。
+- **经主动推送而不是被动回复**：`plugins/chat.py` 的 `_progress_push` 调 `_qq_push` 发无 `msg_id` 的纯文本，不占被动回复额度 `QQ_PASSIVE_REPLY_LIMIT`（要留给最终文字与文件交付，且这个上限从未真机实测）；2.12 记录了无 `msg_id` 的主动文本在 2026-11-26 真机可发。前提是用户没有关闭“允许主动发送消息”。`_send_delivered_files`、`_next_reply_seq` 与 matcher 的被动回复路径一行没动。接入层用 contextvars 绑定推送函数（`chat_service.bind_progress_sink`），所以 `process_message` 的签名不变。
 - **只用 `awrap_model_call`，不用 `before_model` / `after_model`**：后两者会给主图每次循环多加图节点，吃掉 `AGENT_RECURSION_LIMIT`（60）。实测“连续顺序委派 N 次需要的最小 `recursion_limit`”：现状（`ToolCallLimitMiddleware` + `SteeringMiddleware` 的 `abefore_model`）是 4N+5；再加 `abefore_model` + `aafter_model` 是 6N+7（`task` 的 run_limit 是 12，现状 12 次是 53 步，这种写法第 9 次委派就会 `GraphRecursionError`）；改用 `awrap_model_call` 仍是 4N+5。`VisionHydrationMiddleware` 用的也是 `wrap_model_call`。`test_graph_never_adds_nodes_or_recursion_steps` 钉死了节点集合与步数。
 - **提示词运行时拼接**：`orchestrator._build_member_agent` 在构图时用 `prompts.with_progress_section()` 把【进度说明】纯插入到【过程不可见】之后（开关关闭时传给 `create_deep_agent` 的仍是原常量对象本身）。`build_member_main_prompt` 的签名与 6 个 `CLOUD_*` 常量一个字节都没动，所以既有的 sha256 基线与身份断言保持原样。防噪音靠代码（延迟、门控、护栏、模板兜底），提示词这一节只是锦上添花：模型不写，模板照样兜底。
 - **一期只挂 cloud 主图，不挂 CodeAgent 子图**：CodeAgent 的 `WORKER_BASE_PROMPT` 明令禁止调工具前写文字。CodeAgent 长任务期间的内部进度留作二期，先看真机数据：日志里 `📣 [progress]` 的条数与来源（model / fallback），以及 CodeAgent 任务期间用户实际有多久没有任何反馈。
@@ -518,11 +516,11 @@ Modal 的默认值随镜像 v2 一起调整：CPU `(0.25, 4.0)`、内存 `(512, 
 
 ### 2.18 日志体系
 
-统一用标准库 `logging`（不引入 loguru / structlog / rich）。装配全在 `app/logging_config.py`，**只由入口调用**：`bot.py` 装 server、`main.py` 装 cli、调用 `bootstrap.apply()` 的 7 个运维脚本装 script；`app/` 里的模块只写 `logger = logging.getLogger(__name__)`，禁止 import `app.logging_config`（`tests/smoke_architecture.py` 校验）。`app/`、`plugins/`、`bot.py` 里不再有 `print`（ruff 的 `T20` 门禁拦住；`traceback.print_exc()` 也已清零）；`main.py` 的 CLI 界面、`scripts/`、`mcp_servers/`（stdout 是 MCP 协议通道）、`deploy/sandbox/delivery/`（stdout 是单行 JSON 协议）仍用 `print`——那些是给人看的输出，不是日志。项目 logger 的根集合是 `app`、`plugins`、`cli`、`bot`、`scripts`；Modal 审计日志 `gnk48.modal_audit` 独立（`propagate=False`），不受这里影响。
+统一用标准库 `logging`（不引入 loguru / structlog / rich）。装配全在 `app/logging_config.py`，**只由入口调用**：`bot.py` 装 server、调用 `bootstrap.apply()` 的运维脚本装 script（`"cli"` 仅保留为旧参数值，`main.py` 已于 S0-3 移除）；`app/` 里的模块只写 `logger = logging.getLogger(__name__)`，禁止 import `app.logging_config`（`tests/smoke_architecture.py` 校验）。`app/`、`plugins/`、`bot.py` 里不再有 `print`（ruff 的 `T20` 门禁拦住；`traceback.print_exc()` 也已清零）；`scripts/`、`deploy/sandbox/delivery/`（stdout 是单行 JSON 协议）仍用 `print`——那些是给人看的输出，不是日志。项目 logger 的根集合是 `app`、`plugins`、`cli`、`bot`、`scripts`；Modal 审计日志 `gnk48.modal_audit` 独立（`propagate=False`），不受这里影响。
 
 **三种运行模式**
 
-| | cli（`main.py`） | server（`bot.py`） | script（运维脚本） |
+| | cli（仅保留旧参数值） | server（`bot.py`） | script（运维脚本） |
 |---|---|---|---|
 | 项目 logger 级别（`APP_LOG_LEVEL` 留空时） | DEBUG | INFO | INFO |
 | 控制台 | stdout；框线与颜色（只在 TTY 且没有 `NO_COLOR` 时上色） | stdout 是 TTY（本机手动 `python bot.py`）时同 cli；否则（systemd）只把项目 logger 的 WARNING 及以上写到 stderr、纯文本，进 journald | stderr，纯文本，INFO 及以上 |
@@ -1200,7 +1198,7 @@ uv run --group test python -m pytest tests/smoke_knowledge.py
 39. **NoneBot 自带的事件日志会打印附件的完整下载地址**: 收到带附件的私聊时，框架在进入插件之前就会记一行 `Message ... [Attachment(type='file', data={'url': 'https://…?rkey=…'})]`（图片附件同理，这是框架行为，不是本功能的日志）。地址带签名，所以不要把控制台输出原样贴给别人；需要脱敏时可在 `bot.py` 里给 loguru 加一个过滤器。
 40. **无人值守的定时任务会占着该用户的锁直到跑完或超时**: agent 模式的任务运行期间，用户的普通消息会收到“正在执行你的定时任务，请稍候再发；需要中止请发送 /stop”；最坏要等 `AGENT_TURN_TIMEOUT_SECONDS`。同一用户两个任务同时到点时，后者等锁，靠“忙”重试兜底。
 41. **主动推送依赖用户没有关闭“允许主动发送消息”，实测并不完整**: 2026-11-26 的真机探针只确认了“刚聊完”这一档能发出；用户关闭该开关之后的错误码没有量到（那次发送仍然成功），permanent 组仍是平台文档的说法；“隔 1 天 / 隔 7 天是否还能主动发”（互动窗口）没有测。收不到提醒时先让用户发 `/tasks` 看任务状态。
-42. **定时任务只支持单实例**: 多开 `bot.py` 时认领是原子的，不会重复执行，但不受支持；`main.py --run-scheduler` 的 CLI 调度器只领取目标为命令行的任务，不会领取 QQ 用户的任务。
+42. **定时任务只支持单实例**: 多开 `bot.py` 时认领是原子的，不会重复执行，但不受支持。
 43. **崩溃时 `checkpoints.db` 里可能残留 `sched-*` 临时线程**: 无人值守的任务在临时线程里跑、结束后删除；进程在运行中被强杀时不会自动清理，需要时用 SQL 或重建库处理。
 44. **一次性任务错过 / 被中断只通知一次，重复任务静默跳过**: 机器人离线超过错过窗口（默认 15 分钟）后，一次性任务不补跑；重复任务只记一条 `missed` 的 run，用户不会收到通知。
 45. **系统时区要与 `DEFAULT_TIMEZONE` 对齐**: 调度计算只用 epoch 加任务自己的时区名，但 `get_current_time` 之外的一些展示（会话回溯工具的事件时间、文件清单的上传时间）用系统本地时区；VPS 上用 `timedatectl set-timezone` 或 `TZ` 环境变量对齐，否则这些时间会和用户理解的“本地时间”差几个小时。

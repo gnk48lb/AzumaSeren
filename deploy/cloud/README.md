@@ -247,7 +247,7 @@ ls -l /home/ubuntu/gnk48-agent/storage/
 cd /home/ubuntu/gnk48-agent
 DB=/home/ubuntu/gnk48-agent/storage/gnk48_agent_collection.db
 STAMP=$(date +%Y%m%d-%H%M%S)
-pgrep -af 'bot.py|main.py' || echo "没有在跑"          # 预期：没有在跑
+pgrep -af 'bot.py|rebuild_knowledge.py' || echo "没有在跑"          # 预期：没有在跑
 systemctl is-active gnk48-bot || true                    # 预期：inactive（还没安装单元时提示 not found 或 inactive 都对）
 find "$DB"/collections/*/partitions -type f | wc -l      # 分区目录下的文件数，演练时是 13
 cp -a "$DB" "/home/ubuntu/gnk48-data/backups/lite-as-copied-$STAMP"      # 还原点：整个 Lite 目录原样拷一份（先 df -h /home 看空间够不够）
@@ -282,7 +282,7 @@ uv run python scripts/fix_lite_paths.py --db "$DB"       # 再预演一次
 先确认第 5b 已经做完（Lite 的路径已修），再确认没有 `bot.py` 和会打开 Milvus Lite 的脚本在运行（Lite 只允许一个进程打开）：
 
 ```bash
-pgrep -af 'bot.py|main.py' || echo "没有在跑"        # 预期：没有在跑
+pgrep -af 'bot.py|rebuild_knowledge.py' || echo "没有在跑"        # 预期：没有在跑
 systemctl is-active gnk48-bot || true                # 预期：inactive（还没安装单元时会提示 not found 或 inactive，都对）
 ```
 
@@ -345,16 +345,15 @@ uv run python scripts/verify_cloud_data.py
 
 ## 7. 影子验证（还没有启用服务）
 
-`main.py` 会打开 Lite，确认第 5b 已经做完再开。用命令行入口验证行为，**整个演练期间不要启动 `bot.py`**（QQ 不能两处同时连）。注意同一时刻只开一个：它们都会打开同一个 Milvus Lite 目录。
+`main.py` 已移除。用**测试机器人**（另备一份含另一套 AppID / Secret 的 `.env`）启动 `bot.py` 演练；确认第 5b 已经做完再开。**不要用生产机器人的 AppID 同时在两处连 QQ**，也注意同一时刻只能有一个进程打开同一个 Milvus Lite 目录。
 
 ```bash
 cd /home/ubuntu/gnk48-agent
-uv run python main.py                    # 以 owner 身份进入
-# 退出后再开：
-uv run python main.py --member shadow    # 以 member 身份（名字只能是字母、数字、下划线）
+# 用测试机器人的 .env（含另一套 AppID / Secret）临时替换或通过环境变量注入后启动：
+uv run python bot.py
 ```
 
-检查清单（owner 与 member 各问几个）：
+在 QQ 私聊里用测试机器人按下面清单验证（owner 与 member 各问几个；用完 `Ctrl+C` 停止）：
 
 - [ ] 知识库问答：问一个资料库里确实有的问题，能答，需要图片时有图。
 - [ ] 图谱问题：问一个要靠 Neo4j 关系才能答的问题（谁和谁合作过）；答不出来就回第 6b 节。
