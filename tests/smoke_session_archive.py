@@ -1402,18 +1402,26 @@ async def test_c10a_reply_wrappers_keep_files():
 async def test_c10b_switch_output_unchanged():
     """/switch 重构成共用解析函数后，它的所有输出与改动前逐字一致。"""
     async with _Svc() as v:
+        # 使用固定 id，避免随机 uuid 撞上 "99" 或下面的 "ab" 多义前缀
+        s1 = "cc011111" + "0" * 24
+        s2 = "dd022222" + "0" * 24
+        v.store._conn.execute(
+            "INSERT INTO sessions(id, title, created_at, updated_at, processed_seq, user_id) VALUES (?,?,?,?,0,'owner')",
+            (s1, "", 100.0, 100.0),
+        )
+        v.store.set_active_session(s1, user_id="owner")
         await _say(ID, "话一")
-        s1 = _sid("owner")
-        await _say(ID, "/new 话二")
-        s2 = _sid("owner")
+        v.store._conn.execute(
+            "INSERT INTO sessions(id, title, created_at, updated_at, processed_seq, user_id) VALUES (?,?,?,?,0,'owner')",
+            (s2, "话二", 200.0, 200.0),
+        )
+        v.store.set_active_session(s2, user_id="owner")
         await _say(ID, "话二的内容")
         v.set_updated(s1, 100.0)
         v.set_updated(s2, 200.0)
         assert (await _say(ID, "/switch")).text == "用法：/switch <序号或id前缀>（先用 /sessions 查看列表）。"
         assert (await _say(ID, "/switch nosuch")).text == "没有找到会话「nosuch」，用 /sessions 查看列表。"
-        assert (
-            (await _say(ID, "/switch 99")).text == _not_found("99") or s1.startswith("99") or s2.startswith("99")
-        )  # 随机 uuid 偶尔以 99 开头
+        assert (await _say(ID, "/switch 99")).text == _not_found("99")
         assert (await _say(ID, f"/switch {s2[:8]}")).text == f"已经在会话 {s2[:8]}「话二」里了。"
         assert (await _say(ID, "/switch 2")).text == f"已切换到会话 {s1[:8]}「话一」（1轮）。"
         assert _sid("owner") == s1
