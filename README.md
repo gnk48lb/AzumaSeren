@@ -648,6 +648,7 @@ DeepAgentsRefactor/
 │   │   ├── outbox.py         # 多模态消息发件箱旁路（图片发件箱 + cloud 的文件发件箱，同名后者覆盖）
 │   │   ├── hitl.py           # 人工授权 (HITL) 辅助与中断恢复
 │   │   ├── steering.py       # 运行中插话（cloud）：SteerSession、pull_pending、SteeringMiddleware（步骤边界并入补充）
+│   │   ├── turn_info.py      # 主管回合信息（ContextVar）：用户原话 inputs、代码回执 receipts、已转发下标 forwarded（只用标准库）
 │   │   ├── progress.py       # 阶段性进度汇报（cloud）：ProgressChannel（延迟 / 委派门控 / 护栏 / 熔断）、sanitize 与模板兜底、contextvars 绑定、ProgressMiddleware（只用 awrap_model_call，不增加图节点）
 │   │   ├── image_stash.py    # 用户图片的进程内暂存（LRU + 空闲滑动 TTL）、水合窗口规则与 VisionHydrationMiddleware（发给模型的瞬间还原图片，图状态里只有文字占位）
 │   │   ├── cli_logger.py     # Agent 执行脉络（LLM / 工具 / 委派 / HITL / 回合）的 logging 记录与角色识别：文件写全文，终端画框线预览
@@ -663,6 +664,7 @@ DeepAgentsRefactor/
 │   │   ├── modal_image.py    # Modal 命名镜像的纯定义（apt / pip 列表、环境变量、字体自检、build_image）；由 scripts/build_modal_image.py 使用
 │   │   ├── session_store.py  # 会话 / 事件日志 / 挂起态 / 每用户活动会话指针 / users 表 / 会话归档 archived_at（标准库 sqlite3，sessions.db，schema v3）
 │   │   ├── schedule_store.py # 定时任务存储：jobs / runs / meta（标准库 sqlite3，独立的 schedules.db，原子认领、错过窗口、重启恢复）
+│   │   ├── job_store.py      # 后台异步 job 存储：jobs / job_inbox / job_deliveries / meta（标准库 sqlite3，独立的 jobs.db，状态机 CAS、收件箱、幂等投递、文件落盘与保留期清理）
 │   │   ├── web_store.py      # 网页登录存储：login_codes / web_sessions / meta（标准库 sqlite3，独立的 web.db，只存 SHA-256 哈希，原子兑换）
 │   │   ├── sqlite_base.py    # SQLite 存储公共骨架：单连接 + RLock、WAL、BEGIN IMMEDIATE 写事务（session_store / schedule_store / web_store 共用）
 │   │   ├── checkpointer.py   # LangGraph checkpoint 的 AsyncSqliteSaver 打开 / 关闭 / 嵌套命名空间清理（checkpoints.db）
@@ -819,7 +821,9 @@ DeepAgentsRefactor/
 │   ├── test_infra_logging.py # 基础设施层：AST 钉住级别、_console 先脱敏不带栈（共享道）
 │   ├── test_web_auth.py      # 网页登录认证层（2.19）：登录码、并发兑换、会话失效、限速、无明文、配置回落（共享道）
 │   ├── test_web_command.py   # /web 与 /web off 命令：CLI 拒绝、未开启 / 非 cloud 不建库、无 URL、不落入 /reset（共享道）
-│   └── test_web_routes.py    # 网页登录路由层与挂载守卫：cookie、CSRF、限速与代理 IP、CSP、无文档端点（共享道）
+│   ├── test_web_routes.py    # 网页登录路由层与挂载守卫：cookie、CSRF、限速与代理 IP、CSP、无文档端点（共享道）
+│   ├── test_job_store.py     # job 存储层（契约 §4）：状态机与终态不可变、并发分配 number、收件箱原子取走、投递幂等、重启恢复、过期清理与文件删除（共享道）
+│   └── test_turn_info.py     # 回合信息（契约 §5）：并入插话进 inputs、正常与失败回复末尾追加回执、空正文只含回执、web 回合 channel（共享道）
 ├── logs/                     # 应用日志（server 默认写 bot.log，按天切分、保留 30 天、总量 200 MB；已忽略）
 ├── storage/                  # 运行时持久化目录（Milvus DB、sessions.db、checkpoints.db 等，已忽略）
 ├── bot.py                    # NoneBot2 QQ 机器人与 Web 生产入口
@@ -858,6 +862,7 @@ uv sync
 - `QQ_IMAGE_MAX_MB`（默认 10）、`QQ_IMAGE_DOWNLOAD_TIMEOUT_SECONDS`（默认 15）、`QQ_IMAGE_MAX_PER_MESSAGE`（默认 4）、`VISION_IMAGE_MAX_SIDE`（默认 1600）、`VISION_IMAGE_QUALITY`（默认 85）、`VISION_STASH_MAX_ITEMS`（默认 64）、`VISION_STASH_TTL_SECONDS`（默认 1800）、`VISION_HYDRATE_RECENT_MESSAGES`（默认 2）、`VISION_HYDRATE_MAX_IMAGES`（默认 8）：原生识图的下载 / 缩放 / 暂存 / 还原窗口参数（可选，写错回落、越界夹紧），见 2.15。
 - `SCHEDULER_ENABLED`（可选，默认 `false`）及 `DEFAULT_TIMEZONE`（默认 `Asia/Taipei`）、`SCHEDULES_DB_PATH`、`SCHEDULER_MAX_JOBS_OWNER` / `SCHEDULER_MAX_JOBS_MEMBER`（默认 30 / 5）、`SCHEDULER_MIN_INTERVAL_MINUTES`（30）、`SCHEDULER_MISFIRE_GRACE_SECONDS`（900）、`SCHEDULER_LOCK_WAIT_SECONDS`（60）、`SCHEDULER_MAX_CONCURRENT_RUNS`（2）、`SCHEDULER_PUSH_MAX_CHARS`（1500）、`SCHEDULER_PUSH_MIN_INTERVAL_SECONDS`（0.5）、`SCHEDULER_MAX_CONSECUTIVE_FAILURES`（3）、`SCHEDULER_RETRY_MAX` / `SCHEDULER_RETRY_DELAY_SECONDS`（3 / 30）：定时任务与主动推送的总开关、业务时区与各项限额，默认值与说明见 2.12 与 `.env.example`；开启后重启 `bot.py`，VPS 上要把系统时区与 `DEFAULT_TIMEZONE` 对齐。
 - `WEB_ENABLED`（默认 `false`）、`WEB_DB_PATH`（默认 `storage/web.db`）、`WEB_COOKIE_SECURE`（默认 `true`）、`WEB_TRUST_PROXY`（默认 `false`）：cloud 形态网页登录开关、SQLite 路径、`__Host-` / `Secure` cookie 与 `https` `Origin` 校验开关、以及是否仅在回环对端信任 `CF-Connecting-IP`；非法值平滑回落到默认值，不在 import 时崩溃。登录码 5 分钟与会话 30 天为代码常量，见 2.19。
+- `JOB_MAX_RUNNING_PER_USER`（默认 3，1–8；实际值不超过 `MODAL_MAX_SANDBOXES_PER_USER - 1` 且至少 1）、`JOB_MAX_QUEUED_PER_USER`（默认 5，0–20）、`JOB_MAX_RUNNING_GLOBAL`（默认 8，1–32；实际值不超过 `MODAL_MAX_SANDBOXES_TOTAL - 1` 且至少 1）、`JOB_MAX_TOOL_CALLS`（默认 40，5–200）、`JOB_TIMEOUT_SECONDS`（默认 1800，60–3300）、`JOB_MAX_INBOX`（默认 10，1–30）、`JOB_REPORT_MAX_CHARS`（默认 1500，200–5000）、`JOB_DAILY_MINUTES_PER_MEMBER`（默认 0，0–100000，0 = 不限制）、`JOB_RETENTION_DAYS`（默认 14，1–90）、`JOBS_DB_PATH`（默认 `storage/jobs.db`）、`JOB_FILES_DIR`（默认 `storage/job_files`）：后台异步 job 的配额、超时与存储路径配置（可选，非法值回落默认、越界值夹紧），详见 `.env.example` 与 `docs/phoenix-contract.md` §17。
 - `QQ_FILE_*` / `QQ_INBOX_TTL_DAYS`（可选）：QQ 文件接收的总开关、member 开关、单文件大小、下载期限、数量与并发限制、inbox 保留天数、清单长度与文件名显示方式，全部有默认值，见 2.4「QQ 文件接收」与 `.env.example`。
 - `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET`（可选）：Modal 云端沙箱令牌（member 的 CodeAgent 用）。**不配置则 member 没有代码能力，行为与阶段 1 一致**；令牌只放在 `.env` 里，绝不会传进沙箱。另有一组 `MODAL_*` 旁路可调项（总开关 `MODAL_DISABLED`、镜像名、CPU / 内存、空闲超时、每用户 / 全局沙箱上限、是否断网、中止方式 `MODAL_INTERRUPT_MODE`、审计日志路径……），默认值与说明见 `.env.example` 与 2.4；费用上限要在 Modal 控制台设。文件成果交付的配置（仅 `DEPLOY_MODE=cloud` 生效）：`CLOUD_FILE_DELIVERY_ENABLED`、`DELIVERY_MAX_FILE_MB`（默认 5）、`DELIVERY_MAX_FILES_PER_TURN`（默认 3）、`DELIVERY_MAX_TOTAL_MB`（默认 15）、`QQ_PASSIVE_REPLY_LIMIT`（默认 4）、`DELIVERY_EXTRA_EXTS` / `DELIVERY_DENY_EXTS`，写错的值回落默认或夹紧；调用方用 `config.file_delivery_active()` 判断是否生效（每次现读，不缓存）。
 

@@ -26,7 +26,7 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage
 
-from app.runtime import image_stash
+from app.runtime import image_stash, turn_info
 
 logger = logging.getLogger(__name__)
 
@@ -126,13 +126,15 @@ async def pull_pending(steer: SteerSession | None = None) -> list[HumanMessage]:
         messages.append(msg)
 
     steer.consumed_seq = max(steer.consumed_seq, max(e.seq for e in events))
+    info = turn_info.current()
     for ev in events:
         payload = ev.payload if isinstance(ev.payload, dict) else {}
-        if payload.get("has_image"):
-            continue
         original = str(payload.get("text", "")).strip()
         if original:
-            steer.injected_texts.append(original)
+            if info is not None:
+                info.inputs.append(original)
+            if not payload.get("has_image"):
+                steer.injected_texts.append(original)
     logger.info(f"💬 [steering] 并入 {len(messages)} 条补充（会话 {steer.session_id[:8]}，seq {steer.consumed_seq}）")
     return messages
 

@@ -18,6 +18,8 @@ class RequestContext:
 
     raw_id：平台原始 ID（QQ openid；CLI 为 "cli"），定时任务据此取推送目标，由代码填写，模型无法指定。
     is_scheduled：这一轮是无人值守的定时任务，没有任何人在对话里；require_owner() 对它一律拒绝。
+    channel：本轮来源渠道（"chat" 表示 QQ，"web" 表示网页端）。
+    job_id：后台 job 运行时的 job id，主管回合为空串。
     """
 
     user_id: str
@@ -25,6 +27,8 @@ class RequestContext:
     is_owner: bool
     raw_id: str = ""
     is_scheduled: bool = False
+    channel: str = "chat"
+    job_id: str = ""
 
 
 _current: contextvars.ContextVar[RequestContext | None] = contextvars.ContextVar("request_context", default=None)

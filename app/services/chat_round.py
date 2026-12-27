@@ -15,7 +15,7 @@ from langgraph.types import Command
 from app import config
 from app.infra import checkpointer, modal_sandbox, session_store
 from app.memory import extractor, injector
-from app.runtime import cli_logger, hitl, image_stash, outbox, progress, steering
+from app.runtime import cli_logger, hitl, image_stash, outbox, progress, steering, turn_info
 from app.services import (
     chat_state,
     file_staging,
@@ -189,9 +189,14 @@ async def wake(session_id: str, *, turn_start: float | None = None, raw_id: str 
     started = turn_start if turn_start is not None else time.perf_counter()
     cfg = _run_config(session_id, user_id)
     is_owner = user_id == OWNER_USER_ID
+    channel = "web" if chat_state._turn_source.get() == "web" else "chat"
     token = set_request_context(
-        RequestContext(user_id=user_id, session_id=session_id, is_owner=is_owner, raw_id=raw_id)
+        RequestContext(user_id=user_id, session_id=session_id, is_owner=is_owner, raw_id=raw_id, channel=channel)
     )
+    info = turn_info.current()
+    ti_token = None
+    if info is None:
+        info, ti_token = turn_info.begin(turn_id=logctx.current_turn() or logctx.new_turn_id(), channel=channel)
     sem = None if is_owner else _member_semaphore()
     reply: ChatReply | None = None
     steer = steer_token = None
@@ -226,6 +231,9 @@ async def wake(session_id: str, *, turn_start: float | None = None, raw_id: str 
                     if steer is not None:
                         steer.consumed_seq = max(steer.consumed_seq, ev.seq)
                     if ev.type == "user_message":
+                        ev_text = str(ev.payload.get("text", "")).strip() if isinstance(ev.payload, dict) else ""
+                        if ev_text:
+                            info.inputs.append(ev_text)
                         reply = await _run_user_message(session_id, user_id, ev, agent, cfg, started)
                     elif ev.type == "approval":
                         reply = await _run_approval(session_id, user_id, ev, agent, cfg, started)
@@ -278,6 +286,8 @@ async def wake(session_id: str, *, turn_start: float | None = None, raw_id: str 
                 if h is not None and h.steer is steer:
                     h.steer = None
                 steering.end(steer_token)
+            if ti_token is not None:
+                turn_info.end(ti_token)
             reset_request_context(token)
     return reply
 
@@ -583,9 +593,12 @@ async def _finalize_round(
     except Exception as e:
         logger.warning(f"⚠️ [会话日志镜像失败]: {e}", exc_info=True)
 
+    info = turn_info.current()
+    receipts = [clean for r in (info.receipts if info is not None else ()) if (clean := str(r).strip())]
+
     if hitl.has_pending_interrupts(after_state):
         pending_images = outbox.current()
-        warning = hitl.format_hitl_warning(after_state)
+        warning = turn_info.append_receipts(hitl.format_hitl_warning(after_state), receipts)
         # 挂起态（原话 + 已产生的图片）落库，重启后用户回复 Y/N 仍能恢复；不做任何 checkpoint 清理
         store.save_turn_state(session_id, memory_text, pending_images)
         store.emit_event(session_id, "approval_request", {"text": warning})
@@ -600,10 +613,17 @@ async def _finalize_round(
 
     final_text = _final_text_of(state_msgs)
 
-    # cloud 的文件交付：本轮 CodeAgent 交付的成品文件（没有文件时 round_files 是 []，下面的行为与以前逐字相同）
+    # cloud 的文件交付：本轮 CodeAgent 交付的成品文件（没有文件且没有回执时，行为与以前逐字相同）
     round_files = outbox.current_files()
     if not final_text:
-        final_text = f"已为你生成 {len(round_files)} 个文件。" if round_files else "（没有生成回复）"
+        if round_files:
+            final_text = f"已为你生成 {len(round_files)} 个文件。"
+        elif receipts:
+            final_text = ""
+        else:
+            final_text = "（没有生成回复）"
+    if receipts:
+        final_text = turn_info.append_receipts(final_text, receipts)
 
     round_images = outbox.current()
     # 图片 / 文件字节永远不进事件日志，只记张数与文件名；网页回合额外写 origin 与已落盘的脱敏 artifact 描述

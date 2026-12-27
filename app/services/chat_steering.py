@@ -9,7 +9,7 @@ from langgraph.errors import GraphRecursionError
 
 from app import config
 from app.infra import session_store
-from app.runtime import cli_logger, hitl
+from app.runtime import cli_logger, hitl, turn_info
 from app.services import chat_state
 from app.services.chat_round import _emit_user_message, _prepare_images, wake
 from app.services.chat_state import _agent_for, _current_turns, _run_cancellable, _state_config, _waiting_followups
@@ -17,7 +17,7 @@ from app.services.chat_types import _BLOCKED_TEXT, ChatReply, _TurnHandle
 from app.utils.identity import (
     Identity,
 )
-from app.utils.logctx import log_scope
+from app.utils.logctx import current_turn, log_scope, new_turn_id
 
 logger = logging.getLogger(__name__)
 
@@ -35,14 +35,16 @@ def _failure_reply(exc: BaseException, turn_start: float) -> ChatReply:
 
     vision_rejected 标记由 VisionHydrationMiddleware 在拒图的源头打上（模型对带图请求返回 400 / 413 / 422，那张图已被踢出暂存）：
     给用户一句明确的话，而不是笼统的“处理时出了点问题”。"""
+    info = turn_info.current()
+    receipts = info.receipts if info is not None else ()
     if getattr(exc, "vision_rejected", False):
         logger.warning(f"⚠️ [vision] 模型拒收图片，本轮结束: {type(exc).__name__}", exc_info=exc)
-        msg = "当前模型无法处理这张图片，请换一张图片或用文字描述后再试。"
+        msg = turn_info.append_receipts("当前模型无法处理这张图片，请换一张图片或用文字描述后再试。", receipts)
         cli_logger.log_turn_end(msg, 0, False, time.perf_counter() - turn_start, outcome="error")
         return ChatReply(msg, [])
     if isinstance(exc, GraphRecursionError):
         logger.warning(f"[WARN] 任务步骤超限 (GraphRecursionError): {exc}")
-        msg = "这个任务步骤太多，我先停下了，可以拆成几步再试。"
+        msg = turn_info.append_receipts("这个任务步骤太多，我先停下了，可以拆成几步再试。", receipts)
         cli_logger.log_turn_end(msg, 0, False, time.perf_counter() - turn_start, outcome="recursion_limit")
         return ChatReply(
             text=msg,
@@ -52,7 +54,10 @@ def _failure_reply(exc: BaseException, turn_start: float) -> ChatReply:
     if isinstance(exc, asyncio.TimeoutError):
         timeout_minutes = max(1, config.AGENT_TURN_TIMEOUT_SECONDS // 60)
         logger.warning(f"[WARN] 任务运行超时 (超过 {config.AGENT_TURN_TIMEOUT_SECONDS} 秒)")
-        msg = f"这次处理超过 {timeout_minutes} 分钟还没完成，我先停下了，可以换个说法或拆成几步再试。"
+        msg = turn_info.append_receipts(
+            f"这次处理超过 {timeout_minutes} 分钟还没完成，我先停下了，可以换个说法或拆成几步再试。",
+            receipts,
+        )
         cli_logger.log_turn_end(msg, 0, False, time.perf_counter() - turn_start, outcome="timeout")
         return ChatReply(
             text=msg,
@@ -60,8 +65,9 @@ def _failure_reply(exc: BaseException, turn_start: float) -> ChatReply:
             awaiting_approval=False,
         )
     logger.error(f"❌ [回合失败] 本轮处理出错: {type(exc).__name__}", exc_info=exc)
-    cli_logger.log_turn_end("处理时出了点问题，请稍后再试", 0, False, time.perf_counter() - turn_start, outcome="error")
-    return ChatReply("处理时出了点问题，请稍后再试", [])
+    msg = turn_info.append_receipts("处理时出了点问题，请稍后再试", receipts)
+    cli_logger.log_turn_end(msg, 0, False, time.perf_counter() - turn_start, outcome="error")
+    return ChatReply(msg, [])
 
 
 async def _queue_followup(
@@ -120,12 +126,15 @@ async def _queue_followup(
                 turn_start = time.perf_counter()
                 channel = "web" if chat_state._turn_source.get() == "web" else "chat"
                 cli_logger.log_turn_start(text, image_url, channel=channel)
+                _ti, ti_token = turn_info.begin(turn_id=current_turn() or new_turn_id(), channel=channel)
                 try:
                     return await _run_cancellable(
                         _run_taken_over(uid, sid, my_seq, turn_start, identity.raw_id), uid, sid, turn_start
                     )
                 except Exception as e:  # CancelledError 是 BaseException，不吞：调用方自己被取消照常传播
                     return _failure_reply(e, turn_start)
+                finally:
+                    turn_info.end(ti_token)
     finally:
         _uncount()
 

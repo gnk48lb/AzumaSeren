@@ -42,7 +42,7 @@ from app import config
 from app.agents import orchestrator
 from app.infra import checkpointer, modal_sandbox, models, schedule_store, session_store
 from app.memory import injector  # noqa: F401  re-export：测试经 chat_service.injector 打补丁
-from app.runtime import cli_logger, hitl, image_stash, progress, trace_recorder
+from app.runtime import cli_logger, hitl, image_stash, progress, trace_recorder, turn_info
 from app.services import (
     chat_commands,
     chat_state,
@@ -740,9 +740,16 @@ async def _process_unblocked(text: str, image_url: str | Sequence[str] | None, i
             # 必须在 _run_cancellable 里的 asyncio.create_task 之前绑定（任务创建时复制 context）；
             # except 在 with 之外，_failure_reply 要在 except 里再开一次（sid 为 None 时 log_scope 不覆盖）
             with log_scope(session_id=sid):
-                return await _run_cancellable(
-                    _run_turn(uid, sid, text, image_url, turn_start, raw_id=identity.raw_id), uid, sid, turn_start
-                )
+                # 在 _run_cancellable 建子任务前绑定 TurnInfo：子任务内追加的回执在超时 / 异常回到外层 _failure_reply 时仍可见
+                _ti, ti_token = turn_info.begin(turn_id=current_turn() or new_turn_id(), channel=channel)
+                try:
+                    return await _run_cancellable(
+                        _run_turn(uid, sid, text, image_url, turn_start, raw_id=identity.raw_id), uid, sid, turn_start
+                    )
+                except Exception as e:
+                    return _failure_reply(e, turn_start)
+                finally:
+                    turn_info.end(ti_token)
 
         except (
             Exception

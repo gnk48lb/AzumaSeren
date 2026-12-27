@@ -502,3 +502,27 @@ WEB_ENABLED = _env_bool("WEB_ENABLED", False)
 WEB_DB_PATH = _resolve_path((os.getenv("WEB_DB_PATH") or "").strip() or "storage/web.db")
 WEB_COOKIE_SECURE = _env_bool("WEB_COOKIE_SECURE", True)
 WEB_TRUST_PROXY = _env_bool("WEB_TRUST_PROXY", False)
+
+# ── 后台异步 job（见 docs/phoenix-contract.md §17）──
+# 全部读环境变量、超界夹紧、非法值回落默认，不在 import 时崩溃。
+JOB_MAX_RUNNING_PER_USER = _env_clamped_int("JOB_MAX_RUNNING_PER_USER", 3, 1, 8)
+JOB_MAX_QUEUED_PER_USER = _env_clamped_int("JOB_MAX_QUEUED_PER_USER", 5, 0, 20)
+JOB_MAX_RUNNING_GLOBAL = _env_clamped_int("JOB_MAX_RUNNING_GLOBAL", 8, 1, 32)
+JOB_MAX_TOOL_CALLS = _env_clamped_int("JOB_MAX_TOOL_CALLS", 40, 5, 200)
+JOB_TIMEOUT_SECONDS = _env_clamped_int("JOB_TIMEOUT_SECONDS", 1800, 60, 3300)
+JOB_MAX_INBOX = _env_clamped_int("JOB_MAX_INBOX", 10, 1, 30)
+JOB_REPORT_MAX_CHARS = _env_clamped_int("JOB_REPORT_MAX_CHARS", 1500, 200, 5000)
+JOB_DAILY_MINUTES_PER_MEMBER = _env_clamped_int("JOB_DAILY_MINUTES_PER_MEMBER", 0, 0, 100000)
+JOB_RETENTION_DAYS = _env_clamped_int("JOB_RETENTION_DAYS", 14, 1, 90)
+JOBS_DB_PATH = _resolve_path((os.getenv("JOBS_DB_PATH") or "").strip() or "storage/jobs.db")
+JOB_FILES_DIR = _resolve_path((os.getenv("JOB_FILES_DIR") or "").strip() or "storage/job_files")
+
+
+def effective_job_max_running_per_user() -> int:
+    """单用户实际并发上限：min(JOB_MAX_RUNNING_PER_USER, MODAL_MAX_SANDBOXES_PER_USER - 1)，至少 1。"""
+    return max(1, min(JOB_MAX_RUNNING_PER_USER, MODAL_MAX_SANDBOXES_PER_USER - 1))
+
+
+def effective_job_max_running_global() -> int:
+    """全局实际并发上限：min(JOB_MAX_RUNNING_GLOBAL, MODAL_MAX_SANDBOXES_TOTAL - 1)，至少 1。"""
+    return max(1, min(JOB_MAX_RUNNING_GLOBAL, MODAL_MAX_SANDBOXES_TOTAL - 1))

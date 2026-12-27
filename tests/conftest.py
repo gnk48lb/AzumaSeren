@@ -43,6 +43,8 @@ for _k, _fname in {
     "SESSIONS_DB_PATH": "sessions.db",
     "CHECKPOINT_DB_PATH": "checkpoints.db",
     "SCHEDULES_DB_PATH": "schedules.db",
+    "JOBS_DB_PATH": "jobs.db",
+    "JOB_FILES_DIR": "job_files",
     "WEB_DB_PATH": "web.db",
     "MILVUS_DB_PATH": "milvus.db",
 }.items():  # 双保险：这几个现在没有测试写，但以后新增写入也不会落到真实 storage/
