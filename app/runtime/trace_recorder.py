@@ -9,7 +9,6 @@
 - 任何异常都不会影响回合，只在第一次出错时 WARNING 一行。
 """
 
-import ast
 import contextvars
 import hashlib
 import json
@@ -262,7 +261,7 @@ def _extract_exit_code(artifact: Any) -> int | None:
 
 def _is_error_content(content: Any) -> bool:
     if isinstance(content, dict):
-        return "error" in content
+        return bool(content.get("error"))
     if isinstance(content, str):
         text = content.strip()
         if text.startswith("Error:"):
@@ -270,15 +269,9 @@ def _is_error_content(content: Any) -> bool:
         if text.startswith("{") and text.endswith("}"):
             try:
                 parsed = json.loads(text)
-                return isinstance(parsed, dict) and "error" in parsed
+                return isinstance(parsed, dict) and bool(parsed.get("error"))
             except (ValueError, TypeError):
-                pass
-            if len(text) <= 65536:
-                try:
-                    parsed = ast.literal_eval(text)
-                    return isinstance(parsed, dict) and "error" in parsed
-                except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
-                    return False
+                return False
     return False
 
 

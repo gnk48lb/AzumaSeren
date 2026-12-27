@@ -501,7 +501,13 @@ def test_tool_end_classifies_error_and_nonzero_exit(trace_env):
     cases = [
         ("status_err", ToolMessage(content="ok text", tool_call_id="c1", status="error")),
         ("raw_dict_err", {"error": "boom"}),
-        ("dict_err", ToolMessage(content={"error": "boom"}, tool_call_id="c2", status="success")),
+        ("dict_err", ToolMessage(content={"result": 1, "error": None}, tool_call_id="c2", status="success")),
+        ("json_err_zero", ToolMessage(content='{"result": 1, "error": 0}', tool_call_id="c2b", status="success")),
+        ("json_err_empty", ToolMessage(content='{"result": 1, "error": ""}', tool_call_id="c2c", status="success")),
+        ("json_err_false", ToolMessage(content='{"result": 1, "error": false}', tool_call_id="c2d", status="success")),
+        ("json_err_list", ToolMessage(content='{"result": 1, "error": []}', tool_call_id="c2e", status="success")),
+        ("json_err_obj", ToolMessage(content='{"result": 1, "error": {}}', tool_call_id="c2f", status="success")),
+        ("py_repr_dict", ToolMessage(content="{'error': 'not json'}", tool_call_id="c2g", status="success")),
         ("json_err", ToolMessage(content='{"error": "bad param", "code": 400}', tool_call_id="c3", status="success")),
         ("prefix_err", ToolMessage(content="Error: file not found", tool_call_id="c4", status="success")),
         (
@@ -549,7 +555,13 @@ def test_tool_end_classifies_error_and_nonzero_exit(trace_env):
     by_name = {e["name"]: e for e in _load_events(trace_file) if e["event"] == "tool_end"}
     assert by_name["status_err"]["status"] == "error"
     assert by_name["raw_dict_err"]["status"] == "error"
-    assert by_name["dict_err"]["status"] == "error"
+    assert by_name["dict_err"]["status"] == "success"
+    assert by_name["json_err_zero"]["status"] == "success"
+    assert by_name["json_err_empty"]["status"] == "success"
+    assert by_name["json_err_false"]["status"] == "success"
+    assert by_name["json_err_list"]["status"] == "success"
+    assert by_name["json_err_obj"]["status"] == "success"
+    assert by_name["py_repr_dict"]["status"] == "success"
     assert by_name["json_err"]["status"] == "error"
     assert by_name["prefix_err"]["status"] == "error"
     assert by_name["cmd_err"]["status"] == "error"
