@@ -1,7 +1,15 @@
 # S1-1 沙箱前置改造：分锁、钉住、产物轮转
 
-仓库 `gnk48lb/AzumaSeren`，前置：S0-3 已合入。开工前读 `AGENTS.md`（注意 modal 模块的结构约束和静态扫描）、`docs/phoenix-contract.md` §16、§17。
+仓库 `gnk48lb/AzumaSeren`，前置：S0-3 已合入（`5dae650`）。开工前读 `AGENTS.md`（注意 modal 模块的结构约束和静态扫描）、`docs/phoenix-contract.md` §16、§17。
 本卡即已确认的计划，可直接实施。用户可见行为不变。
+
+## 开工前顺手清理（单独一个提交）
+
+`main.py` 已删，文档里还有让人运行它的说明：
+
+- `deploy/cloud/README.md` 第 7 节“影子验证”：改成用测试机器人（另一套 AppID / Secret 的 `.env`）启动 `bot.py` 演练；两处 `pgrep -af 'bot.py|main.py'` 改成 `'bot.py|rebuild_knowledge.py'`。
+- `README.md`：删掉 `main.py --run-scheduler` 那段命令行说明，日志装配一节里关于 `main.py` 的表述一并改。
+- `.env.example` 里“python main.py = cli”的注释。
 
 ## 背景（已核实）
 

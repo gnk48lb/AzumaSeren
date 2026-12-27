@@ -12,7 +12,7 @@
    - 启动断言改为覆盖新结构：同步子 agent 只能是 Knowledge / Media / Map；主管没有任何沙箱执行工具；定时图没有 job 工具；工作台断言施加在 job agent 上；
    - 不要给主图加 `before_* / after_*` 中间件。
 3. `app/agents/running_jobs.py`：`RunningJobsMiddleware`（只用 wrap 类钩子，不写 state），挂到聊天图。
-4. 主管提示词：代码能力分支里把委派 CodeAgent 的段落换成契约 §14 的规则。尽量只改该分支，无代码能力的版本不动；更新哈希基线并注明原因。
+4. 主管提示词：代码能力分支里把委派 CodeAgent 的段落换成契约 §14 的规则。尽量只改该分支，无代码能力的版本不动；更新 `tests/test_prompt_baselines.py` 里对应的哈希并注明原因，其余哈希不得变化。
 5. `grep -rn "CodeAgent" app plugins`：凡是模型或用户会看到、指向同步委派的措辞（上传文件提示块、工具说明等）改为派活的说法。
 6. 删掉主管回合超时、出错、`/stop` 路径上的沙箱中断（契约 §15）。
 7. 调整依赖旧结构的测试（如按下标断言中间件的用例），`README.md`、`AGENTS.md` 更新架构描述。
