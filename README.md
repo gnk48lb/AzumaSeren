@@ -6,10 +6,10 @@
 
 ## 1. 项目简介
 
-GNK48-Agent 采用声明式主智能体配合垂直领域子专家架构。主 Agent 基于 ReAct 循环进行意图分析与全局任务规划，通过 deepagents 内置的 `task` 工具将子任务委派给各个领域专家；针对涉及敏感操作的专家，通过编译式 LangGraph 子图实现单步 Human-in-the-loop (HITL) 动态授权与状态隔离。
+GNK48-Agent 采用声明式主智能体配合垂直领域子专家架构（S0-3 起仅保留 `cloud` 运行形态，已移除 desktop / 本机 Docker / 宿主机命令 / MCP / 浏览器自动化 / `main.py`）。主 Agent 基于 ReAct 循环进行意图分析与全局任务规划，通过 deepagents 内置的 `task` 工具将子任务委派给各个领域专家。
 
 **主要功能**
-- 多智能体问答与任务执行：知识 / 媒体 / 地图 / 代码 / 浏览器 / 文件 / 桌面七类专家按需委派（见 2.3）。
+- 多智能体问答与任务执行：知识 / 媒体 / 地图 / 云端代码（Modal）四类专家按需委派（见 2.3）。
 - 多用户（owner / member）：能力在编译期门控，member 只有资料库、媒体、地图与云端代码沙箱（见 2.4）。
 - QQ 文件接收：先发文件、再用文字提问（见 2.4）。
 - 原生识图：用户发来的图片由主管模型直接看，不再经 VLM 翻译成检索指令（见 2.15）。
@@ -40,8 +40,7 @@ L0 Config & Utils    (app/config.py, app/utils/*)
 - 同层不同子包互不 import（`runtime` ↔ `infra`、`knowledge` ↔ `memory` 相互隔离）。
 - `app/tools/*_tools.py` 之间互不 import。
 - `app/agents/experts/*` 各专家之间互不 import。
-- `app.bootstrap` 仅在应用最顶层入口由 `main.py` / `bot.py` 调用，`app/` 内部禁止 import 它。
-- `mcp_servers/` 独立于应用层，禁止 import `app.*`。
+- `app.bootstrap` 仅在应用最顶层入口由 `bot.py` 等入口调用，`app/` 内部禁止 import 它。
 
 ### 2.2 主 Agent 与 Task 委派
 - **Main Agent (Orchestrator)**: 运行 ReAct 决策循环，负责分析用户意图、协调任务依赖、汇总专家汇报并最终回复用户。
@@ -52,10 +51,9 @@ L0 Config & Utils    (app/config.py, app/utils/*)
 1. **KnowledgeAgent**: 知识检索专家，优先检索本地 Milvus 知识库 (`rag`)，无果且具时效性时通过 Tavily 全网搜索 (`web_search`)；时间类问题由主 Agent 通过自己挂载的 get_current_time 就地回答，KnowledgeAgent 不挂载该工具。
 2. **MediaAgent**: 成人影视专家，同时挂载 Neo4j 知识图谱检索 (`av_graph_rag`) 与 MySQL 只读查询 (`execute_sql`)：图谱负责实体 / 合作关系网络与题材标签，数据库负责身高、罩杯、出生年份等精确属性过滤与发行年份统计，复合问题由它自己组合完成。
 3. **MapAgent**: 地理与出行专家，挂载高德地图本地工具（共 12 个高德本地 Tool），支持天气查询、周边检索、路径规划与地理编码。约定：路线、周边搜索、测距的位置参数既可传文字地址也可传'经度,纬度'，工具内部自动解析（文字地址跨城有歧义时会报错要求补城市）；只有 maps_regeocode 必须传坐标。
-4. **CodeAgent**: 代码执行与数据分析沙箱工作台。基于 deepagents 的 `CompiledSubAgent` 模式，挂载 `FilesystemMiddleware`（提供 `ls`、`read_file`、`write_file`、`edit_file`、`glob`、`grep`、`execute` 7 个沙箱工具，故意不含 `delete` 工具）与快捷通道 `execute_python_code`。通过 `/workspace/...` 只读访问用户工作区，沙箱专属可读写会话工作目录为 `/work/...`（脚本、数据与多文件处理），专属交付箱为 `/work/outputs/...`（生成的图表由 `SandboxOutputsMiddleware` 统一按指纹提取并自动推送到模型与用户发件箱）。绘图规范由 Skill `matplotlib-chart` 提供，数据分析规范由 Skill `data-analysis` 提供。沙箱预置中文字体、热启动支持与流式输出截断。**owner 用本机 Docker 沙箱，member 用 Modal 云端沙箱**（见 2.4「member 的云端 CodeAgent」），两者的代码路径完全分开：上面这段（`/workspace` 只读访问等）说的是 owner 的 Docker 版。
-5. **BrowserAgent**: 浏览器自动化专家，基于 Playwright/browser-use 操控真实浏览器（可见模式），处理网页端交互。
-6. **FileAgent (HITL)**: 本地文件专家，内置 FilesystemMiddleware + FilesystemBackend + 原生 HITL。提供工具：`ls`/`glob`/`grep`/`read_file` 免授权，`convert_to_markdown`（由 markitdown-mcp 提供，支持富文档转 Markdown），`write_file`/`edit_file`/`create_directory`/`move_file` 需授权，删除 = 移动到 archive_trash 归档；另有自定义工具 `run_host_command`（在用户 Windows 宿主机上执行命令，仅少数只读状态查询如 `git status` 免授权，其余需授权，见 2.10）。文件工具只能在 workspace 工作区内操作；`run_host_command` 不受路径限制（仅以工作区根目录作为 cwd）。转换结果过大时会暂存到 `/_artifacts/large_tool_results/<id>`，FileAgent 用 `read_file` 分页读回。
-7. **DesktopAgent (HITL)**: 桌面操作专家，基于网格坐标截屏、模拟点击与键鼠交互。
+4. **CodeAgent**: 代码执行与数据分析云端沙箱工作台（Modal，见 2.4 与 2.9）。基于 deepagents 的 `CompiledSubAgent` 模式，挂载 `FilesystemMiddleware`（提供 `ls`、`read_file`、`write_file`、`edit_file`、`glob`、`grep`、`execute` 7 个沙箱工具，故意不含 `delete` 工具）与快捷通道 `execute_python_code`。专属可读写会话工作目录为 `/work/...`，交付箱为 `/work/outputs/...`（产物由 `SandboxOutputsMiddleware` 按指纹采集并经发件箱交付），只读技能路由 `/skills/` 指向 `skills_member/`。
+
+（原 desktop 形态的 `BrowserAgent`、`FileAgent`、`DesktopAgent`、`host_shell` 与本机 Docker 沙箱已在 S0-3 移除。）
 
 ### 2.4 多用户模式（owner / member）
 机器人可以开放给其他好友使用（QQ 官方机器人只有好友私聊 C2C，没有群聊，好友上限 20 人）。系统区分两种身份，**能力门控放在编译期**：启动时编译两张主图（共用同一个 checkpointer），member 的图里根本不存在通往宿主机资源的路径，不做“运行时按身份路由”的设计。
@@ -140,9 +138,7 @@ QQ 私聊里可以先发文件、再用文字提问（QQ 会把每个文件作�
 - **在途闸门**：先发文件、1~2 秒内紧接着发文字时，文字消息会等该用户在途的下载落地再进入回合（最多 `QQ_FILE_DOWNLOAD_TIMEOUT_SECONDS + 20` 秒；`/stop` 不等）。纯文件消息之间不互相等待。
 
 ### 2.5 MCP 常驻会话与容错机制
-系统通过 Model Context Protocol (MCP) 集成外部能力（如文档转换 `markitdown`、桌面控制 `desktop`）。
-各 MCP 服务进程在机器人启动时由专属后台 Runner 统一拉起并常驻运行，退出时自动回收，大幅降低工具调用开销。
-运行时支持并发调用与调用超时熔断（默认 60s）；若检测到服务异常断开或进程挂死，将自动触发重连与会话重建。
+> 已于 S0-3 移除：仓库不再包含 `app/infra/mcp_service.py`、`mcp_servers/` 与 `mcp_servers.json`（保留本节编号以维持交叉引用有效）。
 
 ### 2.6 长期记忆 (两阶段召回对账与版本化)
 系统基于 Milvus 向量库维护跨会话长期记忆，采用两阶段（提取 → 召回对账 → 版本化）架构：
@@ -206,19 +202,7 @@ QQ 私聊里可以先发文件、再用文字提问（QQ 会把每个文件作�
   - cloud 且文件交付开启时（member 的云端 CodeAgent，见 2.16），同一个中间件除 `execute` 外还拦截目标在 `/work/outputs/` 下的 `write_file` / `edit_file`，采集顶层的成品文件，经 `publish_files()` 进文件发件箱；“已交付 / 没交付及原因”以 `[系统提示]` 行追加在工具结果后面，模型在收尾前就能看到。owner 在 desktop 下的 Docker 沙箱不受影响，仍只投递图片。
 
 ### 2.10 宿主机命令与沙箱的分工
-`FileAgent` 通过自定义工具 `run_host_command` 在用户的 Windows 宿主机上执行命令（`cmd.exe /d /s /c`），owner 的 `CodeAgent` 仍在本机 Docker 沙箱里执行（member 的 CodeAgent 在 Modal 云端沙箱里，没有 FileAgent 也碰不到宿主机，见 2.4）。主管按“要不要联网 / 要不要碰用户这台电脑 / 要不要真正改 workspace”选择：
-
-| 场景 | 联网 | 碰宿主机 | 改 workspace | 派给 |
-| --- | --- | --- | --- | --- |
-| 计算、统计、绘图、数据分析、验证纯代码 | 否 | 否 | 否 | CodeAgent（无需授权） |
-| git、pip/npm 安装、下载、构建/测试脚本、运行 workspace 里的程序、查看本机进程/端口/环境 | 可能 | 是 | 可能 | FileAgent（绝大多数命令需授权） |
-| 改代码 → 运行 → 看报错 → 再改 | - | 是 | 是 | FileAgent（一次委派内闭环） |
-
-- **为什么不用 `LocalShellBackend`**：它用 `subprocess.run(shell=True, text=True)`，Windows 上超时只杀 `cmd.exe`、孙进程占着管道会让调用一直挂住；标准输入继承自机器人进程；按本地代码页解码；输出在内存里无上限。因此运行器自己写在 `app/infra/host_shell.py`：`stdin=DEVNULL`、stdout/stderr 合并、超时与输出洪泛时终止整个进程树（Windows 用 `taskkill /T`）、读线程 + 16MB 内存硬上限、先严格按 UTF-8 解码再回退 OEM 代码页、按“头 60% + 尾 40%”截断。工具不叫 `execute`，是为了与 CodeAgent 的 `execute` 区分。
-- **免授权 = 整条命令精确匹配**：整条命令（空白折叠、忽略大小写）必须与 `config.HOST_SHELL_AUTO_APPROVE_COMMANDS` 中某一项完全一致才免授权，不解析 cmd 语法、不做前缀匹配；其余一律人工授权。命令长度上限 `HOST_SHELL_MAX_COMMAND_CHARS`（默认 2000），低于 `QQ_MAX_REPLY_CHARS`，保证被批准的命令一定被完整展示过。
-- **环境变量白名单**：子进程只继承系统运行必需项、代理和常见工具链目录，绝不整体继承 `os.environ`（`.env` 中的 API Key、`QQ_BOTS` 等都不会传入）。需要额外放行时设置 `HOST_SHELL_ENV_ALLOW=JAVA_HOME,GOPATH`。
-- **审计日志**：每条实际执行的命令追加一行到 `storage/host_shell_audit.log`（时间、退出码、耗时、命令前 500 字符）。
-- **加免授权命令**：在 `app/config.py` 的 `HOST_SHELL_AUTO_APPROVE_COMMANDS` 里按“整条命令”添加；含 `& | < > ^ % ! ; ` $ ( )` 和引号的条目会被运行时忽略。只应加无副作用的只读查询。
+> 已于 S0-3 移除：仓库不再包含 `app/infra/host_shell.py`、`run_host_command` 与 `FileAgent`；所有代码执行与上传文件处理统一走 Modal 云端沙箱（见 2.4、2.9、2.13）。保留本节编号以维持交叉引用有效。
 
 ### 2.11 会话与事件日志
 设计依据是 Anthropic《Scaling Managed Agents》：**会话（session）不是上下文窗口**。会话是持久化的事件日志，模型上下文只是其中一部分的一次读取；Harness（本进程）无状态，跨轮、跨授权的状态只放在存储里。
@@ -322,8 +306,8 @@ owner 和 member 都可以在 QQ 私聊里用自然语言让机器人定时做�
 
 **真机实测（2026-11-26，`tests/live_qq_push.py`，目标是一个已和机器人聊过的好友）**：无 `msg_id` 的主动文本能发出；间隔 1 秒的相同内容没有被去重；一次运行连发 17 条（其中 8 条无间隔）没有触发限频，所以旧资料里“每月只能主动发 4 条”的说法在这个机器人 / 用户上不适用（这是单个机器人 / 用户的观察，不是平台保证）；`https://example.com` 与裸域名都没有被拒收（仍保留抹掉链接的做法，保守）；4000 字的文本可以发出。**没有量到的**：用户关闭“允许主动发送消息”之后的错误码（那次运行时发送仍然成功），所以 `plugins/chat.py` 错误码表里的 permanent 组仍是平台文档的说法、标注“未实测”；“刚聊完 / 隔 1 天 / 隔 7 天”的互动窗口也只测了第一档。
 
-### 2.13 部署形态（desktop 与 cloud）
-`.env` 里的 `DEPLOY_MODE` 决定机器人跑在哪种机器上，取值只有两个：`desktop`（默认，留空等于它）与 `cloud`，不区分大小写；写错会在启动时直接报错，**不会回退成 desktop**。云端分支每次调用时现读 `config.is_cloud_mode()`，不缓存。desktop 的行为、回复文案与启动 / 关闭日志与引入 cloud 之前逐字一致，改回 `desktop` 就回到原样。
+### 2.13 部署形态（仅保留 cloud）
+> **S0-3 更新**：desktop 形态及 `config.is_cloud_mode()`、`WORKSPACE_DIR`、`QQ_INBOX_TTL_DAYS`、`DOCKER_*`、desktop `SANDBOX_*`、`HOST_SHELL_*`、`BROWSER_VLM_*`、`DESKTOP_VLM_*`、`MARKITDOWN_*`、`MCP_*` 已全部移除；仓库只保留 `cloud` 形态（`config.DEPLOY_MODE` 恒为 `"cloud"`，若 `.env` 仍显式设置非 `cloud` 的 `DEPLOY_MODE`，启动时会在 `_startup_notices()` 打一条弃用提示，但不报错、不切换形态）。下表仅作历史变更与当前 cloud 行为对照。
 
 cloud 面向一台 Linux 云主机（7×24 小时运行）：这台机器不开放任何“碰机器本身”的能力，所以没有 FileAgent / DesktopAgent / BrowserAgent，不加载本机 MCP，不碰本机 Docker 沙箱与宿主机命令。owner 与 member 走同一条云端沙箱路径。
 
@@ -674,19 +658,17 @@ DeepAgentsRefactor/
 │   │   ├── models.py         # LLM / 向量模型 / 重排器惰性单例
 │   │   ├── milvus_client.py  # Milvus 客户端单例工厂
 │   │   ├── lite_manifest.py  # Milvus Lite 目录里 manifest.json 的反斜杠路径扫描与修复（只用标准库）
-│   │   ├── sandbox.py        # Docker Python 沙箱代码执行环境（只属于 owner）
-│   │   ├── modal_sandbox.py  # Modal 云端沙箱：ModalSandbox / 池（上限、驱逐、熔断）/ 按请求上下文路由 / 审计日志 / member_code_status 编译期门控（member 的 CodeAgent，`modal` 惰性导入）
+│   │   ├── sandbox_types.py  # 沙箱纯数据类与工具类（RunResult / OutputsResult / SandboxFile / SandboxImage / StreamingBuffer / SandboxUnavailable）
+│   │   ├── modal_sandbox.py  # Modal 云端沙箱：门面与池（上限、驱逐、熔断）/ 按请求上下文路由 / member_code_status 编译期门控（`modal` 惰性导入）
 │   │   ├── modal_support.py  # Modal 云端沙箱拆出：脱敏、失败原因解释、审计日志、环境变量白名单等共用辅助
 │   │   ├── modal_box.py      # Modal 云端沙箱拆出：ModalSandbox（单个会话沙箱的执行、超时、输出收集与产物采集）
 │   │   ├── modal_image.py    # Modal 命名镜像的纯定义（apt / pip 列表、环境变量、字体自检、build_image）；由 scripts/build_modal_image.py 使用
-│   │   ├── host_shell.py     # 宿主机命令运行器 / 环境变量白名单 / 免授权判定（FileAgent run_host_command）
 │   │   ├── session_store.py  # 会话 / 事件日志 / 挂起态 / 每用户活动会话指针 / users 表 / 会话归档 archived_at（标准库 sqlite3，sessions.db，schema v3）
 │   │   ├── schedule_store.py # 定时任务存储：jobs / runs / meta（标准库 sqlite3，独立的 schedules.db，原子认领、错过窗口、重启恢复）
 │   │   ├── web_store.py      # 网页登录存储：login_codes / web_sessions / meta（标准库 sqlite3，独立的 web.db，只存 SHA-256 哈希，原子兑换）
 │   │   ├── sqlite_base.py    # SQLite 存储公共骨架：单连接 + RLock、WAL、BEGIN IMMEDIATE 写事务（session_store / schedule_store / web_store 共用）
 │   │   ├── checkpointer.py   # LangGraph checkpoint 的 AsyncSqliteSaver 打开 / 关闭 / 嵌套命名空间清理（checkpoints.db）
-│   │   ├── browser_service.py# 浏览器自动化控制封装 (Playwright)
-│   │   └── mcp_service.py    # MCP 协议客户端管理
+│   │   └── browser_service.py# 通用网页只读抓取（Tavily Extract）
 │   ├── knowledge/            # L2: 知识库检索与构建
 │   │   ├── knowledge_base.py # Milvus 知识库初始化与增量入库
 │   │   ├── loader.py         # 多模态文档解析、切片与图片编码
@@ -707,24 +689,19 @@ DeepAgentsRefactor/
 │   │   ├── session_tools.py  # 主 Agent 的会话记录回溯工具（get_session_events / search_session_history，只读，只读当前用户自己的会话）
 │   │   ├── media_tools.py    # 媒体图谱检索工具
 │   │   ├── sql_tools.py      # MySQL 查询工具
-│   │   ├── code_tools.py     # Python 代码执行沙箱工具（owner 的 Docker 版 execute_python_code + member 的云端版 build_member_tools）
-│   │   ├── browser_tools.py  # 网页自动化浏览工具
-│   │   ├── markitdown_tool.py# FileAgent 专属 MarkItDown 工具包装
+│   │   ├── code_tools.py     # 云端 Python 代码执行工具（build_member_tools）
 │   │   └── amap/             # 高德地图本地 Tool 实现与契约快照
 │   ├── agents/               # L4: 智能体编排与专家定义
 │   │   ├── spec.py           # 声明式 ExpertSpec 数据结构
 │   │   ├── budget.py         # 专家工具调用预算（软 / 硬两级停止条件）
-│   │   ├── prompts.py        # 主 Agent 提示词（owner 的 MAIN_AGENT_PROMPT、member 的 MEMBER_MAIN_AGENT_PROMPT / 带云端 CodeAgent 的 MEMBER_MAIN_AGENT_PROMPT_CODE，以及追加了调度说明的 *_SCHED 与无人值守的 SCHEDULED_MAIN_AGENT_PROMPT）与唯一的 WORKER_BASE_PROMPT
-│   │   ├── skills.py         # Skills 虚拟文件系统 Backend 路由（含 member 只读的 ReadOnlyFilesystemBackend 与 skills_member/ 的路由）
-│   │   ├── orchestrator.py   # owner / member 两张主图（以及开关打开时无人值守的第三张图）的构建与多专家编排（member 与 scheduled 图编译期不含任何宿主机路径）
-│   │   └── experts/          # 7 个垂直领域子专家实现
+│   │   ├── prompts.py        # 主 Agent 提示词（7 个 CLOUD_* 变体与底本 SCHEDULED_MAIN_AGENT_PROMPT）与 WORKER_BASE_PROMPT
+│   │   ├── skills.py         # Skills 只读路由（ReadOnlyFilesystemBackend + skills_member/）
+│   │   ├── orchestrator.py   # cloud 主图（owner 与 member 共用）及无人值守定时任务图的构建与安全断言
+│   │   └── experts/          # 4 个垂直领域子专家实现
 │   │       ├── knowledge_agent.py
 │   │       ├── media_agent.py
 │   │       ├── map_agent.py
-│   │       ├── code_agent.py
-│   │       ├── browser_agent.py
-│   │       ├── file_agent.py
-│   │       └── desktop_agent.py
+│   │       └── code_agent.py
 │   └── services/             # L5: 应用服务与业务流程调度
 │       ├── startup.py        # 全局数据库与服务初始化入口
 │       ├── chat_service.py   # 多用户多模态会话状态机：身份校验、每用户一把锁、member 并发上限、斜杠命令、per-user /stop 与 wake 调度
@@ -753,8 +730,7 @@ DeepAgentsRefactor/
 │   │   ├── rollback.sh       # 把代码回退到 last_good_commit 或指定提交
 │   │   ├── backup.sh         # 冷备份 storage/，只保留最新 N 个
 │   │   └── expected_counts.json # 迁到云主机后 verify_cloud_data.py 比较的期望数量（2026-11-26 Windows 本机快照）
-│   └── sandbox/              # Docker 沙箱镜像定义（Modal 镜像也从这里取依赖版本与 matplotlibrc）
-│       ├── Dockerfile
+│   └── sandbox/              # 云端沙箱（Modal）依赖版本、matplotlibrc 与文件交付预置脚本
 │       └── delivery/         # 文件交付的预置脚本与样式，经 add_local_file 烘进 Modal 镜像的 /opt/delivery/（仅标准库 + 镜像已装库；成功时 stdout 只有一行 JSON）
 │           ├── mdconv.py     # Markdown → docx / 单文件离线 HTML / PDF（pandoc + WeasyPrint）
 │           ├── pdftool.py    # PDF 工具箱：info / merge / split / extract / delete / rotate / watermark / compress / to-images / to-md
@@ -762,28 +738,24 @@ DeepAgentsRefactor/
 │           ├── safe_unzip.py # 防穿越 / 符号链接 / 压缩炸弹的 zip 解压，修复中文文件名乱码
 │           ├── make_reference_docx.py  # 构建期生成 pandoc 的 reference.docx
 │           └── doc.css / pdf.css       # HTML 与 PDF 共用的样式 / 仅 PDF 的分页与页脚
-├── mcp_servers/              # 独立 MCP 服务实现
-│   └── windows_desktop.py
 ├── plugins/                  # NoneBot2 插件层
 │   ├── chat.py               # QQ 机器人消息接收（只处理好友私聊 C2C，user_openid -> Identity）与 ChatService 调度
 │   ├── web.py                # 网页登录 NoneBot 胶水、cloud 挂载守卫与启停清理钩子（2.19）
 │   └── _web_app.py           # 网页登录纯 FastAPI 路由与安全校验（不 import nonebot，`_` 前缀不被 NoneBot 当插件加载）
 ├── web/                      # 网页登录占位静态页（index.html / app.js / style.css，无前端构建链，严格 CSP）
 ├── scripts/                  # 运维与工具脚本
-│   ├── login_setup.py        # 浏览器自动化持久化登录引导脚本
 │   ├── log_view.py           # 日志查看：按 sid / uid / turn / 级别 / 时间 / 关键字过滤 logs/bot.log*，--list-sessions（纯标准库）
 │   ├── trace_view.py         # 轨迹查看：list 列出回合（默认隐藏纯斜杠命令）、show 导出单轮 Markdown 时间线（纯标准库）
 │   ├── manage_memory.py      # Milvus 长期记忆管理工具 (list/delete/restore，--user 选择操作谁的记忆)
 │   ├── manage_sessions.py    # 会话管理工具 (list/show/unarchive/delete，list 支持 --user 与 --archived；看到并恢复用户 /archive 的会话；彻底删除会话与其 checkpoint)
 │   ├── build_modal_image.py  # 构建并发布 Modal 云端沙箱镜像，并在临时沙箱里验收（手动运行；--check-only 只验收）
 │   ├── manage_modal_sandboxes.py # 手动管理 Modal 云端沙箱：list / kill --all / kill --user <哈希前缀>
+│   ├── rebuild_knowledge.py  # 独立重建知识库（替代原 main.py --rebuild，只重算 Milvus knowledge 集合与 BM25）
 │   ├── rebuild_av_graph.py   # 按 work.jsonl 重建 Neo4j 图谱（只写 Neo4j：MERGE 与 SET，可重复运行；迁到 cloud 后用）
 │   ├── verify_cloud_data.py  # 云端数据校验（只读）：文件、Milvus Lite / Neo4j / MySQL 数量、MySQL 账号只读、知识库元数据路径
 │   ├── fix_lite_paths.py     # 修复 Windows 生成的 Milvus Lite 的 manifest.json 反斜杠路径（默认只预演；复制到 Linux 后先跑）
 │   └── migrate_to_mysql.py   # 数据迁移至 MySQL
-├── skills/                   # deepagents 官方 Skills 目录（owner 用）
-│   └── matplotlib-chart/     # Matplotlib 绘图规范技能
-├── skills_member/            # member 的 CodeAgent 用的技能（云端沙箱版，物理分离、只读）
+├── skills_member/            # 云端 CodeAgent 用的技能（物理分离、只读）
 │   ├── matplotlib-chart/
 │   ├── data-analysis/
 │   ├── file-delivery/        # 文件成果交付（cloud）：何时出文件、路径与命名、mdconv 转文档、表格与公式缓存值、批处理、汇报模板
@@ -851,11 +823,8 @@ DeepAgentsRefactor/
 │   ├── test_web_command.py   # /web 与 /web off 命令：CLI 拒绝、未开启 / 非 cloud 不建库、无 URL、不落入 /reset（共享道）
 │   └── test_web_routes.py    # 网页登录路由层与挂载守卫：cookie、CSRF、限速与代理 IP、CSP、无文档端点（共享道）
 ├── logs/                     # 应用日志（server 默认写 bot.log，按天切分、保留 30 天、总量 200 MB；已忽略）
-├── storage/                  # 运行时持久化目录（Milvus DB、sessions.db、checkpoints.db、浏览器配置等，已忽略）
-├── workspace/                # FileAgent 操作工作区（已忽略）
-├── bot.py                    # NoneBot2 QQ 机器人启动入口
-├── main.py                   # 本地控制台多轮对话入口 (合并了原 CLI 功能)
-├── mcp_servers.json          # MCP 服务配置文件
+├── storage/                  # 运行时持久化目录（Milvus DB、sessions.db、checkpoints.db 等，已忽略）
+├── bot.py                    # NoneBot2 QQ 机器人与 Web 生产入口
 ├── pyproject.toml            # 依赖与项目元数据 (uv)
 └── requirements.txt          # 导出依赖列表 (pip 兼容)
 ```
@@ -865,7 +834,7 @@ DeepAgentsRefactor/
 ## 4. 环境准备与服务组件说明
 
 ### 4.1 安装依赖
-本项目推荐使用 `uv` 进行环境同步与包管理：
+本项目推荐使用 `uv` 进行环境同步与包管理（`python-multipart` 已显式列为主依赖；测试脚本所需的 `python-docx`、`pypdf` 已显式列在 `test` 依赖组）：
 ```bash
 uv sync
 ```
@@ -948,21 +917,8 @@ uv sync
 
 ## 5. 运行方式
 
-### 5.1 启动控制台版本（多轮对话与 CLI 合并入口）
-```bash
-# 启动普通交互式控制台（以 owner 身份，行为与单用户时代一致）
-uv run python main.py
-
-# 以 member 身份体验（不开 QQ 就能在终端测试：没有文件 / 命令 / 桌面 / 浏览器能力；代码只能在云端沙箱里跑，NAME 为字母数字下划线）
-uv run python main.py --member alt1
-
-# 首条消息附带图片（--image 可重复，最多 QQ_IMAGE_MAX_PER_MESSAGE 张，由主管模型直接看，见 2.15）
-uv run python main.py --image path/to/picture.jpg
-uv run python main.py --image a.jpg --image b.png
-
-# 强制重建本地知识库索引
-uv run python main.py --rebuild
-```
+### 5.1 启动控制台版本（已移除）
+> `main.py` 已于 S0-3 移除；生产入口统一为 `bot.py`（见 5.2），知识库全量重建改用 `uv run python scripts/rebuild_knowledge.py`（见 5.4）。
 
 ### 5.2 启动 QQ 机器人 (生产入口)
 ```bash
@@ -1002,7 +958,7 @@ uv run python -m app.knowledge.media.builder
 如果只想彻底重建知识库，也可以直接：
 
 ```bash
-uv run python main.py --rebuild
+uv run python scripts/rebuild_knowledge.py
 ```
 
 `--rebuild` 会删除 `knowledge` 集合（不影响媒体库和记忆库），从 `data/source/` 全量重新建库并重新拟合 BM25。代价是所有片段都会重新调用 Embedding API，比重刷 BM25 慢且费额度。
@@ -1093,7 +1049,7 @@ uv run --group test python tests/run_tests.py
 # 同步包含测试依赖的环境
 uv sync --locked --group test
 
-# 收集对账（校验 30 个离线套件 505 个用例与新增 test_*.py 无遗漏）
+# 收集对账（校验 27 个离线 smoke 套件 415 个用例与 37 个 test_*.py 共 1086 项无遗漏）
 uv run --group test python tests/run_tests.py --check-collection
 
 # 全量运行（先多 worker 并发共享道，再逐个独立进程运行隔离道）
@@ -1110,7 +1066,7 @@ uv run --group test python -m pytest tests/smoke_knowledge.py
 ```
 
 - **双车道机制**：测试分为共享道与隔离道，清单维护在 `tests/_lanes.py`。默认直接执行 `pytest` 只收集并运行共享道；隔离道文件会在导入阶段替换全局模块或改写配置，需各自单独起进程，全量请统一使用 `tests/run_tests.py`。
-- **离线环境隔离**：`tests/conftest.py` 会在导入任何 `app.*` 之前钉死离线默认环境变量（`DEPLOY_MODE=desktop`、`SCHEDULER_ENABLED=false`、`MODAL_DISABLED=true`、`PROGRESS_ENABLED=false`、占位 key 等），本机 `.env` 不会影响测试结果。同一处还把 `STORAGE_DIR` / `WORKSPACE_DIR` / `LLM_METRICS_PATH` / `MODAL_AUDIT_LOG` 以及各 `*_DB_PATH` 指到每个测试进程私有的临时目录（进程退出时清理），所以跑测试不会往真实的 `storage/` 与 `workspace/` 写任何东西。
+- **离线环境隔离**：`tests/conftest.py` 会在导入任何 `app.*` 之前钉死离线默认环境变量（`DEPLOY_MODE=cloud`、`SCHEDULER_ENABLED=false`、`MODAL_DISABLED=true`、`PROGRESS_ENABLED=false`、占位 key 等），本机 `.env` 不会影响测试结果。同一处还把 `STORAGE_DIR` / `LLM_METRICS_PATH` / `MODAL_AUDIT_LOG` 以及各 `*_DB_PATH` 指到每个测试进程私有的临时目录（进程退出时清理），所以跑测试不会往真实的 `storage/` 写任何东西。
 - **Windows 编码提示**：Windows PowerShell 下直接调用 `pytest` 建议先设置 `$env:PYTHONUTF8 = "1"`，避免控制台默认代码页（如 GBK）引发中文符号编码异常；`tests/run_tests.py` 内部已自动为子进程注入 `PYTHONUTF8=1`。
 - **覆盖率参考（非门禁）**：运行 `uv run --group test python tests/run_tests.py --cov` 会合并全部 pytest 调用的覆盖率数据，打印覆盖率汇总（总计、按目录、未覆盖语句最多的文件与函数、从未被执行的文件），并生成 `htmlcov/index.html` 与 `.coverage`；口径为 `app/` 与 `plugins/` 的语句覆盖（不含测试里另起子进程跑的检查），仅用于本地规划重构与补齐测试，不作为门禁也不进 CI。
 
@@ -1199,7 +1155,7 @@ uv run --group test python -m pytest tests/smoke_knowledge.py
 1. **DesktopAgent 不稳定**: 桌面操作依赖网格视觉识别，受分辨率和缩放比例影响较大，可能存在点击漂移。
 2. **会话重启后的边界**: 会话、事件日志、挂起的授权与模型上下文已持久化（见 2.11），重启后上下文与未决 HITL 都能恢复。但**非 HITL 的中途崩溃轮不会自动续跑**：启动时只把崩溃前未处理的消息标记为放弃（`turn_abandoned`），需要用户重新发送。长期事实仍依赖 Milvus 后台抽取持久化。
 3. **专家单次委派有工具调用预算**: 每个专家单次委派内的工具调用次数受 `config.SUBAGENT_TOOL_LIMITS` 限制（见 2.8；FileAgent 默认 20 次，授权恢复后重新计数），触顶后调用被拦截、专家以已有结果收尾，复杂任务可能因此汇报不完整；`write_file` 对已存在文件会整体覆盖。
-4. **增量入库不是事务**: 图片/PDF 的 VLM 摘要生成、写入 Milvus、把文件从 `data/pending/` 移到 `data/source/` 是三个独立步骤，失败不会回滚。若 VLM 调用失败（或摘要已生成但入库前进程中断），而同一批还有其它成功入库的文档，该文件仍会被移动到 `data/source/`，其摘要块之后不会被自动补入，表现为“文件已归档，但检索不到”。恢复方式：修复后执行 `uv run python main.py --rebuild`；若文件仍卡在 `data/pending/`，先删除对应的 `data/pipeline/summaries/<hash>.md`，并确保 `REFRESH_BM25=False` 后重新启动。
+4. **增量入库不是事务**: 图片/PDF 的 VLM 摘要生成、写入 Milvus、把文件从 `data/pending/` 移到 `data/source/` 是三个独立步骤，失败不会回滚。若 VLM 调用失败（或摘要已生成但入库前进程中断），而同一批还有其它成功入库的文档，该文件仍会被移动到 `data/source/`，其摘要块之后不会被自动补入，表现为“文件已归档，但检索不到”。恢复方式：修复后执行 `uv run python scripts/rebuild_knowledge.py`；若文件仍卡在 `data/pending/`，先删除对应的 `data/pipeline/summaries/<hash>.md`，并确保 `REFRESH_BM25=False` 后重新启动。
 5. **记忆提取仅信任用户原话**: 只记录用户原话，用户用“对/是的”确认 AI 转述不会被记住。
 6. **历史会话记忆块不自动回溯清洗**: 会话历史里旧的 `<long_term_memory>` 块不会随记忆更新而清理。
 7. **相似度检索局限**: 相似度检索可能漏掉与当前问题无关的重要事实。
