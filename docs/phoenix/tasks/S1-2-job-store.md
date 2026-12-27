@@ -1,7 +1,11 @@
 # S1-2 job 存储、配置与回合信息
 
-仓库 `gnk48lb/AzumaSeren`，前置：S1-1 已合入。开工前读 `AGENTS.md`、`docs/phoenix-contract.md` §2–§6、§17、§19。
+仓库 `gnk48lb/AzumaSeren`，前置：S1-1 已合入（`38f28e1`）。开工前读 `AGENTS.md`、`docs/phoenix-contract.md` §2–§6、§17、§19。
 本卡即已确认的计划，可直接实施。用户可见行为不变（新代码没有调用方）。
+
+## 开工前顺手（单独一个提交）
+
+`tests/smoke_session_archive.py::test_c10b_switch_output_unchanged` 偶发失败：用例里随机生成的会话 id 可能以 `ab` 开头，撞上固定前缀。把随机建的会话改成固定 id。
 
 ## 要做
 

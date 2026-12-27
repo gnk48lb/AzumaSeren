@@ -28,6 +28,14 @@
    - 重启恢复与停机。
 6. `trace_recorder` 允许 `channel="job"`，`turn_start` 带 `parent_turn`、`job_number`。
 
+## 沙箱调用规则（S1-1 合入后的实际接口）
+
+- `modal_sandbox.pin_session(user, session)` 返回幂等的释放函数。
+- `rotate_session_outputs(user, session, label)` 返回 `bool`（无沙箱或失败为 `False`，非法 `label` 抛 `ValueError`）。返回 `False` 只记日志，不让 job 失败。
+- 轮转和产物收集要等沙箱的执行锁。只能放在线程里调用（`asyncio.to_thread`）并带超时，**绝不能直接在事件循环上调**，否则命令跑多久整个机器人就卡多久。
+- 轮转只在 job 开始执行命令之前、以及本 job 的 agent 运行结束之后调用。
+- 取消和超时路径的顺序：`interrupt` → 再收一次产物（复用现有的发布逻辑）→ 读出站箱、写投递记录 → 轮转 → 释放钉住。
+
 ## 不要做
 
 不改主管的工具和提示词；不动命令；不动 QQ / Web 发送；不移除同步 CodeAgent。
@@ -42,6 +50,7 @@
 6. 收件箱在步边界被吸收；提交时有未吸收项则提交被退回。
 7. 没调用 `submit_report` 时的兜底。
 8. 启动恢复与停机。
+9. 命令阻塞中取消 job 时，事件循环不被堵住（同时发起的另一个协程能推进）。
 
 ## 验收与汇报
 
