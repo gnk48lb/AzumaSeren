@@ -67,8 +67,8 @@ def _role_of(user_id: str) -> str:
 
 
 def _steering_active() -> bool:
-    """运行中插话是否生效：只在 cloud 形态且开关打开时。两个条件每次调用都现读，不缓存。"""
-    return bool(config.STEERING_ENABLED and config.is_cloud_mode())
+    """运行中插话是否生效：每次调用都现读，不缓存。"""
+    return bool(config.STEERING_ENABLED)
 
 
 def _agent_for(user_id: str):

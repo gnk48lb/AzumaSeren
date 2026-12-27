@@ -32,7 +32,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 # 本机 .env 里可能是 DEPLOY_MODE=cloud：load_dotenv 不覆盖已有的环境变量，所以这一行能压过它（本测试针对 desktop 形态）。
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 
 import httpx
 from langchain_core.messages import AIMessage, HumanMessage
@@ -76,7 +76,6 @@ _CONFIG_KEYS = (
     "QQ_FILE_MAX_PER_MESSAGE",
     "QQ_FILE_MAX_PER_SESSION",
     "QQ_FILE_MAX_CONCURRENT",
-    "QQ_INBOX_TTL_DAYS",
     "QQ_FILE_INJECT_MAX_ITEMS",
     "QQ_FILE_SAFE_NAMES",
 )
@@ -108,7 +107,6 @@ def test_1_config_defaults_and_clamping():
         "QQ_FILE_MAX_PER_MESSAGE": 5,
         "QQ_FILE_MAX_PER_SESSION": 20,
         "QQ_FILE_MAX_CONCURRENT": 3,
-        "QQ_INBOX_TTL_DAYS": 7,
         "QQ_FILE_INJECT_MAX_ITEMS": 10,
         "QQ_FILE_SAFE_NAMES": True,
     }, d
@@ -121,13 +119,12 @@ def test_1_config_defaults_and_clamping():
         QQ_FILE_MAX_PER_MESSAGE=99,
         QQ_FILE_MAX_PER_SESSION=0,
         QQ_FILE_MAX_CONCURRENT=99,
-        QQ_INBOX_TTL_DAYS=-3,
         QQ_FILE_INJECT_MAX_ITEMS=999,
     )
     assert (d["QQ_FILE_MAX_MB_OWNER"], d["QQ_FILE_MAX_MB_MEMBER"]) == (1, 50), d
     assert d["QQ_FILE_DOWNLOAD_TIMEOUT_SECONDS"] == 5, d
     assert (d["QQ_FILE_MAX_PER_MESSAGE"], d["QQ_FILE_MAX_PER_SESSION"]) == (20, 1), d
-    assert d["QQ_FILE_MAX_CONCURRENT"] == 10 and d["QQ_INBOX_TTL_DAYS"] == 0 and d["QQ_FILE_INJECT_MAX_ITEMS"] == 50, d
+    assert d["QQ_FILE_MAX_CONCURRENT"] == 10 and d["QQ_FILE_INJECT_MAX_ITEMS"] == 50, d
     d = _config_with_env(QQ_FILE_MAX_MB_OWNER=1000, QQ_FILE_DOWNLOAD_TIMEOUT_SECONDS=99999)
     assert d["QQ_FILE_MAX_MB_OWNER"] == 100 and d["QQ_FILE_DOWNLOAD_TIMEOUT_SECONDS"] == 300, d
 
@@ -139,7 +136,6 @@ def test_1_config_defaults_and_clamping():
         QQ_FILE_MAX_PER_MESSAGE="x",
         QQ_FILE_MAX_PER_SESSION="!",
         QQ_FILE_MAX_CONCURRENT="nan",
-        QQ_INBOX_TTL_DAYS="seven",
         QQ_FILE_INJECT_MAX_ITEMS="  ",
     )
     assert (d["QQ_FILE_MAX_MB_OWNER"], d["QQ_FILE_MAX_MB_MEMBER"], d["QQ_FILE_DOWNLOAD_TIMEOUT_SECONDS"]) == (
@@ -148,8 +144,7 @@ def test_1_config_defaults_and_clamping():
         30,
     ), d
     assert (d["QQ_FILE_MAX_PER_MESSAGE"], d["QQ_FILE_MAX_PER_SESSION"], d["QQ_FILE_MAX_CONCURRENT"]) == (5, 20, 3), d
-    assert (d["QQ_INBOX_TTL_DAYS"], d["QQ_FILE_INJECT_MAX_ITEMS"]) == (7, 10), d
-    assert _config_with_env(QQ_INBOX_TTL_DAYS="0")["QQ_INBOX_TTL_DAYS"] == 0
+    assert d["QQ_FILE_INJECT_MAX_ITEMS"] == 10, d
 
     # bool 写法
     for raw in ("1", "true", "TRUE", "Yes", " yes "):
@@ -533,7 +528,7 @@ def test_9_modal_sandbox_helpers():
         "assert m._pool is None\n"
         "assert m.session_sandbox_generation('member001', 's1') is None\n"
         "assert m.session_sandbox_generation('member001', 's1', check_remote=False) is None\n"
-        "ok, msg = m.upload_session_file('owner', 's1', '/work/uploads/a.txt', b'x')\n"
+        "ok, msg = m.upload_session_file('bad user!', 's1', '/work/uploads/a.txt', b'x')\n"
         "assert ok is False and msg\n"
         "assert m._pool is None\n"
         "leaked = [x for x in sys.modules if x == 'modal' or x.startswith('modal.')]\n"
@@ -550,9 +545,9 @@ def test_9_modal_sandbox_helpers():
         assert gen_of(UID, "s1") is None and gen_of(UID, "s1", check_remote=False) is None
         assert fake.created == [] and fake.create_attempts == []
 
-        # 拒绝：owner / 非法 id / 路径不在 /work/uploads/ / 含 .. 与重复斜杠 / 空会话；不创建沙箱，文案是短句且不含内部细节
+        # 拒绝：非法 id / 路径不在 /work/uploads/ / 含 .. 与重复斜杠 / 空会话；不创建沙箱，文案是短句且不含内部细节
         for who, sid, path in [
-            ("owner", "s1", "/work/uploads/a.txt"),
+            ("bad user!", "s1", "/work/uploads/a.txt"),
             ("x", "s1", "/work/uploads/a.txt"),
             ("", "s1", "/work/uploads/a.txt"),
             (UID, "s1", "/work/a.txt"),
@@ -752,7 +747,7 @@ def _remove_link(link: Path) -> None:
 
 
 class _Staging:
-    """临时 WORKSPACE_DIR + 临时 SessionStore + MockTransport 下载客户端 + 干净的 file_staging 运行时状态；退出时全部还原。
+    """临时 SessionStore + MockTransport 下载客户端 + 干净的 file_staging 运行时状态；退出时全部还原。
     env.handler 可随时替换：同步或 async 的 (httpx.Request) -> httpx.Response 都行。"""
 
     def __init__(self, handler=None, **cfg):
@@ -760,9 +755,7 @@ class _Staging:
         self.cfg = cfg
 
     def __enter__(self):
-        self.tmp = tempfile.mkdtemp(prefix="qqf-ws-")
-        self._saved = {k: getattr(config, k) for k in ("WORKSPACE_DIR", *self.cfg)}
-        config.WORKSPACE_DIR = self.tmp
+        self._saved = {k: getattr(config, k) for k in self.cfg}
         for key, value in self.cfg.items():
             setattr(config, key, value)
         self._store_cm = _StoreDir()
@@ -779,14 +772,6 @@ class _Staging:
         self._store_cm.__exit__(*exc)
         for key, value in self._saved.items():
             setattr(config, key, value)
-        inbox = Path(self.tmp) / "inbox"
-        if file_staging._is_link(inbox):
-            _remove_link(inbox)
-        elif inbox.is_dir():
-            for child in inbox.iterdir():
-                if file_staging._is_link(child):
-                    _remove_link(child)
-        shutil.rmtree(self.tmp, ignore_errors=True)
         return False
 
     def _make_client(self):
@@ -803,10 +788,6 @@ class _Staging:
 
     def session(self, user_id="owner") -> str:
         return self.store.create_session("t", user_id=user_id).id
-
-    def inbox(self, sid=None) -> Path:
-        base = Path(self.tmp) / "inbox"
-        return base / sid if sid else base
 
     def events(self, sid, types=(session_store.EVENT_FILE_UPLOADED,)):
         return self.store.get_last_events(sid, limit=100, types=types)
@@ -987,17 +968,13 @@ def test_6_download():
 
 
 # ═════════════════════════════════════════════════════════════════════
-# 7 owner 落地
+# 7 owner 落地（cloud：同样直传 Modal /work/uploads/，上限取 QQ_FILE_MAX_MB_OWNER）
 # ═════════════════════════════════════════════════════════════════════
-def _listing(directory: Path):
-    return sorted(p.name for p in directory.iterdir()) if directory.exists() else []
-
-
 def test_7_owner_staging():
     out = io.StringIO()
     pdf = b"%PDF-1.7\n" + b"x" * 5000
 
-    async def scenario(env):
+    async def scenario(env, menv):
         sid = env.session()
         sha8 = hashlib.sha256(pdf).hexdigest()[:8]
         env.handler = lambda r: httpx.Response(200, content=pdf)
@@ -1006,27 +983,26 @@ def test_7_owner_staging():
         assert res.errors == () and len(res.staged) == 1, res
         item = res.staged[0]
         assert item.disk_name == f"report_{sha8}.pdf" and item.display_name == "report.pdf" and item.size == len(pdf)
-        assert item.path == f"/workspace/inbox/{sid}/report_{sha8}.pdf" and item.gen == ""
-        assert (env.inbox(sid) / item.disk_name).read_bytes() == pdf
-        assert _listing(env.inbox(sid)) == [item.disk_name], "没有 .tmp_ 残留"
+        assert item.path == f"/work/uploads/report_{sha8}.pdf" and item.gen
+        fsb = menv.fake.created[0]
+        assert item.gen == fsb.object_id and fsb.filesystem.get(item.path) == pdf
         evs = env.events(sid)
         assert len(evs) == 1 and evs[0].payload == {
             "name": "report.pdf",
             "path": item.path,
             "size": len(pdf),
             "role": "owner",
-            "gen": "",
+            "gen": fsb.object_id,
         }, evs
         assert "http" not in json.dumps(evs[0].payload) and "rkey" not in json.dumps(evs[0].payload)
         assert not any(e.type == "user_message" for e in env.events(sid, types=None)), "不产生入站事件"
 
-        # 同内容重发：不新增文件，但有新事件；同名不同内容：两个文件共存
+        # 同内容重发：同路径，但有新事件；同名不同内容：新路径
         res = await _stage([_incoming("report.pdf")], sid=sid)
-        assert res.staged[0].disk_name == item.disk_name and _listing(env.inbox(sid)) == [item.disk_name]
-        assert len(env.events(sid)) == 2
+        assert res.staged[0].disk_name == item.disk_name and len(env.events(sid)) == 2
         env.handler = lambda r: httpx.Response(200, content=pdf + b"changed")
         res = await _stage([_incoming("report.pdf")], sid=sid)
-        assert res.staged[0].disk_name != item.disk_name and len(_listing(env.inbox(sid))) == 2
+        assert res.staged[0].disk_name != item.disk_name and fsb.filesystem.get(res.staged[0].path) == pdf + b"changed"
 
         # 清洗：路径穿越文件名只取 basename；无后缀按魔数补；特殊字符进不了磁盘名
         env.handler = lambda r: httpx.Response(200, content=pdf)
@@ -1036,16 +1012,15 @@ def test_7_owner_staging():
         names = [x.disk_name for x in res.staged]
         assert names == [f"passwd_{sha8}.pdf", f"noext_{sha8}.pdf", f"my_report__1___{sha8}.csv"], names
         assert res.staged[2].display_name == "my report (1)$.csv"
-        assert not (Path(env.tmp) / "etc").exists() and not (Path(env.tmp).parent / "etc").exists()
 
-        # 下载中途失败：没有 .tmp_ 残留，没有事件
-        before_files, before_events = _listing(env.inbox(sid)), len(env.events(sid))
+        # 下载中途失败：没有事件
+        before_events = len(env.events(sid))
         env.handler = lambda r: httpx.Response(200, stream=_Chunks([b"abc"] * 4, fail_after=2))
         res = await _stage([_incoming("broken.bin")], sid=sid)
         assert res.staged == () and res.errors == ("下载失败（网络错误）",), res
-        assert _listing(env.inbox(sid)) == before_files and len(env.events(sid)) == before_events
+        assert len(env.events(sid)) == before_events
 
-        # 超限：声明的大小超限不发请求；响应头 / 流超限都不落盘
+        # 超限：声明的大小超限不发请求；响应头 / 流超限都不上传
         env.requests.clear()
         limit_mb = config.QQ_FILE_MAX_MB_OWNER
         res = await _stage([_incoming("big.zip", size=limit_mb * MB + 1)], sid=sid)
@@ -1055,7 +1030,7 @@ def test_7_owner_staging():
         )
         res = await _stage([_incoming("big2.zip")], sid=sid)
         assert res.errors == (f"文件「big2[.]zip」超过 {limit_mb} MB 的上限，没有接收。",)
-        assert _listing(env.inbox(sid)) == before_files
+        assert len(env.events(sid)) == before_events
 
         # 单条消息最多 N 个；会话上限与 /reset 清零
         config.QQ_FILE_MAX_PER_MESSAGE = 2
@@ -1101,45 +1076,17 @@ def test_7_owner_staging():
         # 非法会话 id：拒绝且不写
         env.handler = lambda r: httpx.Response(200, content=b"x")
         res = await _stage([_incoming("a.txt")], sid="../../outside")
-        assert res.staged == () and len(res.errors) == 1 and "/new" in res.errors[0], res
-        assert not (Path(env.tmp).parent / "outside").exists()
+        assert res.staged == () and len(res.errors) == 1 and "处理失败" in res.errors[0], res
 
     with contextlib.redirect_stdout(out):
-        with _Staging(QQ_FILE_MAX_PER_MESSAGE=5, QQ_FILE_MAX_PER_SESSION=20, QQ_FILE_MAX_CONCURRENT=3) as env:
-            _run(scenario(env))
+        with (
+            _Staging(QQ_FILE_MAX_PER_MESSAGE=5, QQ_FILE_MAX_PER_SESSION=20, QQ_FILE_MAX_CONCURRENT=3) as env,
+            _ModalEnv() as menv,
+        ):
+            _run(scenario(env, menv))
     log = out.getvalue()
     assert "📎 [file] user=owner role=owner staged=1 failed=0" in log, log
     assert not any(p in log for p in URL_PIECES) and ".pdf" not in log and "report" not in log, "日志不含 URL 与文件名"
-
-
-def test_7b_owner_symlink_rejected():
-    async def scenario(env):
-        sid = env.session()
-        outside = Path(tempfile.mkdtemp(prefix="qqf-outside-"))
-        try:
-            env.handler = lambda r: httpx.Response(200, content=b"payload")
-            # inbox 本身是链接
-            if not _make_dir_link(Path(env.tmp) / "inbox", outside):
-                print("    [skip] 当前环境无法创建符号链接 / junction，跳过链接用例")
-                return
-            res = await _stage([_incoming("a.txt")], sid=sid)
-            assert res.staged == () and len(res.errors) == 1, res
-            assert os.listdir(outside) == [], "inbox 是链接：不能写出去"
-            _remove_link(Path(env.tmp) / "inbox")
-            # <sid> 本身是链接
-            env.inbox().mkdir()
-            assert _make_dir_link(env.inbox(sid), outside)
-            res = await _stage([_incoming("a.txt")], sid=sid)
-            assert res.staged == () and len(res.errors) == 1 and os.listdir(outside) == [], res
-            assert env.events(sid) == [], "失败不写事件"
-        finally:
-            _remove_link(Path(env.tmp) / "inbox")
-            _remove_link(env.inbox() / sid) if (env.inbox() / sid).exists() else None
-            shutil.rmtree(outside, ignore_errors=True)
-
-    with contextlib.redirect_stdout(io.StringIO()):
-        with _Staging() as env:
-            _run(scenario(env))
 
 
 # ═════════════════════════════════════════════════════════════════════
@@ -1165,7 +1112,6 @@ def test_8_member_staging():
         fsb = menv.fake.created[0]
         assert fsb.filesystem.get(item.path) == csv
         assert item.gen == fsb.object_id and item.gen
-        assert not env.inbox().exists(), "宿主机上没有 inbox"
         assert os.listdir(sandbox_tmp) == [], "宿主机临时目录里没有新文件"
         shutil.rmtree(sandbox_tmp, ignore_errors=True)
         ev = env.events(sid)[0].payload
@@ -1176,7 +1122,6 @@ def test_8_member_staging():
             "role": "member",
             "gen": fsb.object_id,
         }, ev
-        assert not any(Path(env.tmp).rglob("*.csv")), "工作区下没有任何落盘文件"
 
         # QQ_FILE_MAX_MB_MEMBER 生效；上限之内即使超过 5 MiB 也能上传（经 max_bytes），agent 侧上传仍是 5 MiB
         config.QQ_FILE_MAX_MB_MEMBER = 1
@@ -1198,7 +1143,7 @@ def test_8_member_staging():
         sid_b = env.session(UID2)
         res = await _stage([_incoming("a.txt")], identity=Identity(UID2, False, UID2), sid=sid_b)
         assert res.staged == () and res.errors == ("文件放入云端工作区失败，请稍后重新发送",), res
-        assert env.events(sid_b) == [] and not env.inbox().exists()
+        assert env.events(sid_b) == []
         assert not any(p in e for e in res.errors for p in ("no image", "Image", "modal"))
 
     with contextlib.redirect_stdout(out):
@@ -1266,7 +1211,10 @@ def test_8_member_staging():
     assert gate(MEMBER, QQ_FILE_MEMBER_ENABLED=False) == (False, "文件接收功能目前仅对管理员开放。")
     assert gate(OWNER, QQ_FILE_MEMBER_ENABLED=False) == (True, ""), "owner 不受 member 开关影响"
     assert gate(MEMBER, enabled=False) == (False, "当前未启用云端代码环境，暂不支持处理文件附件（仅支持文本和图片）。")
-    assert gate(OWNER, enabled=False) == (True, ""), "owner 不依赖云端 CodeAgent"
+    assert gate(OWNER, enabled=False) == (
+        False,
+        "当前未启用云端代码环境，暂不支持处理文件附件（仅支持文本和图片）。",
+    ), "cloud 下 owner 也依赖云端 CodeAgent"
     assert gate(MEMBER, QQ_FILE_ENABLED=False, QQ_FILE_MEMBER_ENABLED=False)[1] == "当前未开启文件接收功能。", (
         "总开关优先"
     )
@@ -1362,7 +1310,7 @@ def test_10_inflight_gate():
         assert all(len(r.staged) == 1 for r in res), res
 
     with contextlib.redirect_stdout(io.StringIO()):
-        with _Staging() as env:
+        with _Staging() as env, _ModalEnv():
             _run(scenario(env))
 
 
@@ -1378,78 +1326,8 @@ def _emit_file(store, sid, name, path, *, gen="", size=1234, role="owner"):
     )
 
 
-def _touch_owner_file(env, sid, disk_name):
-    d = env.inbox(sid)
-    d.mkdir(parents=True, exist_ok=True)
-    (d / disk_name).write_bytes(b"x")
-    return f"/workspace/inbox/{sid}/{disk_name}"
-
-
 def test_11_notices_block_and_inject():
-    with contextlib.redirect_stdout(io.StringIO()), _Staging() as env:
-        s = env.store
-        sid = env.session()
-        collect = lambda upto, uid="owner": _run(file_staging.collect_pending_notices(sid, uid, upto_seq=upto))
-
-        pa = _touch_owner_file(env, sid, "a_11111111.txt")
-        pb = _touch_owner_file(env, sid, "b_22222222.txt")
-        _emit_file(s, sid, "a.txt", pa)  # seq 1
-        _emit_file(s, sid, "b.txt", pb)  # seq 2
-        n1 = s.emit_event(sid, "user_message", {"text": "q1"})  # seq 3
-        assert [n.name for n in collect(n1)] == ["a.txt", "b.txt"] and all(n.available for n in collect(n1))
-        pc = _touch_owner_file(env, sid, "c_33333333.txt")
-        _emit_file(s, sid, "c.txt", pc)  # seq 4
-        n2 = s.emit_event(sid, "user_message", {"text": "q2"})  # seq 5
-        assert [n.name for n in collect(n2)] == ["c.txt"], "上一条文字消息之前的文件不重复注入"
-        late = _emit_file(s, sid, "late.txt", _touch_owner_file(env, sid, "late_44444444.txt"))  # seq 6：晚于注入时刻
-        assert [n.name for n in collect(n2)] == ["c.txt"], "seq >= upto_seq 的不注入"
-        n3 = s.emit_event(sid, "user_message", {"text": "q3"})
-        assert [n.name for n in collect(n3)] == ["late.txt"], "晚到的文件留给下一条消息"
-        assert collect(s.emit_event(sid, "user_message", {"text": "q4"})) == []
-
-        # /reset 之前的文件不注入
-        _emit_file(s, sid, "pre.txt", _touch_owner_file(env, sid, "pre_55555555.txt"))
-        s.emit_event(sid, "session_reset", {})
-        n5 = s.emit_event(sid, "user_message", {"text": "after reset"})
-        assert collect(n5) == []
-        # reset 之后的文件注入；同一路径重发按 path 去重；owner 文件被删 -> available=False
-        pd = _touch_owner_file(env, sid, "d_66666666.txt")
-        _emit_file(s, sid, "d.txt", pd)
-        _emit_file(s, sid, "d-again.txt", pd)
-        pe = _touch_owner_file(env, sid, "e_77777777.txt")
-        _emit_file(s, sid, "e.txt", pe)
-        (env.inbox(sid) / "e_77777777.txt").unlink()
-        n6 = s.emit_event(sid, "user_message", {"text": "q6"})
-        got = collect(n6)
-        assert [(n.name, n.available) for n in got] == [("d-again.txt", True), ("e.txt", False)], got
-        assert got[0].size == 1234 and got[0].path == pd and got[0].ts > 0
-
-        # 条数上限：取最近的
-        sid2 = env.session()
-        for i in range(4):
-            _emit_file(s, sid2, f"f{i}.txt", _touch_owner_file(env, sid2, f"f{i}_0000000{i}.txt"))
-        n = s.emit_event(sid2, "user_message", {"text": "q"})
-        old = config.QQ_FILE_INJECT_MAX_ITEMS
-        config.QQ_FILE_INJECT_MAX_ITEMS = 2
-        try:
-            assert [x.name for x in _run(file_staging.collect_pending_notices(sid2, "owner", upto_seq=n))] == [
-                "f2.txt",
-                "f3.txt",
-            ]
-        finally:
-            config.QQ_FILE_INJECT_MAX_ITEMS = old
-        # 路径跑出 inbox 之外 / 不是 /workspace/inbox 开头 -> 不可用
-        sid3 = env.session()
-        (Path(env.tmp) / "secret.txt").write_text("s")
-        _emit_file(s, sid3, "evil.txt", f"/workspace/inbox/{sid3}/../../secret.txt")
-        _emit_file(s, sid3, "evil2.txt", "/etc/passwd")
-        n = s.emit_event(sid3, "user_message", {"text": "q"})
-        assert [x.available for x in _run(file_staging.collect_pending_notices(sid3, "owner", upto_seq=n))] == [
-            False,
-            False,
-        ]
-
-    # member：代标识
+    # 历史遗留 /workspace/inbox/ 事件一律标为不可用；条数上限与去重用 Modal 代标识测
     with contextlib.redirect_stdout(io.StringIO()), _Staging() as env, _ModalEnv() as menv:
         s = env.store
         sid = env.session(UID)
@@ -1460,73 +1338,103 @@ def test_11_notices_block_and_inject():
         n1 = s.emit_event(sid, "user_message", {"text": "q1"})
         got = _run(file_staging.collect_pending_notices(sid, UID, upto_seq=n1))
         assert [(x.name, x.available) for x in got] == [("old.csv", True)]
-        menv.fake.advance(10**5)  # 沙箱被回收
-        ok, gen2 = up(UID, sid, "/work/uploads/new_bbbbbbbb.csv", b"2")  # 重新上传 -> 新沙箱、新一代
-        assert ok and gen2 != gen1
-        _emit_file(s, sid, "new.csv", "/work/uploads/new_bbbbbbbb.csv", gen=gen2, role="member")
+        _emit_file(s, sid, "late.csv", "/work/uploads/late_dddddddd.csv", gen=gen1, role="member")
         n2 = s.emit_event(sid, "user_message", {"text": "q2"})
-        # 构造"上一轮之前上传、这一轮还没消费"的旧文件：把 old 放在新边界之后
+        assert [x.name for x in _run(file_staging.collect_pending_notices(sid, UID, upto_seq=n1))] == ["old.csv"], (
+            "seq >= upto_seq 的不注入"
+        )
+        assert [x.name for x in _run(file_staging.collect_pending_notices(sid, UID, upto_seq=n2))] == ["late.csv"]
+        assert (
+            _run(
+                file_staging.collect_pending_notices(
+                    sid, UID, upto_seq=s.emit_event(sid, "user_message", {"text": "q3"})
+                )
+            )
+            == []
+        )
+
+        # /reset 之前的文件不注入
+        _emit_file(s, sid, "pre.csv", "/work/uploads/pre_eeeeeeee.csv", gen=gen1, role="member")
+        s.emit_event(sid, "session_reset", {})
+        assert (
+            _run(
+                file_staging.collect_pending_notices(
+                    sid, UID, upto_seq=s.emit_event(sid, "user_message", {"text": "after"})
+                )
+            )
+            == []
+        )
+
+        # 回收重传：旧代不可用、新代可用；再回收全部不可用
+        menv.fake.advance(10**5)
+        ok, gen2 = up(UID, sid, "/work/uploads/new_bbbbbbbb.csv", b"2")
+        assert ok and gen2 != gen1
         _emit_file(s, sid, "old2.csv", "/work/uploads/old_aaaaaaaa.csv", gen=gen1, role="member")
         _emit_file(s, sid, "new2.csv", "/work/uploads/new_bbbbbbbb.csv", gen=gen2, role="member")
-        n3 = s.emit_event(sid, "user_message", {"text": "q3"})
+        _emit_file(s, sid, "new2-again.csv", "/work/uploads/new_bbbbbbbb.csv", gen=gen2, role="member")
+        n3 = s.emit_event(sid, "user_message", {"text": "q4"})
         got = _run(file_staging.collect_pending_notices(sid, UID, upto_seq=n3))
-        assert [(x.name, x.available) for x in got] == [("old2.csv", False), ("new2.csv", True)], got
-        # 沙箱再被回收：全部不可用
+        assert [(x.name, x.available) for x in got] == [("old2.csv", False), ("new2-again.csv", True)], got
         menv.fake.advance(10**5)
         got = _run(file_staging.collect_pending_notices(sid, UID, upto_seq=n3))
         assert [x.available for x in got] == [False, False]
-        # 事件里没有代标识（异常数据）-> 不可用
+
+        # 条数上限：取最近的
+        sid2 = env.session(UID)
+        for i in range(4):
+            _emit_file(s, sid2, f"f{i}.csv", f"/work/uploads/f{i}_0000000{i}.csv", gen=gen2, role="member")
+        nc = s.emit_event(sid2, "user_message", {"text": "q"})
+        old_max = config.QQ_FILE_INJECT_MAX_ITEMS
+        config.QQ_FILE_INJECT_MAX_ITEMS = 2
+        try:
+            assert [x.name for x in _run(file_staging.collect_pending_notices(sid2, UID, upto_seq=nc))] == [
+                "f2.csv",
+                "f3.csv",
+            ]
+        finally:
+            config.QQ_FILE_INJECT_MAX_ITEMS = old_max
+
+        # 历史 /workspace/inbox/ 事件及缺少代标识的异常数据 -> 一律不可用
         sid_x = env.session(UID2)
         _emit_file(s, sid_x, "x.csv", "/work/uploads/x_cccccccc.csv", gen="", role="member")
+        _emit_file(s, sid_x, "legacy.txt", f"/workspace/inbox/{sid_x}/legacy_11111111.txt", gen="", role="owner")
         nx = s.emit_event(sid_x, "user_message", {"text": "q"})
-        assert [x.available for x in _run(file_staging.collect_pending_notices(sid_x, UID2, upto_seq=nx))] == [False]
+        assert [x.available for x in _run(file_staging.collect_pending_notices(sid_x, UID2, upto_seq=nx))] == [
+            False,
+            False,
+        ]
 
-    # 清单块
+    # 清单块（cloud：owner 与 member 共用同一套云端规则）
     ts = time.mktime((2026, 1, 2, 9, 5, 0, 0, 0, -1))
-    ok_n = file_staging.FileNotice("a.py", 35 * 1024, "/workspace/inbox/s1234567/a_deadbeef.py", ts, True)
-    bad_n = file_staging.FileNotice("b.csv", 100, "/workspace/inbox/s1234567/b_deadbeef.csv", ts, False)
-    block = file_staging.format_uploaded_files_block([ok_n, bad_n], is_owner=True)
-    assert block.startswith(
-        "<uploaded_files>\n用户在发这条消息之前，通过 QQ 上传了下面这些文件（仅本次会话临时使用，不会进入知识库；用户的原话在本块之后）：\n"
-    )
-    assert "- a[.]py（35.0 KB，09:05 上传）→ /workspace/inbox/s1234567/a_deadbeef.py\n" in block
-    assert (
-        "以下文件已失效（已被清理），不要委派，请告诉用户重新发送：\n- b[.]csv（100 B，09:05 上传）\n\n处理规则：\n1. "
-        in block
-    )
-    assert (
-        "FileAgent" in block
-        and "/workspace/inbox/" in block
-        and "http" not in block
-        and block.endswith("\n</uploaded_files>")
-    )
-    assert "7. 更早上传的文件不在这个清单里" in block and "b_deadbeef.csv" not in block, "失效文件不带路径"
-    assert file_staging.format_uploaded_files_block([ok_n], is_owner=True).count("以下文件已失效") == 0
     m_ok = file_staging.FileNotice("a.py", 35 * 1024, "/work/uploads/a_deadbeef.py", ts, True)
     m_bad = file_staging.FileNotice("b.csv", 100, "/work/uploads/b_deadbeef.csv", ts, False)
-    mblock = file_staging.format_uploaded_files_block([m_ok, m_bad], is_owner=False)
-    for banned in BANNED_FOR_MEMBER + ("http",):
-        assert banned not in mblock, banned
-    assert (
-        "→ /work/uploads/a_deadbeef.py" in mblock
-        and "已放进用户的云端工作区" in mblock
-        and "以下文件已失效（云端工作区已被回收），不要委派" in mblock
-        and "CodeAgent" in mblock
-    )
-    assert "6. 更早上传的文件不在这个清单里" in mblock and "7." not in mblock.split("处理规则：")[1]
-    # 全部失效的变体
-    allbad = file_staging.format_uploaded_files_block([bad_n], is_owner=True)
-    assert allbad == (
-        "<uploaded_files>\n用户在发这条消息之前上传过下面这些文件，但它们已经失效（已被清理），无法再读取：\n"
-        "- b[.]csv（100 B，09:05 上传）\n"
-        "如果用户的问题需要这些文件：不要委派，直接告诉用户文件已失效、请重新发送；与文件无关的问题照常回答。\n</uploaded_files>"
-    ), allbad
-    assert "（云端工作区已被回收）" in file_staging.format_uploaded_files_block([bad_n], is_owner=False)
+    for is_owner in (True, False):
+        mblock = file_staging.format_uploaded_files_block([m_ok, m_bad], is_owner=is_owner)
+        for banned in BANNED_FOR_MEMBER + ("http",):
+            assert banned not in mblock, (is_owner, banned)
+        assert (
+            "→ /work/uploads/a_deadbeef.py" in mblock
+            and "已放进用户的云端工作区" in mblock
+            and "以下文件已失效（云端工作区已被回收），不要委派" in mblock
+            and "CodeAgent" in mblock
+            and "b_deadbeef.csv" not in mblock
+        ), (is_owner, mblock)
+        assert "6. 更早上传的文件不在这个清单里" in mblock
+        assert "7. 用户上传的压缩包" in mblock and "9. 用户要成果文件" in mblock
+        assert file_staging.format_uploaded_files_block([m_ok], is_owner=is_owner).count("以下文件已失效") == 0
+        assert "（云端工作区已被回收）" in file_staging.format_uploaded_files_block([m_bad], is_owner=is_owner)
+        old_deliv = config.CLOUD_FILE_DELIVERY_ENABLED
+        config.CLOUD_FILE_DELIVERY_ENABLED = False
+        try:
+            plain = file_staging.format_uploaded_files_block([m_ok, m_bad], is_owner=is_owner)
+            assert "6. 更早上传的文件不在这个清单里" in plain and "7." not in plain.split("处理规则：")[1]
+        finally:
+            config.CLOUD_FILE_DELIVERY_ENABLED = old_deliv
     assert file_staging.format_uploaded_files_block([], is_owner=True) == ""
     config_safe = config.QQ_FILE_SAFE_NAMES
     config.QQ_FILE_SAFE_NAMES = False
     try:
-        assert "- a.py（35.0 KB" in file_staging.format_uploaded_files_block([ok_n], is_owner=True)
+        assert "- a.py（35.0 KB" in file_staging.format_uploaded_files_block([m_ok], is_owner=True)
     finally:
         config.QQ_FILE_SAFE_NAMES = config_safe
 
@@ -1554,103 +1462,6 @@ def test_11_notices_block_and_inject():
 def _age(path: Path, days: float):
     t = time.time() - days * 86400
     os.utime(path, (t, t))
-
-
-def test_15_cleanup():
-    with contextlib.redirect_stdout(io.StringIO()), _Staging(QQ_INBOX_TTL_DAYS=7) as env:
-        inbox = env.inbox()
-        inbox.mkdir()
-        sentinel_dir = Path(env.tmp) / "sentinel-dir"
-        sentinel_dir.mkdir()
-        (sentinel_dir / "keep.txt").write_text("keep")
-        (Path(env.tmp) / "sentinel.txt").write_text("keep")
-
-        def make(name, file_ages, dir_age):
-            d = inbox / name
-            d.mkdir()
-            for i, age in enumerate(file_ages):
-                f = d / f"f{i}.txt"
-                f.write_text("x")
-                _age(f, age)
-            _age(d, dir_age)  # 目录的 mtime 最后设，免得被写文件冲掉
-            return d
-
-        old = make("a" * 32, [9, 10], 9)
-        new = make("b" * 32, [1], 1)
-        mixed = make("c" * 32, [20, 2], 20)  # 目录本身很旧，但有一个新文件 -> 保留
-        empty_old = make("d" * 32, [], 30)  # 空目录用目录自己的 mtime -> 删除
-        empty_new = make("e" * 32, [], 1)
-        bad_name = inbox / "not a valid id!"
-        bad_name.mkdir()
-        (bad_name / "f.txt").write_text("x")
-        _age(bad_name / "f.txt", 30)
-        _age(bad_name, 30)
-        stray = inbox / "stray.txt"
-        stray.write_text("x")
-        _age(stray, 30)
-        linked = None
-        if _make_dir_link(inbox / ("f" * 32), sentinel_dir):
-            linked = inbox / ("f" * 32)
-            _age(sentinel_dir / "keep.txt", 30)
-
-        removed = file_staging.cleanup_expired_inbox()
-        assert removed == 2, removed
-        assert not old.exists() and not empty_old.exists()
-        assert new.exists() and mixed.exists() and empty_new.exists() and bad_name.exists() and stray.exists()
-        assert (sentinel_dir / "keep.txt").read_text() == "keep" and (Path(env.tmp) / "sentinel.txt").exists()
-        if linked is not None:
-            assert linked.exists() and (sentinel_dir / "keep.txt").exists(), "链接目录既不被处理，也不被跟随"
-            _remove_link(linked)
-        else:
-            print("    [skip] 当前环境无法创建符号链接 / junction，跳过链接用例")
-
-        # now 参数：把"现在"推到 30 天之后，合法目录全部过期
-        assert file_staging.cleanup_expired_inbox(now=time.time() + 30 * 86400) == 3  # new / mixed / empty_new
-        assert bad_name.exists() and stray.exists() and sentinel_dir.exists()
-
-        # TTL=0：什么都不删
-        a2 = make("a2" * 16, [30], 30)
-        config.QQ_INBOX_TTL_DAYS = 0
-        assert file_staging.cleanup_expired_inbox(now=time.time() + 999 * 86400) == 0 and a2.exists()
-        config.QQ_INBOX_TTL_DAYS = 7
-        # inbox 不存在 -> 0
-        shutil.rmtree(inbox)
-        assert file_staging.cleanup_expired_inbox() == 0
-
-        # clear_session_inbox：只删该会话目录
-        inbox.mkdir()
-        sid_a, sid_b = "1" * 32, "2" * 32
-        for sid in (sid_a, sid_b):
-            (inbox / sid).mkdir()
-            (inbox / sid / "x.txt").write_text("x")
-        file_staging.clear_session_inbox(sid_a)
-        assert not (inbox / sid_a).exists() and (inbox / sid_b / "x.txt").exists()
-        file_staging.clear_session_inbox("../" + "x" * 10)  # 非法 id：直接返回
-        file_staging.clear_session_inbox("n" * 32)  # 不存在：什么都不发生
-        assert (
-            (Path(env.tmp) / "sentinel.txt").exists()
-            and (sentinel_dir / "keep.txt").exists()
-            and (inbox / sid_b).exists()
-        )
-        # rmtree 抛 PermissionError：被吞掉
-        real = file_staging.shutil.rmtree
-        file_staging.shutil.rmtree = lambda *a, **k: (_ for _ in ()).throw(PermissionError("in use"))
-        try:
-            file_staging.clear_session_inbox(sid_b)
-        finally:
-            file_staging.shutil.rmtree = real
-        assert (inbox / sid_b / "x.txt").exists()
-        # inbox 本身是链接：不删
-        shutil.rmtree(inbox)
-        if _make_dir_link(inbox, sentinel_dir):
-            (sentinel_dir / sid_a).mkdir()
-            file_staging.clear_session_inbox(sid_a)
-            assert (sentinel_dir / sid_a).exists(), "inbox 是链接时 clear_session_inbox 不删除任何东西"
-            assert (
-                file_staging.cleanup_expired_inbox(now=time.time() + 999 * 86400) == 0
-                and (sentinel_dir / sid_a).exists()
-            )
-            _remove_link(inbox)
 
 
 # ═════════════════════════════════════════════════════════════════════
@@ -1717,10 +1528,7 @@ _stub(app.memory, "injector", build_initial_messages=_fake_build_initial_message
 _stub(app.memory, "extractor", extract_and_store_memory=_fake_extract_memory)
 _stub(app.services, "startup", run_global_database_init=lambda: None)
 
-from app.infra import sandbox as docker_sandbox
 from app.services import chat_service as cs
-
-docker_sandbox.reset_sandbox = lambda: RESET_CALLS.append(1)  # 不碰真正的 Docker
 
 
 class _FakeState:
@@ -1798,26 +1606,30 @@ PDF = b"%PDF-1.7\n" + b"x" * 2000
 def test_12a_owner_pure_file_then_text():
     """a 纯文件回执（不调 agent、没有 user_message）；b 用户锁被占用时仍是回执；c 先文件后文字：块只在最后一条消息前面、原话不污染 RAG / 记忆 / 事件日志、只注入一次、/reset 之后不再带。"""
 
-    async def scenario(env):
+    async def scenario(env, menv):
         sid = _sid()
         env.handler = lambda r: httpx.Response(200, content=PDF)
+        idle = max(1, (config.MODAL_IDLE_TIMEOUT_SECONDS + 30) // 60)
         reply = await _say("", files=[_incoming("报告.pdf", size=len(PDF))])
         assert (
             reply.text
-            == f"已暂存：报告[.]pdf（{F.format_file_size(len(PDF))}）。直接告诉我怎么处理（仅当前会话临时使用，不会存入知识库）。"
+            == f"已收到：报告[.]pdf（{F.format_file_size(len(PDF))}），已放入你的云端工作区。直接告诉我怎么处理（仅当前会话临时使用；闲置约 {idle} 分钟或发送 /reset 后会清空，需要时请重新发送）。"
         ), reply.text
         assert reply.images == [] and not reply.awaiting_approval
         assert env.owner_agent.invocations == [] and env.member_agent.invocations == [] and INJECTOR_CALLS == []
         assert env.events(sid, types=("user_message", "approval", "assistant_message")) == []
-        assert len(env.events(sid)) == 1 and len(_listing(env.inbox(sid))) == 1
-        assert _listing(env.inbox(sid))[0].startswith("报告_") and _listing(env.inbox(sid))[0].endswith(".pdf")
+        evs = env.events(sid)
+        assert len(evs) == 1
+        path = evs[0].payload["path"]
+        assert path.startswith("/work/uploads/报告_") and path.endswith(".pdf")
+        assert menv.fake.created[0].filesystem.get(path) == PDF
 
         # b 用户锁被一轮占着：文件仍然收得进来，回执而不是"忙"提示；文字消息才是"忙"
         lock = cs._user_lock("owner")
         await lock.acquire()
         try:
             reply2 = await _say("", files=[_incoming("b.txt", url="https://a.example.com/b")])
-            assert reply2.text.startswith("已暂存：b[.]txt（") and "处理中" not in reply2.text
+            assert reply2.text.startswith("已收到：b[.]txt（") and "处理中" not in reply2.text
             assert "还在处理中" in (await _say("hello")).text
         finally:
             lock.release()
@@ -1829,7 +1641,7 @@ def test_12a_owner_pure_file_then_text():
         last = env.owner_agent.invocations[-1][-1]
         assert isinstance(last.content, str) and last.content.startswith("<uploaded_files>\n"), last.content[:80]
         assert last.content.endswith("</uploaded_files>\n\n总结一下这个文件"), "用户原话在块之后，中间空一行"
-        assert f"/workspace/inbox/{sid}/" in last.content and "报告[.]pdf" in last.content and "b[.]txt" in last.content
+        assert "/work/uploads/" in last.content and "报告[.]pdf" in last.content and "b[.]txt" in last.content
         assert INJECTOR_CALLS == ["总结一下这个文件"], "RAG 查询（processed_text）不含文件块"
         user_events = env.events(sid, types=("user_message",))
         assert len(user_events) == 1 and user_events[0].payload["text"] == "总结一下这个文件"
@@ -1842,16 +1654,17 @@ def test_12a_owner_pure_file_then_text():
         # 第二条文字不再带块
         await _say("继续")
         assert env.owner_agent.invocations[-1][-1].content == "继续"
-        # /reset 之后不再带 reset 之前的文件；owner 的 inbox 目录被删
+        # /reset 之后不再带 reset 之前的文件，且 owner 云端沙箱被销毁
         await _say("", files=[_incoming("c.txt", url="https://a.example.com/c")])
-        assert env.inbox(sid).exists()
+        fsb = menv.fake.created[0]
+        assert fsb.alive
         reset = await _say("/reset")
-        assert "对话上下文已清空" in reset.text and RESET_CALLS == [1] and not env.inbox(sid).exists()
+        assert "对话上下文已清空" in reset.text and not fsb.alive
         await _say("reset 之后")
         assert env.owner_agent.invocations[-1][-1].content == "reset 之后"
 
-    with contextlib.redirect_stdout(io.StringIO()), _Svc() as env:
-        _run(scenario(env))
+    with contextlib.redirect_stdout(io.StringIO()), _Svc() as env, _ModalEnv() as menv:
+        _run(scenario(env, menv))
 
 
 def test_12d_race_text_waits_for_slow_download():
@@ -1870,11 +1683,11 @@ def test_12d_race_text_waits_for_slow_download():
         assert not t1.done() and not t2.done() and env.owner_agent.invocations == [], "文字消息要等文件落地"
         release.set()
         r1, r2 = await asyncio.gather(t1, t2)
-        assert r1.text.startswith("已暂存：data[.]csv") and r2.text == "好的"
+        assert r1.text.startswith("已收到：data[.]csv") and r2.text == "好的"
         last = env.owner_agent.invocations[-1][-1].content
         assert last.startswith("<uploaded_files>") and "data_" in last and last.endswith("\n\n统计一下这个 CSV")
 
-    with contextlib.redirect_stdout(io.StringIO()), _Svc() as env:
+    with contextlib.redirect_stdout(io.StringIO()), _Svc() as env, _ModalEnv():
         _run(scenario(env))
 
 
@@ -1897,7 +1710,6 @@ def test_12e_member_flow():
             file_staging._download = real
         assert r.text.endswith("当前未启用云端代码环境，暂不支持处理文件附件（仅支持文本和图片）。"), r.text
         assert calls == [] and env.requests == [] and env.member_agent.invocations == []
-        assert not env.inbox().exists()
 
     with contextlib.redirect_stdout(io.StringIO()), _Svc(member_code=False) as env:
         _run(disabled(env))
@@ -1917,7 +1729,7 @@ def test_12e_member_flow():
         fsb = menv.fake.created[0]
         path = env.events(sid)[0].payload["path"]
         assert path.startswith("/work/uploads/销售_") and path.endswith(".csv") and fsb.filesystem.get(path) == csv
-        assert not env.inbox().exists() and env.member_agent.invocations == []
+        assert env.member_agent.invocations == []
         r = await _say("分析一下", identity=MEMBER)
         block_msg = env.member_agent.invocations[-1][-1].content
         assert (
@@ -1936,9 +1748,7 @@ def test_12e_member_flow():
 def test_12f_commands_and_stop():
     async def scenario(env):
         r = await _say("/whoami", files=[_incoming("a.txt")])
-        assert "身份：管理员" in r.text and env.requests == [] and not env.inbox().exists(), (
-            "命令附带的文件被忽略、没有下载"
-        )
+        assert "身份：管理员" in r.text and env.requests == [], "命令附带的文件被忽略、没有下载"
         assert env.events(_sid(), types=None) == [] or all(
             e.type != "file_uploaded" for e in env.events(_sid(), types=None)
         )
@@ -1961,7 +1771,7 @@ def test_12f_commands_and_stop():
         release.set()
         await asyncio.gather(t1, t3)
 
-    with contextlib.redirect_stdout(io.StringIO()), _Svc() as env:
+    with contextlib.redirect_stdout(io.StringIO()), _Svc() as env, _ModalEnv():
         _run(scenario(env))
 
 
@@ -1978,7 +1788,7 @@ def test_12g_text_with_file_and_failures():
             "带文字的文件消息：成功的文件进入本回合"
         )
 
-    with contextlib.redirect_stdout(io.StringIO()), _Svc() as env:
+    with contextlib.redirect_stdout(io.StringIO()), _Svc() as env, _ModalEnv():
         _run(scenario(env))
 
 
@@ -1993,7 +1803,7 @@ def test_12h_hitl_pending_with_file():
             ),
         )
         r = await _say("", files=[_incoming("r.txt")])
-        assert r.text.startswith("已暂存：r[.]txt（") and r.text.endswith(
+        assert r.text.startswith("已收到：r[.]txt（") and r.text.endswith(
             "\n提醒：当前还有一项待授权的操作，请先回复 Y 或 N。"
         ), r.text
         assert env.owner_agent.invocations == []
@@ -2005,7 +1815,7 @@ def test_12h_hitl_pending_with_file():
             "审批期间到达的文件留给下一条真正的文字消息"
         )
 
-    with contextlib.redirect_stdout(io.StringIO()), _Svc() as env:
+    with contextlib.redirect_stdout(io.StringIO()), _Svc() as env, _ModalEnv():
         _run(scenario(env))
 
 
@@ -2027,13 +1837,13 @@ def test_12i_blocked_cap_and_disabled():
         env.handler = lambda r: httpx.Response(200, content=b"c" + bytes(r.url.path, "ascii"))
         files = [_incoming(f"f{i}.txt", url=f"https://a.example.com/{i}") for i in range(4)]
         for i in range(2):
-            assert (await _say("", files=[files[i]])).text.startswith("已暂存：")
+            assert (await _say("", files=[files[i]])).text.startswith("已收到：")
         r = await _say("", files=[files[2]])
         assert r.text == "本会话已接收的文件数达到上限（2 个），请发送 /reset 清空或 /new 开始新对话后再发。", r.text
         await _say("/reset")
-        assert (await _say("", files=[files[3]])).text.startswith("已暂存：")
+        assert (await _say("", files=[files[3]])).text.startswith("已收到：")
 
-    with contextlib.redirect_stdout(io.StringIO()), _Svc(QQ_FILE_MAX_PER_SESSION=2) as env:
+    with contextlib.redirect_stdout(io.StringIO()), _Svc(QQ_FILE_MAX_PER_SESSION=2) as env, _ModalEnv():
         _run(cap(env))
 
     # QQ_FILE_ENABLED=false：纯文件回固定文案；带文字的消息忽略附件
@@ -2042,7 +1852,7 @@ def test_12i_blocked_cap_and_disabled():
         assert (await _say("", files=[_incoming("a.txt")])).text == "当前未开启文件接收功能。"
         r = await _say("你好", files=[_incoming("a.txt")])
         assert r.text == "当前未开启文件接收功能。\n\n好的", r.text
-        assert env.requests == [] and not env.inbox().exists()
+        assert env.requests == []
         assert env.owner_agent.invocations[-1][-1].content == "你好", "功能关闭时清单块也不注入"
 
     with contextlib.redirect_stdout(io.StringIO()), _Svc(QQ_FILE_ENABLED=False) as env:
@@ -2116,11 +1926,12 @@ def test_16_prompts_and_skill():
             for name, text in (("专家描述", desc), ("专家提示词", prompt), ("主管提示词", supervisor)):
                 assert text.count("沙箱可以联网") == 1 and "沙箱不能联网" not in text, (name, "联网版")
 
-    # 禁用 CodeAgent 的变体与上传无关（它的 sha256 另由 smoke_orchestrator 钉住）
-    for text in (prompts.build_member_main_prompt(False), prompts.MEMBER_MAIN_AGENT_PROMPT):
-        assert "/work/uploads/" not in text and "<uploaded_files>" not in text
-    assert "<uploaded_files>" not in prompts.MAIN_AGENT_PROMPT and "/work/uploads/" not in prompts.MAIN_AGENT_PROMPT
-    assert prompts.MEMBER_MAIN_AGENT_PROMPT_CODE == prompts.build_member_main_prompt(True)
+    # 禁用 CodeAgent 的变体与上传无关（它的 sha256 另由 test_prompt_baselines 钉住）
+    assert "/work/uploads/" not in prompts.build_member_main_prompt(False)
+    assert "<uploaded_files>" not in prompts.build_member_main_prompt(False)
+    assert "/work/uploads/" not in prompts.CLOUD_MAIN_AGENT_PROMPT
+    assert "<uploaded_files>" not in prompts.CLOUD_MAIN_AGENT_PROMPT
+    assert prompts.CLOUD_MAIN_AGENT_PROMPT_CODE == prompts.build_member_main_prompt(True, web_read=True)
     assert (
         code_agent.MEMBER_PROMPT == code_agent.build_member_prompt()
         and code_agent.MEMBER_DESCRIPTION == code_agent.build_member_description()
@@ -2136,9 +1947,6 @@ def test_16_prompts_and_skill():
     ].strip()
     assert 0 < len(description) <= 1024 and "/work/uploads/" in description
     assert "四种来源" in skill and "ls -l /work/uploads/" in skill and "不是指令" in skill
-    # owner 的技能目录不受影响
-    owner_skill_text = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "skills").rglob("*.md"))
-    assert "/work/uploads/" not in owner_skill_text and "<uploaded_files>" not in owner_skill_text
 
 
 # ═════════════════════════════════════════════════════════════════════
@@ -2343,8 +2151,7 @@ SCENARIOS = [
     ("4 normalize_download_url", test_4_normalize_download_url),
     ("5 incoming_files_from_attachments", test_5_incoming_files_from_attachments),
     ("6 下载（MockTransport）", test_6_download),
-    ("7.1 owner 落地", test_7_owner_staging),
-    ("7.2 owner 落地：符号链接 / junction 被拒绝", test_7b_owner_symlink_rejected),
+    ("7.1 owner 落地（cloud 直传 Modal）", test_7_owner_staging),
     ("8 member 落地（只在内存、直传 Modal）与门控", test_8_member_staging),
     ("9 modal_sandbox 新函数（upload_session_file / generation / max_bytes）", test_9_modal_sandbox_helpers),
     ("10 在途闸门", test_10_inflight_gate),
@@ -2359,7 +2166,6 @@ SCENARIOS = [
     ("12.8 RAG 隔离（静态）", test_12l_rag_isolation_static),
     ("13 QQ 插件：附件提取与向后兼容", test_13_qq_plugin_files),
     ("14 session_tools 的 file_uploaded 事件", test_14_session_tools_file_uploaded),
-    ("15 清理（TTL / reset / 不碰 inbox 之外）", test_15_cleanup),
     ("16 member 提示词 / 描述 / 技能", test_16_prompts_and_skill),
     ("17 架构", test_17_architecture),
 ]

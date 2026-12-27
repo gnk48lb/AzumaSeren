@@ -69,7 +69,6 @@ def uninstall_test_log_handler(handler: StdoutLogHandler) -> None:
 def block_logging_setup() -> Any:
     """让 app.logging_config.setup_logging 在测试进程里变成空操作，返回原来的 _state 以便还原。
 
-    smoke_scheduler / smoke_session_archive 会在进程里 import main.py，而 main.py 顶层要调 setup_logging("cli")：
     不拦的话，真正的 root handler 会装进测试进程，和上面的 StdoutLogHandler 叠在一起重复输出。
     test_logging_config.py 自己的 fixture 会先把它摘掉再测真正的装配。
     """

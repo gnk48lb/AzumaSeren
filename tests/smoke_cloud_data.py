@@ -48,7 +48,7 @@ for _k in _PLACEHOLDER_KEYS:
 # 数据库连接信息（NEO4J_* / MYSQL_*）只在用到的地方由 monkeypatch 改成哨兵值；所有后端都是假的，不会连任何真实库。
 os.environ["MODAL_DISABLED"] = "true"
 os.environ["SCHEDULER_ENABLED"] = "false"
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 
 from app import config  # noqa: E402
 from app.infra import lite_manifest, milvus_client, models  # noqa: E402
@@ -1029,7 +1029,7 @@ def test_d6_static():
     for k in _PLACEHOLDER_KEYS:
         env[k] = "dummy"
     env.update(
-        {"MODAL_DISABLED": "true", "SCHEDULER_ENABLED": "false", "DEPLOY_MODE": "desktop", "PYTHONIOENCODING": "utf-8"}
+        {"MODAL_DISABLED": "true", "SCHEDULER_ENABLED": "false", "DEPLOY_MODE": "cloud", "PYTHONIOENCODING": "utf-8"}
     )
     probe = (
         "import runpy, sys\n"

@@ -5,11 +5,8 @@ tests/smoke_units.py
   A config._resolve_path:URI 原样、绝对路径原样、相对路径相对项目根
   B bootstrap.apply:Windows 下 os.rename 遇到 FileExistsError 时回退到 os.replace(在任意平台模拟)
   C utils.images.guess_mime_type
-  D DesktopAgent 截图历史处理:只有最新一张合法截图保留图片,历史截图替换为占位;失败文本原样保留
-  E DesktopAgent 未应答 tool_calls 的判定
   F SQL 加固与超时只读
   G rag 同源图片描述只展开一次
-  H browser_service 幂等关闭
   I milvus_client 生命周期与双重检查锁
   K Neo4j 图约束确保与异常容错
   L1 Tavily Extract 正常提取与截断
@@ -17,25 +14,18 @@ tests/smoke_units.py
   L3 Tavily Extract 状态码错误与 Key 脱敏
   L4 Tavily Extract 非法 URL 与缺失 Key 拦截
   L5 web_search 异常字符串识别与加固
-  M DesktopAgent thinking/redacted_thinking 签名块保留
-  N browser_use provider 客户端选择（不启动浏览器）
   O defang_urls:授权提示里的 URL 转义
 """
 
-import base64
 import os
 import sys
 import tempfile
 import traceback
 from pathlib import Path
 
-# 本机 .env 里可能是 DEPLOY_MODE=cloud：load_dotenv 不覆盖已有的环境变量，所以这一行能压过它（本测试针对 desktop 形态）。
-os.environ["DEPLOY_MODE"] = "desktop"
-
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+os.environ["DEPLOY_MODE"] = "cloud"
 
 from app import bootstrap, config
-from app.agents.experts import desktop_agent as da
 from app.tools import sql_tools
 from app.tools.knowledge_tools import _build_context
 from app.utils.images import guess_mime_type
@@ -82,47 +72,6 @@ def test_c_guess_mime():
     assert guess_mime_type(b"RIFF\x00\x00\x00\x00WEBPVP8 ") == "image/webp"
     assert guess_mime_type(b"unknown") == "image/jpeg"
     assert guess_mime_type(b"unknown", default="image/png") == "image/png"
-
-
-def _shot_call(i):
-    return AIMessage(content="", tool_calls=[{"name": "take_grid_screenshot", "args": {}, "id": f"c{i}"}])
-
-
-def test_d_desktop_screenshot_history():
-    b64 = base64.b64encode(b"x" * 300).decode()
-    msgs = [
-        _shot_call(1),
-        ToolMessage(content=b64, tool_call_id="c1", name="take_grid_screenshot"),
-        _shot_call(2),
-        ToolMessage(content=b64, tool_call_id="c2", name="take_grid_screenshot"),
-    ]
-    out = da._process_desktop_messages_for_llm(msgs)
-    tool_msgs = [m for m in out if isinstance(m, ToolMessage)]
-    assert tool_msgs[0].content == da.HISTORICAL_SCREENSHOT_PLACEHOLDER, "历史截图应替换为占位文案"
-    assert tool_msgs[1].content == da.LATEST_SCREENSHOT_TOOL_MESSAGE
-    humans = [m for m in out if isinstance(m, HumanMessage)]
-    assert len(humans) == 1 and humans[0].content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
-    # 最新一张是失败文本(非合法 base64):原样保留,且不追加带图消息
-    bad = [_shot_call(1), ToolMessage(content="截图失败: 权限不足", tool_call_id="c1", name="take_grid_screenshot")]
-    out2 = da._process_desktop_messages_for_llm(bad)
-    assert out2[1].content == "截图失败: 权限不足" and not [m for m in out2 if isinstance(m, HumanMessage)]
-
-
-def test_e_unanswered_tool_calls():
-    ai = AIMessage(content="", tool_calls=[{"name": "a", "args": {}, "id": "1"}, {"name": "b", "args": {}, "id": "2"}])
-    msgs = [ai, ToolMessage(content="ok", tool_call_id="1", name="a")]
-    pending = da._unanswered_tool_calls(msgs)
-    assert [tc["id"] for tc in pending] == ["2"], pending
-    assert (
-        da._unanswered_tool_calls(
-            [
-                ai,
-                ToolMessage(content="ok", tool_call_id="1", name="a"),
-                ToolMessage(content="ok", tool_call_id="2", name="b"),
-            ]
-        )
-        == []
-    )
 
 
 def test_f_sql_hardening():
@@ -335,34 +284,6 @@ def test_g_rag_image_description_dedup():
         config.DATA_DIR = orig_data_dir
 
 
-def test_h_browser_close_idempotent():
-    import asyncio
-
-    from app.infra import browser_service
-
-    # Case 1: _browser is None
-    browser_service._browser = None
-    asyncio.run(browser_service.close_browser())
-    assert browser_service._browser is None
-
-    # Case 2: _browser exists, kill called and set to None
-    kill_called = 0
-
-    class MockBrowser:
-        async def kill(self):
-            nonlocal kill_called
-            kill_called += 1
-
-    browser_service._browser = MockBrowser()
-    asyncio.run(browser_service.close_browser())
-    assert kill_called == 1
-    assert browser_service._browser is None
-
-    # Case 3: Idempotent call
-    asyncio.run(browser_service.close_browser())
-    assert kill_called == 1
-
-
 def test_i_milvus_client_lifecycle():
     import concurrent.futures
     import time
@@ -488,7 +409,7 @@ def test_l1_webpage_extract_and_truncate():
     import httpx
 
     from app.infra import browser_service
-    from app.tools.browser_tools import read_webpage_content
+    from app.tools.knowledge_tools import read_webpage_content
 
     orig_key = getattr(config, "TAVILY_API_KEY", None)
     orig_client = browser_service._http_client
@@ -759,73 +680,6 @@ def test_l5_web_search_hardening():
         knowledge_tools.TavilySearchResults = orig_cls
 
 
-def test_m_desktop_thinking_preservation():
-    original = [
-        {"type": "thinking", "thinking": "reasoning", "signature": "signed"},
-        {"type": "redacted_thinking", "data": "opaque"},
-        {"type": "text", "text": "visible"},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
-    ]
-    ai = AIMessage(
-        content=original,
-        tool_calls=[{"name": "take_grid_screenshot", "args": {}, "id": "shot1"}],
-        additional_kwargs={"marker": "keep"},
-    )
-    out = da._sanitize_messages_for_llm([ai])[0]
-    assert [part["type"] for part in out.content] == ["thinking", "redacted_thinking", "text", "image_url"]
-    assert out.content[0]["signature"] == "signed"
-    assert out.content[1]["data"] == "opaque"
-    assert out.tool_calls == ai.tool_calls
-    assert out.additional_kwargs["marker"] == "keep"
-
-
-def test_n_browser_client_selection():
-    from app.infra import browser_service
-
-    names = (
-        "BROWSER_VLM_PROVIDER",
-        "BROWSER_VLM_MODEL",
-        "GEMINI_API_KEY",
-        "MAGPIE_API_KEY",
-        "MAGPIE_BASE_URL",
-        "MAGPIE_MAX_TOKENS",
-        "MAGPIE_TIMEOUT_SECONDS",
-        "MAGPIE_MAX_RETRIES",
-    )
-    original = {name: getattr(config, name) for name in names}
-    try:
-        config.BROWSER_VLM_PROVIDER = "magpie"
-        config.BROWSER_VLM_MODEL = "test-magpie-model"
-        config.MAGPIE_API_KEY = "local"
-        config.MAGPIE_BASE_URL = "http://127.0.0.1:3425"
-        config.MAGPIE_MAX_TOKENS = 1234
-        config.MAGPIE_TIMEOUT_SECONDS = 45.0
-        config.MAGPIE_MAX_RETRIES = 3
-        magpie = browser_service._build_browser_llm()
-        assert type(magpie).__name__ == "ChatAnthropic"
-        assert magpie.provider == "anthropic"
-        assert magpie.model == "test-magpie-model"
-        assert str(magpie.base_url) == "http://127.0.0.1:3425"
-        assert magpie.max_tokens == 1234 and magpie.max_retries == 3
-
-        config.BROWSER_VLM_PROVIDER = "gemini"
-        config.BROWSER_VLM_MODEL = "gemini-test"
-        config.GEMINI_API_KEY = "dummy"
-        gemini = browser_service._build_browser_llm()
-        assert type(gemini).__name__ == "ChatGoogle"
-
-        config.BROWSER_VLM_PROVIDER = "unknown"
-        try:
-            browser_service._build_browser_llm()
-        except ValueError as e:
-            assert "BROWSER_VLM_PROVIDER" in str(e)
-        else:
-            raise AssertionError("未知浏览器 provider 应报错")
-    finally:
-        for name, value in original.items():
-            setattr(config, name, value)
-
-
 def test_o_defang_urls():
     from app.utils.text import URL_REGEX, defang_urls
 
@@ -843,12 +697,9 @@ SCENARIOS = [
     ("A config._resolve_path", test_a_resolve_path),
     ("B bootstrap os.rename 兜底补丁", test_b_bootstrap_rename_fallback),
     ("C guess_mime_type", test_c_guess_mime),
-    ("D DesktopAgent 截图历史处理", test_d_desktop_screenshot_history),
-    ("E DesktopAgent 未应答 tool_calls", test_e_unanswered_tool_calls),
     ("F SQL 加固与超时只读", test_f_sql_hardening),
     ("F2 SQL 加固（多用户新增规则）", test_f2_sql_hardening_multiuser),
     ("G rag 同源图片描述只展开一次", test_g_rag_image_description_dedup),
-    ("H browser_service 幂等关闭", test_h_browser_close_idempotent),
     ("I milvus_client 生命周期与双重检查锁", test_i_milvus_client_lifecycle),
     ("K Neo4j 图约束确保与异常容错", test_k_neo4j_schema_constraints),
     ("L1 Tavily Extract 正常提取与截断", test_l1_webpage_extract_and_truncate),
@@ -856,8 +707,6 @@ SCENARIOS = [
     ("L3 Tavily Extract 状态码错误与 Key 脱敏", test_l3_webpage_errors_and_redaction),
     ("L4 Tavily Extract 非法 URL 与缺失 Key 拦截", test_l4_webpage_url_and_key_guard),
     ("L5 web_search 异常字符串识别与加固", test_l5_web_search_hardening),
-    ("M DesktopAgent thinking 签名块保留", test_m_desktop_thinking_preservation),
-    ("N browser_use provider 客户端选择", test_n_browser_client_selection),
     ("O defang_urls 授权提示 URL 转义", test_o_defang_urls),
 ]
 

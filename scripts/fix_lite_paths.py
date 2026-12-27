@@ -4,7 +4,7 @@ Windows 生成的 Milvus Lite 目录复制到 Linux 之后，必须先跑本脚�
 反斜杠路径，在 Linux 上解析不到文件，Lite 会报 manifest references missing data file、所有集合读出 0 行；
 没修复就打开一次，Lite 的恢复流程还会把真实数据文件当成孤儿文件清走（实测）。
 
-运行前确认没有任何进程在用这个 Lite（bot.py、main.py、gnk48-bot 服务、校验脚本都算）；跑完再运行 verify_cloud_data.py 校验。
+运行前确认没有任何进程在用这个 Lite（bot.py、会打开 Milvus Lite 的脚本、gnk48-bot 服务、校验脚本都算）；跑完再运行 verify_cloud_data.py 校验。
 
 只处理名叫 manifest.json 的文件（manifest.json.prev 等不动）；任何一个 manifest 有问题就整批都不写；
 写之前先把原文件按相对路径备份到 --backup-dir；不会删除任何文件。不加 --write 只预演。

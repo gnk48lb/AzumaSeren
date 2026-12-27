@@ -38,7 +38,6 @@ def upload_env(tmp_path, monkeypatch):
     session_store.set_store(s)
     file_staging.reset_runtime_state()
     monkeypatch.setattr(config, "OWNER_USER_IDS", frozenset({OWNER_OID}))
-    monkeypatch.setattr(config, "WORKSPACE_DIR", str(tmp_path / "workspace"))
     monkeypatch.setattr(config, "DEPLOY_MODE", "cloud")
     monkeypatch.setattr(config, "WEB_ENABLED", True)
     monkeypatch.setattr(config, "WEB_COOKIE_SECURE", True)
@@ -152,9 +151,9 @@ async def test_stage_uploaded_bytes_desktop_cloud_attach_and_limits(upload_env, 
     owner = Identity(user_id="owner", is_owner=True, raw_id=OWNER_OID)
     member = Identity(user_id=MEMBER_A_OID, is_owner=False, raw_id=MEMBER_A_OID)
 
-    # 1. desktop owner：安全落盘宿主机 inbox、清洗路径穿越名、写 file_uploaded 并注入下一轮模型
-    monkeypatch.setattr(config, "DEPLOY_MODE", "desktop")
-    sess_d = s.create_session("desktop-files", activate=True, user_id="owner")
+    # 1. cloud owner：直传 Modal 沙箱（宿主机不落盘）、清洗路径穿越名、写 file_uploaded 并注入下一轮模型
+    monkeypatch.setattr(config, "DEPLOY_MODE", "cloud")
+    sess_d = s.create_session("owner-files", activate=True, user_id="owner")
     outcome = await file_staging.stage_uploaded_bytes(
         [("../../scores.csv", CSV_BYTES), ("report.pdf", PDF_BYTES), ("note.txt", TXT_BYTES)],
         identity=owner,
@@ -163,12 +162,9 @@ async def test_stage_uploaded_bytes_desktop_cloud_attach_and_limits(upload_env, 
     assert outcome.errors == ()
     assert len(outcome.staged) == 3 and all(seq is not None for seq in outcome.seqs)
     assert [it.display_name for it in outcome.staged] == ["scores.csv", "report.pdf", "note.txt"]
-    assert sandbox_uploads == []
-
-    inbox_dir = tmp_path / "workspace" / "inbox" / sess_d.id
-    assert inbox_dir.is_dir()
-    disk_files = {p.name for p in inbox_dir.iterdir()}
-    assert {it.disk_name for it in outcome.staged} == disk_files
+    assert len(sandbox_uploads) == 3
+    assert all(u[2].startswith("/work/uploads/") for u in sandbox_uploads)
+    assert not (tmp_path / "workspace" / "inbox" / sess_d.id).exists()
 
     msg_seq = s.emit_event(sess_d.id, "user_message", {"text": "分析这三个文件", "has_image": False})
     assert msg_seq is not None
@@ -180,7 +176,7 @@ async def test_stage_uploaded_bytes_desktop_cloud_attach_and_limits(upload_env, 
         assert name in attached[-1].content
 
     # 2. cloud member：直传 Modal 沙箱（宿主机不落盘）、同样可被 _attach_uploaded_files 注入
-    monkeypatch.setattr(config, "DEPLOY_MODE", "cloud")
+    sandbox_uploads.clear()
     sess_c = s.create_session("cloud-files", activate=True, user_id=MEMBER_A_OID)
     cloud_out = await file_staging.stage_uploaded_bytes(
         [("data.csv", CSV_BYTES)],

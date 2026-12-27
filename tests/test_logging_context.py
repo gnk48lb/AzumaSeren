@@ -70,7 +70,7 @@ _stub(app.services, "startup", run_global_database_init=lambda: None)
 
 from app import config  # noqa: E402
 from app import logging_config as lc  # noqa: E402
-from app.infra import checkpointer, modal_sandbox, sandbox, session_store  # noqa: E402
+from app.infra import checkpointer, modal_sandbox, session_store  # noqa: E402
 from app.infra.session_store import SessionStore  # noqa: E402
 from app.runtime import cli_logger, image_stash  # noqa: E402
 from app.services import chat_round, chat_scheduled  # noqa: E402
@@ -241,7 +241,6 @@ async def stack(monkeypatch):
     monkeypatch.setattr(modal_sandbox, "interrupt_session_nowait", lambda *a, **k: None)
     monkeypatch.setattr(modal_sandbox, "reset_session", lambda *a, **k: None)
     monkeypatch.setattr(modal_sandbox, "reset_user", lambda *a, **k: 0)
-    monkeypatch.setattr(sandbox, "reset_sandbox", lambda: None)
     yield env
     cs.chat_state._agents, cs.chat_state._initialized, cs.chat_state._checkpointer = {}, False, None
     cs._reset_runtime_state()

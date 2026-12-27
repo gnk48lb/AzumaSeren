@@ -2348,125 +2348,6 @@ def test_g1_task_commands_unit():
             s.list_jobs = real_list
 
 
-def _load_main():
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("cli_main_under_test", ROOT / "main.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def test_g2_cli_scheduler_flag():
-    """main.py --run-scheduler：开关打开才启动（cli=True，push 打印到控制台），关闭时警告并忽略；退出前先停调度器再关服务；不带参数不启动。"""
-    from app.services import chat_service
-
-    main_mod = _load_main()
-    events: list = []
-    saved = (
-        chat_service.init_service,
-        chat_service.shutdown_service,
-        scheduler_service.start,
-        scheduler_service.stop,
-        main_mod._start_stdin_reader,
-        sys.argv,
-    )
-
-    async def fake_init():
-        events.append("init")
-
-    async def fake_shutdown():
-        events.append("shutdown")
-
-    def fake_start(**kwargs):
-        events.append(("start", kwargs))
-
-    async def fake_stop():
-        events.append("stop")
-
-    def fake_reader(loop, queue):  # 标准输入立刻 EOF：主循环退出
-        loop.call_soon(queue.put_nowait, None)
-
-    def run(argv, enabled):
-        events.clear()
-        sys.argv = ["main.py", *argv]
-        buf = io.StringIO()
-        with (
-            patched(SCHEDULER_ENABLED=enabled),
-            contextlib.redirect_stdout(buf),
-            contextlib.redirect_stderr(io.StringIO()),
-        ):
-            asyncio.run(main_mod.main())
-        return buf.getvalue()
-
-    try:
-        chat_service.init_service, chat_service.shutdown_service = fake_init, fake_shutdown
-        scheduler_service.start, scheduler_service.stop = fake_start, fake_stop
-        main_mod._start_stdin_reader = fake_reader
-        # 1. 开关打开 + --run-scheduler：init 之后启动，cli=True，push 是控制台打印；退出时先 stop 再 shutdown
-        out = run(["--run-scheduler"], True)
-        assert events[0] == "init" and events[1][0] == "start", events
-        kwargs = events[1][1]
-        assert (
-            kwargs["cli"] is True
-            and kwargs["run_turn"] is chat_service.run_scheduled_turn
-            and kwargs["push"] is main_mod._cli_push
-        ), kwargs
-        assert events[2:] == ["stop", "shutdown"], events
-        assert "CLI 定时任务调度器已启动" in out
-        # 2. 开关关闭却传了 --run-scheduler：警告并忽略（stop 仍然会被调用，它对没启动过的调度器是空操作）
-        out = run(["--run-scheduler"], False)
-        assert [e for e in events if isinstance(e, tuple)] == [] and "SCHEDULER_ENABLED" in out and "已忽略" in out, (
-            events,
-            out,
-        )
-        # 3. 不带参数：默认关闭，哪怕开关是打开的
-        out = run([], True)
-        assert [e for e in events if isinstance(e, tuple)] == [] and "已忽略" not in out
-        # 4. --member 的测试身份也能带这个参数；参数不合法照常报错
-        raises(SystemExit, run, ["--run-scheduler", "--member", "bad name!"], True)
-    finally:
-        (
-            chat_service.init_service,
-            chat_service.shutdown_service,
-            scheduler_service.start,
-            scheduler_service.stop,
-            main_mod._start_stdin_reader,
-            sys.argv,
-        ) = saved
-
-    # CLI 调度器端到端：只领 owner 在命令行里创建的（目标是 cli）任务，到点把文字打印到控制台
-    with _SchedEnv() as env, patched(**FAST):
-        s = env.store
-        cli_job = mk(
-            s,
-            user=OWNER,
-            title="命令行提醒",
-            kind="once",
-            next_run_at=soon(0.1),
-            prompt="该休息了",
-            spec_key="c",
-            target=schedule_store.CLI_TARGET,
-        )
-        qq_job = mk(s, user=U1, title="QQ 的提醒", kind="once", next_run_at=soon(0.1), prompt="别被偷走", spec_key="q")
-        buf = io.StringIO()
-
-        async def scenario():
-            with contextlib.redirect_stdout(buf):
-                scheduler_service.start(run_turn=FakeRun(), push=main_mod._cli_push, cli=True)
-                assert await wait_until(lambda: "该休息了" in buf.getvalue(), timeout=3.0)
-                await asyncio.sleep(0.3)
-                await scheduler_service.stop()
-
-        run_scenario(scenario)
-        assert (
-            "⏰ [定时推送]" in buf.getvalue() and "⏰ 该休息了" in buf.getvalue() and "别被偷走" not in buf.getvalue()
-        )
-        assert s.get_job(cli_job.id).status == "done" and s.get_job(qq_job.id).status == "active", (
-            "CLI 调度器不会领走 QQ 用户的提醒"
-        )
-
-
 SCENARIOS = [
     ("A1 时区 / 解析 / cron 校验 / next_fire / describe", test_a1_time),
     ("A2 配置块的夹紧回退与 import 卫生", test_a2_config_and_import_hygiene),
@@ -2500,7 +2381,6 @@ SCENARIOS = [
     ("F2 工具：参数校验 / 限额 / 重复创建保护 / 首个任务提示", test_f2_validation_limits_dedupe_hint),
     ("F3 工具：列表与取消（跨用户隔离、状态展示、20 条上限）", test_f3_list_and_cancel),
     ("G1 /tasks 命令：开关关闭、用法、状态流转的各种失败、owner 的 all", test_g1_task_commands_unit),
-    ("G2 main.py --run-scheduler 与 CLI 调度器只领 CLI 的任务", test_g2_cli_scheduler_flag),
 ]
 
 

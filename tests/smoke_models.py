@@ -11,8 +11,6 @@ MIGRATED_ROLES = (
     "ORCHESTRATOR_LLM",
     "KNOWLEDGE_LLM",
     "INGESTION_VLM",
-    "BROWSER_VLM",
-    "DESKTOP_VLM",
 )
 for _role in MIGRATED_ROLES:
     os.environ[f"{_role}_PROVIDER"] = "magpie"
@@ -33,7 +31,7 @@ from app.infra import models  # noqa: E402
 
 
 def test_default_magpie_roles():
-    for key in ("worker_llm", "orchestrator_llm", "desktop_llm", "knowledge_llm", "ingestion_vlm"):
+    for key in ("worker_llm", "orchestrator_llm", "knowledge_llm", "ingestion_vlm"):
         llm = getattr(models, key)
         assert isinstance(llm, ChatAnthropic), (key, type(llm))
         assert llm.model == config.MAGPIE_MODEL

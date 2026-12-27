@@ -237,7 +237,6 @@ async def test_sessions_pending_lookup_failure_is_logged(monkeypatch, store, log
 
 async def test_archive_pending_lookup_failure_is_logged(monkeypatch, store, logs, no_turn_end):
     monkeypatch.setattr(chat_commands, "_has_pending_approval", _pending_fails)
-    monkeypatch.setattr(file_staging, "clear_session_inbox", lambda sid: 0)
     store.get_active_session_id(user_id="owner")
     reply = await chat_commands._cmd_archive("", time.perf_counter(), owner_identity())
     assert reply.text.startswith("已归档会话") and "未处理的授权请求" not in reply.text, (
@@ -266,27 +265,7 @@ async def test_pure_file_receipt_pending_lookup_failure_is_logged(monkeypatch, s
     assert rec.getMessage() == "⚠️ [file] 读取会话授权状态失败（非致命）: RuntimeError"
 
 
-# ── 5 吞掉异常后继续执行的 WARNING 带栈 ──
-
-
-def test_kill_side_effects_failures_are_warnings_with_traceback(monkeypatch, logs):
-    from app.infra import host_shell, sandbox
-
-    def broken():
-        raise RuntimeError("kill failed")
-
-    monkeypatch.setattr(host_shell, "kill_all_running", broken)
-    monkeypatch.setattr(sandbox, "interrupt_sandbox", broken)
-    assert cs._kill_side_effects() == 0
-    recs = logs.of("app.services.chat_service")
-    assert [r.getMessage() for r in recs] == [
-        "⚠️ [/stop] 终止宿主机命令失败 (非致命): kill failed",
-        "⚠️ [/stop] 中断沙箱失败 (非致命): kill failed",
-    ]
-    assert all(r.levelno == logging.WARNING and r.exc_info and isinstance(r.exc_info[1], RuntimeError) for r in recs)
-
-
-# ── 6 不再有 print ──
+# ── 5 不再有 print ──
 
 
 @pytest.mark.parametrize("name", MIGRATED)

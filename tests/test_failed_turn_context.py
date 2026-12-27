@@ -92,7 +92,7 @@ def _tc(name: str, args: dict[str, Any], call_id: str) -> dict[str, Any]:
 @pytest.fixture
 async def env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "AGENT_TURN_TIMEOUT_SECONDS", 2)
-    monkeypatch.setattr(config, "DEPLOY_MODE", "desktop")
+    monkeypatch.setattr(config, "DEPLOY_MODE", "cloud")
     monkeypatch.setattr(config, "STEERING_ENABLED", True)
     monkeypatch.setattr(config, "QQ_FILE_ENABLED", False)
     monkeypatch.setattr(config, "SCHEDULER_ENABLED", False)

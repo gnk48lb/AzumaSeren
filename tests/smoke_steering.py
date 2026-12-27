@@ -44,7 +44,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 # 本机 .env 里可能有 DEPLOY_MODE=cloud / 真实的 Modal 令牌 / 定时任务开关：load_dotenv 不覆盖已有的环境变量，所以下面几行能压过它。
 # 各场景自己用 _cfg 临时切换 config.DEPLOY_MODE。
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 os.environ["MODAL_DISABLED"] = "true"
 os.environ["SCHEDULER_ENABLED"] = "false"
 
@@ -107,7 +107,7 @@ _stub(app.memory, "extractor", extract_and_store_memory=_fake_extract_memory)
 _stub(app.services, "startup", run_global_database_init=lambda: None)
 
 from app import config  # noqa: E402
-from app.infra import checkpointer, modal_sandbox, sandbox, session_store  # noqa: E402
+from app.infra import checkpointer, modal_sandbox, session_store  # noqa: E402
 from app.infra.session_store import SessionStore  # noqa: E402
 from app.runtime import image_stash, steering  # noqa: E402
 from app.services import chat_service as cs  # noqa: E402
@@ -275,7 +275,6 @@ async def _install(steps=None, *, handler=None, tools=(), subagents=()) -> Steer
     _patch(modal_sandbox, "interrupt_session_nowait", lambda *a, **k: None)
     _patch(modal_sandbox, "reset_session", lambda *a, **k: None)
     _patch(modal_sandbox, "reset_user", lambda *a, **k: 0)
-    _patch(sandbox, "reset_sandbox", lambda: None)
     return model
 
 
@@ -640,15 +639,6 @@ async def _busy_case(*, followup_text: str = "插队"):
     gate.release.set()
     ra = await _wait(ta, 30)
     return rb, ra, model, sid
-
-
-async def test_t6a_desktop_busy():
-    """T6a desktop（即使 STEERING_ENABLED=True）：忙提示逐字不变。"""
-    _cfg(DEPLOY_MODE="desktop", STEERING_ENABLED=True)
-    rb, ra, model, sid = await _busy_case()
-    assert BUSY_RE.match(rb.text), rb.text
-    assert ra is not None and ra.text == "ok" and model.idx == 1, (ra, model.idx)
-    _assert_clean(sid)
 
 
 async def test_t6b_switch_off_busy():
@@ -1087,7 +1077,6 @@ SCENARIOS = [
     ("T5b 忙时 /reset", test_t5b_reset_while_busy),
     ("T5c 忙时 /block", test_t5c_block_while_busy),
     ("T5d wake 之前的 /stop", test_t5d_stop_before_wake),
-    ("T6a desktop 忙提示", test_t6a_desktop_busy),
     ("T6b 开关关闭忙提示", test_t6b_switch_off_busy),
     ("T6c 定时任务占锁", test_t6c_scheduled_holds_lock),
     ("T6d 忙时斜杠命令", test_t6d_slash_commands_busy),

@@ -749,11 +749,7 @@ async def persist_qq_reply_artifacts(user_id: str, reply: ChatReply) -> list[dic
     不改动 assistant_message.payload 键集，仅通过 (session_id, event_seq) 关联；
     网页未开启、非 cloud、未落盘（如 /export）、等待审批或任何异常均安全跳过，绝不影响 QQ 回复。
     """
-    if (
-        not (config.WEB_ENABLED and config.is_cloud_mode())
-        or not getattr(reply, "persisted", False)
-        or getattr(reply, "awaiting_approval", False)
-    ):
+    if not config.WEB_ENABLED or not getattr(reply, "persisted", False) or getattr(reply, "awaiting_approval", False):
         return []
     images = list(getattr(reply, "images", None) or ())
     raw_files = list(getattr(reply, "files", None) or ())

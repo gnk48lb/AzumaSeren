@@ -22,9 +22,9 @@
 - 不改防火墙（不碰 ufw、iptables、Oracle 控制台的安全列表），不开放任何公网端口：所有容器端口只绑 `127.0.0.1`。
 - 不改系统级配置，不装系统包（唯一的例外：Ubuntu Minimal 镜像没有 rsync，第 1 节检查后缺了才装这一个）。`/etc` 下只放一个 `gnk48-bot.service`，而且默认不设置开机自启，切换日验证通过后才启用（第 9 节）。
 - 不要 `docker compose down -v`（会连数据卷一起删），不要碰 `magpie` 容器和它的数据卷，不要用 `docker volume`、`docker system` 一类全局命令。
-- 大鸡上永远不要运行 `uv run python main.py --rebuild`：它会强制重建知识库索引，要调用嵌入模型并重写向量库。
+- 大鸡上永远不要运行 `uv run python scripts/rebuild_knowledge.py`：它会强制重建知识库索引，要调用嵌入模型并重写向量库。
 - 两台机器不要同时跑 `bot.py`：QQ 机器人不能两处同时连，Milvus Lite 目录同一时刻也只允许一个进程打开。
-- 把 Windows 生成的 Milvus Lite 目录复制到大鸡之后，第 5 节的 5b（修路径）做完之前，任何会打开它的东西都不能运行：`verify_cloud_data.py`、`main.py`、`bot.py`、`gnk48-bot` 服务。没修路径的 Lite 在 Linux 上打开，读出来是 0 条，Lite 启动时的恢复流程还会把分区目录下的数据文件当成孤儿文件清走（在 Linux 上实测：打开一次，文件全没了；演练时大鸡上也是这样）。代码里加了守卫，会拒绝打开并提示，但不要靠它兜底。
+- 把 Windows 生成的 Milvus Lite 目录复制到大鸡之后，第 5 节的 5b（修路径）做完之前，任何会打开它的东西都不能运行：`verify_cloud_data.py`、会打开 Milvus Lite 的脚本、`bot.py`、`gnk48-bot` 服务。没修路径的 Lite 在 Linux 上打开，读出来是 0 条，Lite 启动时的恢复流程还会把分区目录下的数据文件当成孤儿文件清走（在 Linux 上实测：打开一次，文件全没了；演练时大鸡上也是这样）。代码里加了守卫，会拒绝打开并提示，但不要靠它兜底。
 - 不要用 sudo 跑 `uv` 或 `python`（会把 `.venv` 和 `storage/` 变成 root 的）。
 - `.env` 不进 git，也不进备份（`backup.sh` 只打包 `storage/`，并明确排除 `.env`）；密码用 `read -rs` 读进变量，不写在命令行里。
 - 所有会改动大鸡状态的步骤，旁边都写了回退办法。先读完再动手。
@@ -206,16 +206,16 @@ chmod 600 /home/ubuntu/gnk48-agent/.env
 SRC=<Windows 项目目录>
 ssh <ssh别名> 'mkdir -p /home/ubuntu/gnk48-agent/data /home/ubuntu/gnk48-agent/storage'
 
-# 1) data/ 整个目录（Windows 侧：先关掉 bot.py、所有 main.py 和正在写 data/ 的脚本）
+# 1) data/ 整个目录（Windows 侧：先关掉 bot.py 和会打开 Milvus Lite 的脚本）
 rsync -avh --dry-run "$SRC/data/" <ssh别名>:/home/ubuntu/gnk48-agent/data/
 
-# 2) Milvus Lite 目录（Windows 侧：必须先关掉所有会打开 Milvus Lite 的进程：bot.py、main.py、跑过知识库的脚本）。只有这一条带 --delete，见下面的说明
+# 2) Milvus Lite 目录（Windows 侧：必须先关掉所有会打开 Milvus Lite 的进程：bot.py、会打开 Milvus Lite 的脚本）。只有这一条带 --delete，见下面的说明
 rsync -avh --delete --dry-run "$SRC/storage/gnk48_agent_collection.db/" <ssh别名>:/home/ubuntu/gnk48-agent/storage/gnk48_agent_collection.db/
 
-# 3) BM25 模型（Windows 侧：先关掉 bot.py 与 main.py，它们启动时会读写这两个文件）
+# 3) BM25 模型（Windows 侧：先关掉 bot.py 与会打开 Milvus Lite 的脚本，它们启动时会读写这两个文件）
 rsync -avh --dry-run "$SRC/storage/bm25_model.json" "$SRC/storage/av_bm25_model.json" <ssh别名>:/home/ubuntu/gnk48-agent/storage/
 
-# 4) 会话库与定时任务库（Windows 侧：先关掉 bot.py 与 main.py，让 SQLite 把 -wal 合并回主文件；ls storage/*.db-wal storage/*.db-shm 应当没有输出，有的话一并复制）
+# 4) 会话库与定时任务库（Windows 侧：先关掉 bot.py 与会打开 Milvus Lite 的脚本，让 SQLite 把 -wal 合并回主文件；ls storage/*.db-wal storage/*.db-shm 应当没有输出，有的话一并复制）
 rsync -avh --dry-run "$SRC/storage/sessions.db" "$SRC/storage/schedules.db" <ssh别名>:/home/ubuntu/gnk48-agent/storage/
 ```
 
@@ -223,7 +223,7 @@ rsync -avh --dry-run "$SRC/storage/sessions.db" "$SRC/storage/schedules.db" <ssh
 
 **第 2 条（Milvus Lite 目录）为什么带 `--delete`：**
 
-- 演练期间你会在大鸡上跑 `main.py`，它会改动大鸡上的 Lite 目录（新增、改写文件）。切换日再从 Windows 重传时，如果不删掉 Windows 侧已经没有的文件，新旧文件会混在一起，Lite 可能读到过期数据，甚至打不开。所以这一条传完必须和 Windows 侧完全一致，不能新旧文件混在一起。
+- 之前修路径前若有会打开 Milvus Lite 的脚本跑过，它会改动大鸡上的 Lite 目录（新增、改写文件）。切换日再从 Windows 重传时，如果不删掉 Windows 侧已经没有的文件，新旧文件会混在一起，Lite 可能读到过期数据，甚至打不开。所以这一条传完必须和 Windows 侧完全一致，不能新旧文件混在一起。
 - `--delete` 会删掉目标目录里源端没有的文件，所以源和目标都必须是 Lite 目录本身、路径以 `/` 结尾（上面的写法就是），源和目标也不要写反。**dry-run 输出里以 `deleting` 开头的行要逐行看过**，确认都在 `gnk48_agent_collection.db` 目录里，再去掉 `--dry-run`。要删的文件数量明显不对（比如几乎整个目录都要删），先停下来，不要真传。
 - 第一次同步时目标目录还不存在，没有 `deleting` 行是正常的。
 - 第 1、3、4 条（`data/`、两个 BM25 文件、两个 SQLite 文件）**不要**加 `--delete`。
@@ -239,7 +239,7 @@ ls -l /home/ubuntu/gnk48-agent/storage/
 
 ### 5b. 修 Lite 的路径（必须在任何进程打开 Lite 之前）
 
-**为什么：** Windows 生成的 Lite，每个集合的 `manifest.json` 里数据文件清单（`partitions.<分区>.data_files` 等）写的是反斜杠路径，例如 `data\data_000001_000165.parquet`。复制到 Linux 之后这些路径解析不到文件：Lite 报 `manifest references missing data file`，所有集合读出 0 条，而且它启动时的恢复流程会把分区目录（`collections/<集合>/partitions/<分区>/` 下的 data、delta、indexes）里的文件当成孤儿文件清走。在 Linux 上用 pymilvus 3.0.0 / milvus-lite 3.0 实测过：打开一次，分区目录下的文件全没了，`manifest.json` 里还是反斜杠。演练时大鸡上的真实数据文件也是这样没的。所以第 5 节传完之后、第 6 节之前先修路径；修完之前，`verify_cloud_data.py`、`main.py`、`bot.py`、`gnk48-bot` 服务一个都不要运行。
+**为什么：** Windows 生成的 Lite，每个集合的 `manifest.json` 里数据文件清单（`partitions.<分区>.data_files` 等）写的是反斜杠路径，例如 `data\data_000001_000165.parquet`。复制到 Linux 之后这些路径解析不到文件：Lite 报 `manifest references missing data file`，所有集合读出 0 条，而且它启动时的恢复流程会把分区目录（`collections/<集合>/partitions/<分区>/` 下的 data、delta、indexes）里的文件当成孤儿文件清走。在 Linux 上用 pymilvus 3.0.0 / milvus-lite 3.0 实测过：打开一次，分区目录下的文件全没了，`manifest.json` 里还是反斜杠。演练时大鸡上的真实数据文件也是这样没的。所以第 5 节传完之后、第 6 节之前先修路径；修完之前，`verify_cloud_data.py`、会打开 Milvus Lite 的脚本、`bot.py`、`gnk48-bot` 服务一个都不要运行。
 
 先做检查、还原点和预演（只读，不改 Lite 里的任何文件）。**同一个终端里接着做**，`DB`、`STAMP` 两个变量要还在：
 
@@ -273,13 +273,13 @@ uv run python scripts/fix_lite_paths.py --db "$DB"       # 再预演一次
 
 **回退：** 先确认没有任何进程在用 Lite。只想撤销这次改写：把 `--backup-dir` 里的 `manifest.json` 按原来的相对路径放回 Lite 目录（放回去之后它又是没修的状态，代码里的守卫会再次拦住它）；想整个回到刚传完的样子：用 `rsync -a --delete --dry-run <还原点>/ "$DB"/` 先看（两边路径都以 `/` 结尾，`deleting` 行逐行看），确认后去掉 `--dry-run`；或者按第 5 节第 2 条重新传一遍。
 
-**如果修路径之前 Lite 已经被打开过**（跑了 `verify_cloud_data.py`、`main.py`、`bot.py` 或启动了服务）：分区目录下的文件可能已经被清走了，上面 `find` 数出来的文件数会明显变少甚至是 0，校验里的 Milvus knowledge 也会是 0。不要在这个目录上继续修，按第 5 节第 2 条重传（带 `--delete`，先 `--dry-run`，逐行看 `deleting` 行），再从头做 5b。
+**如果修路径之前 Lite 已经被打开过**（跑了 `verify_cloud_data.py`、会打开 Milvus Lite 的脚本、`bot.py` 或启动了服务）：分区目录下的文件可能已经被清走了，上面 `find` 数出来的文件数会明显变少甚至是 0，校验里的 Milvus knowledge 也会是 0。不要在这个目录上继续修，按第 5 节第 2 条重传（带 `--delete`，先 `--dry-run`，逐行看 `deleting` 行），再从头做 5b。
 
 切换稳定之后，还原点和 manifest 备份占的空间不大（先用 `du -sh` 看一眼），由你手动删除，脚本不会删。
 
 ## 6. 建库
 
-先确认第 5b 已经做完（Lite 的路径已修），再确认没有 bot 和 `main.py` 在运行（Lite 只允许一个进程打开）：
+先确认第 5b 已经做完（Lite 的路径已修），再确认没有 `bot.py` 和会打开 Milvus Lite 的脚本在运行（Lite 只允许一个进程打开）：
 
 ```bash
 pgrep -af 'bot.py|main.py' || echo "没有在跑"        # 预期：没有在跑
@@ -332,9 +332,9 @@ uv run python scripts/verify_cloud_data.py
 | `Neo4j 节点: 实际 0 ...` | 图是空的 | 跑 6b |
 | `Neo4j APOC 过程: 0 个` | APOC 没装上（首次启动要下载） | 看 `docker compose ... logs neo4j`，确认能联网下载插件 |
 | `Milvus Lite 目录不存在` | 第 5 步第 2 条没传，或 `MILVUS_DB_PATH` 指错了 | 重新 rsync；脚本不会去打开它（避免凭空建出一个空库） |
-| `Milvus: 打不开 ...` | Lite 目录被另一个进程占着（脚本里写明了原因） | `sudo systemctl stop gnk48-bot`，`pgrep -af main.py` 确认没有 main.py，再重跑 |
+| `Milvus: 打不开 ...` | Lite 目录被另一个进程占着（脚本里写明了原因） | `sudo systemctl stop gnk48-bot`，确认没有会打开 Milvus Lite 的脚本在跑，再重跑 |
 | `Milvus: 没有打开 Lite。... manifest.json 还带着 Windows 的反斜杠路径 ...` | 第 5b 没做：校验脚本看到 manifest 还没修，所以没有打开它（打开了会读出 0 条并清走文件） | 做第 5 节的 5b；修完之前不要用别的办法先打开 Lite |
-| `Milvus knowledge: 0 条`，或日志里有 `manifest references missing data file` | Lite 在修路径之前被打开过，分区目录下的文件可能已经被清走了 | 照 5b 末尾处理：先 `--dry-run` 再带 `--delete` 重传（第 5 节第 2 条），再修路径、再校验；不要在大鸡上跑 `main.py --rebuild` |
+| `Milvus knowledge: 0 条`，或日志里有 `manifest references missing data file` | Lite 在修路径之前被打开过，分区目录下的文件可能已经被清走了 | 照 5b 末尾处理：先 `--dry-run` 再带 `--delete` 重传（第 5 节第 2 条），再修路径、再校验；不要在大鸡上跑 `scripts/rebuild_knowledge.py` |
 | `Milvus ...: 取不到条数` | `count(*)` 与 `get_collection_stats` 都失败 | 把完整的 FAIL 行发给我 |
 | `Milvus knowledge: 实际 ...，期望 165` | Lite 目录没传全，或 Windows 侧在快照之后新增了知识 | 先重传；确认是有意的新增就用 `--no-compare` 跳过快照比较 |
 | `知识库元数据路径: ... 找不到文件` | `data/` 没传全 | 重新 rsync `data/`（列出的例子是元数据里的相对路径） |
@@ -388,17 +388,17 @@ sudo rm /etc/systemd/system/gnk48-bot.service && sudo systemctl daemon-reload
 
 ## 9. 切换日（按顺序）
 
-1. **Windows 上**停掉 `bot.py` 与所有 `main.py`（任务管理器里确认没有 python 进程在占着项目目录）。
-2. **大鸡上**确认没有 bot 在跑：`pgrep -af 'bot.py|main.py' || echo "没有在跑"`，以及 `systemctl is-active gnk48-bot || true`（应是 inactive）。
+1. **Windows 上**停掉 `bot.py` 与所有会打开 Milvus Lite 的脚本（任务管理器里确认没有 python 进程在占着项目目录）。
+2. **大鸡上**确认没有 bot 或会打开 Milvus Lite 的脚本在跑：`pgrep -af 'bot.py|rebuild_' || echo "没有在跑"`，以及 `systemctl is-active gnk48-bot || true`（应是 inactive）。
 3. 重新 `rsync` 最新的状态文件，其中 Lite 目录要带 `--delete`（先 `--dry-run`，逐行看 `deleting` 行，确认都在 `gnk48_agent_collection.db` 目录里再真传）；下面每一项都先 `--dry-run` 再真传，Windows 侧要先关掉的进程同第 5 节：
    - `data/`：第 5 节第 1 条；
    - Milvus Lite 目录：第 5 节第 2 条（带 `--delete`）；
    - 两个 BM25 文件：第 5 节第 3 条；
    - `sessions.db` 与 `schedules.db`：第 5 节第 4 条。
 
-   原因：演练期间大鸡上的 Lite 目录被 `main.py` 改过，必须还原成 Windows 侧的样子；`data/` 和两个 BM25 文件在演练之后可能又有变化，比演练时传的新。
+   原因：演练期间大鸡上的 Lite 目录可能被会打开 Milvus Lite 的脚本改过，必须还原成 Windows 侧的样子；`data/` 和两个 BM25 文件在演练之后可能又有变化，比演练时传的新。
 
-   **Lite 目录一传完，马上做第 5 节的 5b（还原点、修路径）。做完之前，任何会打开 Lite 的东西都不要运行：校验、`main.py`、`bot.py`、启动服务。**
+   **Lite 目录一传完，马上做第 5 节的 5b（还原点、修路径）。做完之前，任何会打开 Lite 的东西都不要运行：校验、会打开 Milvus Lite 的脚本、`bot.py`、启动服务。**
 4. 删掉大鸡上演练留下的 `storage/checkpoints.db` 及其 `-wal`、`-shm`。演练产生的对话上下文与你真实会话用的是同一批会话 ID，不删会混进真实会话。**只删这三个文件**：
    ```bash
    rm -f /home/ubuntu/gnk48-agent/storage/checkpoints.db /home/ubuntu/gnk48-agent/storage/checkpoints.db-wal /home/ubuntu/gnk48-agent/storage/checkpoints.db-shm
@@ -559,7 +559,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/api/me   # 预�
 | --- | --- | --- |
 | bot 起不来，或 `ExecStartPre` 超时 | `journalctl -u gnk48-bot -n 50 --no-pager`；`docker compose --env-file deploy/cloud/.env -f deploy/cloud/docker-compose.yml ps` | `wait_for_db.sh` 等了 180 秒还没通：容器没起来或没 healthy，先把容器弄好；单元里 5 次启动失败（10 分钟内）会被 systemd 限流，修好后 `sudo systemctl reset-failed gnk48-bot` 再 start |
 | Neo4j 连接被拒绝 | `.env` 里的 `NEO4J_URI` | 必须写 `bolt://127.0.0.1:7687`，不要写 `localhost`；密码要与 `deploy/cloud/.env` 的 `NEO4J_PASSWORD` 一致 |
-| Lite 打不开 | 有没有别的进程占着 | `sudo systemctl stop gnk48-bot`，再 `pgrep -af main.py` 看有没有 `main.py`，有就退出它 |
+| Lite 打不开 | 有没有别的进程占着 | `sudo systemctl stop gnk48-bot`，再确认没有会打开 Milvus Lite 的脚本在跑 |
 | Milvus 读出 0 条，或日志里有 `manifest references missing data file` | 先用 `uv run python scripts/fix_lite_paths.py`（预演，只读）看 `manifest.json` 里是不是还有反斜杠路径；再想想是不是在修路径之前就打开过 Lite | 见第 5 节的 5b 和 6c 的表；分区目录下的文件被清走了就要重传再修 |
 | MediaAgent 的图谱查询为空 | `verify_cloud_data.py` 里 Neo4j 节点是不是 0 | 跑 `uv run python scripts/rebuild_av_graph.py` |
 | 知识库问答缺图片或文章 | `verify_cloud_data.py` 的“知识库元数据路径”一项 | 重新 rsync `data/`（Windows 反斜杠路径在 Linux 上由程序归一，文件本身要在） |

@@ -25,7 +25,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 # 本机 .env 里可能是 DEPLOY_MODE=cloud：load_dotenv 不覆盖已有的环境变量，所以这一行能压过它（本测试针对 desktop 形态）。
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.errors import GraphRecursionError
@@ -392,11 +392,11 @@ def test_d_agent_for_never_returns_scheduled_and_handle_source():
 
 
 class _KillSpy:
-    """owner 的 /stop 会杀宿主机命令 / 本机沙箱，member 的会中断云端沙箱：定时任务的 /stop 一个都不该碰。"""
+    """cloud 下定时任务的 /stop 不得触发 modal_sandbox.interrupt_session_nowait 或 mirror_messages。"""
 
     def __enter__(self):
         self.calls: list[str] = []
-        self.orig = (cs._kill_side_effects, modal_sandbox.interrupt_session_nowait, session_log.mirror_messages)
+        self.orig = (modal_sandbox.interrupt_session_nowait, session_log.mirror_messages)
 
         def spy(name):
             def fn(*args, **kwargs):
@@ -405,13 +405,12 @@ class _KillSpy:
 
             return fn
 
-        cs._kill_side_effects = spy("kill_side_effects")
         modal_sandbox.interrupt_session_nowait = spy("modal_interrupt")
         session_log.mirror_messages = spy("mirror_messages")
         return self
 
     def __exit__(self, *exc):
-        cs._kill_side_effects, modal_sandbox.interrupt_session_nowait, session_log.mirror_messages = self.orig
+        modal_sandbox.interrupt_session_nowait, session_log.mirror_messages = self.orig
 
 
 def test_e_stop_short_circuit_and_busy_hint():

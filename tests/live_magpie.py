@@ -11,7 +11,6 @@ import zlib
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
-from pydantic import BaseModel
 
 from app import config
 from app.utils.text import extract_text
@@ -54,11 +53,6 @@ def get_status() -> str:
 def make_chart() -> str:
     """Make a chart."""
     return "chart rendered"
-
-
-class BrowserStep(BaseModel):
-    thought: str
-    action: str
 
 
 async def _run():
@@ -121,25 +115,6 @@ async def _run():
     )
     assert "red" in extract_text(chart_result.content).lower(), chart_result.content
     print("  [PASS] tool result 内图片")
-
-    from browser_use.llm.anthropic.chat import ChatAnthropic as BrowserAnthropic
-    from browser_use.llm.messages import UserMessage
-
-    browser_llm = BrowserAnthropic(
-        model=config.MAGPIE_MODEL,
-        base_url=config.MAGPIE_BASE_URL,
-        api_key=config.MAGPIE_API_KEY,
-        max_tokens=1024,
-        timeout=120,
-        max_retries=1,
-    )
-    structured = await browser_llm.ainvoke(
-        [UserMessage(content="Decide one browser action: search for cats. Return thought and action.")],
-        output_format=BrowserStep,
-    )
-    assert isinstance(structured.completion, BrowserStep), structured.completion
-    assert structured.completion.action.strip()
-    print("  [PASS] browser_use 强制 tool-use 结构化输出")
 
 
 def main():

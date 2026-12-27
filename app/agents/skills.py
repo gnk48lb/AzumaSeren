@@ -17,8 +17,7 @@ from deepagents.backends.protocol import (
 from app import config
 
 PROJECT_ROOT = config.PROJECT_ROOT
-SKILLS_DIR = os.path.join(PROJECT_ROOT, "skills")  # 磁盘上的真实目录（owner 用）
-SKILLS_MEMBER_DIR = os.path.join(PROJECT_ROOT, "skills_member")  # member 用的技能目录：与 owner 的物理分离，且只读
+SKILLS_MEMBER_DIR = os.path.join(PROJECT_ROOT, "skills_member")  # 只读技能目录
 SKILLS_ROUTE = "/skills/"  # 给 SkillsMiddleware / read_file 看的虚拟路径
 
 _READONLY_ERROR = "错误：/skills/ 是只读目录，不能写入、修改或删除。"
@@ -57,17 +56,8 @@ class ReadOnlyFilesystemBackend(FilesystemBackend):
 
 
 def build_member_skills_backend() -> CompositeBackend:
-    """member 主管用的技能后端：/skills/ 路由到只读的 skills_member/，其余仍是内存 state 虚拟文件系统。"""
+    """主图用的技能后端：/skills/ 路由到只读的 skills_member/，其余仍是内存 state 虚拟文件系统。"""
     return CompositeBackend(
         default=StateBackend(),
         routes={SKILLS_ROUTE: ReadOnlyFilesystemBackend(root_dir=SKILLS_MEMBER_DIR, virtual_mode=True)},
-    )
-
-
-def build_skills_backend() -> CompositeBackend:
-    """默认仍是内存 state 虚拟文件系统（与此前行为一致），仅把 /skills/ 路由到真实 skills/ 目录。"""
-    os.makedirs(SKILLS_DIR, exist_ok=True)
-    return CompositeBackend(
-        default=StateBackend(),
-        routes={SKILLS_ROUTE: FilesystemBackend(root_dir=SKILLS_DIR, virtual_mode=True)},
     )

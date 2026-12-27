@@ -41,7 +41,7 @@ for _k in _PLACEHOLDER_KEYS:
 # 本机 .env 里可能有真实的 Modal 令牌 / 定时任务开关 / DEPLOY_MODE=cloud：load_dotenv 不覆盖已有的环境变量，所以下面几行能压过它。
 os.environ["MODAL_DISABLED"] = "true"
 os.environ["SCHEDULER_ENABLED"] = "false"
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 
 from app import config  # noqa: E402
 from app.infra import lite_manifest, milvus_client  # noqa: E402

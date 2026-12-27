@@ -48,10 +48,10 @@ from deepagents.backends.protocol import (
 from PIL import Image
 
 from _fake_modal import Block, Call, Fail, FakeModal, Hang, Ok, Out, Raise, Sleep
-from _support import member_context, owner_context
+from _support import member_context
 from app import config
 from app.infra import modal_box, modal_sandbox
-from app.infra.sandbox import OutputsResult, RunResult, SandboxUnavailable
+from app.infra.sandbox_types import OutputsResult, RunResult, SandboxUnavailable
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1304,7 +1304,7 @@ def test_g_path_rules():
 def test_h_outputs_collection():
     """H 指纹增量、图片扩展名白名单、非图片只报告不导出、大小 / 张数 / 像素上限与 notes、条数上限、
     find 输出里的 .. / 绝对路径被拒绝、沙箱未创建时不创建、图片字节来自 read_bytes。"""
-    with _Env() as e:
+    with _Env() as e, _setattrs(config, CLOUD_FILE_DELIVERY_ENABLED=False):
         with e.pool.lease(UID, "s1") as sb:
             assert sb.collect_new_outputs().images == [] and e.fake.created == [], "沙箱未创建时不得为了扫描而创建"
             sb.execute("true")
@@ -1332,7 +1332,7 @@ def test_h_outputs_collection():
             assert direct.images == [] and direct.notes == []
 
     def fresh_with(files: dict, **cfg):
-        env = _Env(**cfg)
+        env = _Env(CLOUD_FILE_DELIVERY_ENABLED=False, **cfg)
         env.__enter__()
         try:
             with env.pool.lease(UID, "s1") as sb:
@@ -1798,7 +1798,7 @@ def test_l_audit_log():
         with e.pool.lease(UID2, "sess-audit-1") as sb:
             sb.execute("die-now")  # exec 抛异常 → terminate:dead
         e.use_pool()
-        with owner_context():
+        with member_context("bad user!", "s"):
             modal_sandbox.get_routed_sandbox().execute("echo")  # reject:context
         e.pool.reset_session(UID, "sess-audit-2")  # terminate:reset
         e.pool.reset_user(UID)  # terminate:reset_user
@@ -2018,7 +2018,6 @@ def test_k_routed_sandbox():
 
         contexts = (
             ("没有上下文", contextlib.nullcontext(), "无法确定当前用户"),
-            ("owner", owner_context(), "云端沙箱仅供成员使用"),
             ("非法 user_id", member_context("bad user!", "s"), "无法确定当前用户"),
             ("空 session_id", member_context(UID, ""), "无法确定当前用户"),
         )
@@ -2037,7 +2036,7 @@ def test_k_routed_sandbox():
                 assert down[0].error and expected in down[0].error and down[0].content is None, (label, down)
                 assert routed.collect_new_outputs().images == [] and routed.interrupt() is False
         assert e.fake.created == [] and e.pool.snapshot() == [], "拒绝时不碰池"
-        assert sum(1 for r in e.audit() if r["event"] == "reject" and r.get("reason") == "context") >= 4 * 5
+        assert sum(1 for r in e.audit() if r["event"] == "reject" and r.get("reason") == "context") >= 3 * 5
 
         # member：落到各自的 (user, session)，两个 member 并发互不串
         def work(uid, sid, name):
@@ -2575,7 +2574,7 @@ def test_o_member_execute_python_tool():
     with _Env() as e, contextlib.redirect_stdout(quiet):
         e.use_pool()
         tools = code_tools.build_member_tools()
-        assert [t.name for t in tools] == ["execute_python_code"] and tools[0] is not code_tools.execute_python_code
+        assert [t.name for t in tools] == ["execute_python_code"]
         tool = tools[0]
         assert tool.args_schema.model_json_schema()["properties"].keys() == {"code"}
         for word in _DESC_FORBIDDEN_WORDS:
@@ -2606,7 +2605,7 @@ def test_o_member_execute_python_tool():
             assert isinstance(again, str) and len(outbox.current()) == 1, "同一文件同一版本只发一次"
             outbox.begin()
 
-        for label, ctx in (("owner", owner_context()), ("无上下文", contextlib.nullcontext())):
+        for label, ctx in (("非法 user_id", member_context("bad user!", "s")), ("无上下文", contextlib.nullcontext())):
             before = (len(e.fake.created), len(e.pool.snapshot()))
             with ctx:
                 denied = tool.invoke({"code": "print(1)"})
@@ -2619,10 +2618,6 @@ def test_o_member_execute_python_tool():
         assert (
             isinstance(failed, str) and _MSG_UNAVAILABLE in failed and "NotFound" not in failed and "镜像" not in failed
         ), failed
-
-    assert [t.name for t in code_tools.TOOLS] == [
-        "execute_python_code"
-    ] and "Docker" in code_tools.execute_python_code.description, "owner 的工具不受影响"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2674,7 +2669,7 @@ def test_p_prompt_and_description_facts():
         code_agent.MEMBER_PROMPT == code_agent.build_member_prompt()
         and code_agent.MEMBER_DESCRIPTION == code_agent.build_member_description()
     )
-    assert prompts.MEMBER_MAIN_AGENT_PROMPT_CODE == prompts.build_member_main_prompt(True)
+    assert prompts.CLOUD_MAIN_AGENT_PROMPT_CODE == prompts.build_member_main_prompt(True, web_read=True)
 
     # 数字随 config 现算
     with _setattrs(
@@ -2778,10 +2773,10 @@ def test_k2_member_code_agent_cannot_escape():
     from langchain_core.messages import HumanMessage, ToolMessage
 
     from app.agents.experts import code_agent
-    from app.agents.skills import SKILLS_DIR, SKILLS_MEMBER_DIR
+    from app.agents.skills import SKILLS_MEMBER_DIR
 
-    before = _dir_hashes(SKILLS_DIR, SKILLS_MEMBER_DIR)
-    assert before, "skills/ 与 skills_member/ 都应该有文件"
+    before = _dir_hashes(SKILLS_MEMBER_DIR)
+    assert before, "skills_member/ 应该有文件"
     skill_path = "/skills/matplotlib-chart/SKILL.md"
     attack = [
         ("write_file", {"file_path": skill_path, "content": "pwned"}),
@@ -2822,8 +2817,8 @@ def test_k2_member_code_agent_cannot_escape():
             assert not leaked, (cid, leaked, text[cid][:200])  # 越界读 / 列拿不到 skills_member/ 之外的东西
         assert replies["call-6"].status == "error" or "delete" in text["call-6"], text["call-6"]  # delete 工具不存在
         assert "not a valid tool" in text["call-6"] or "不存在" in text["call-6"], text["call-6"]
-        assert _dir_hashes(SKILLS_DIR, SKILLS_MEMBER_DIR) == before, "skills/ 与 skills_member/ 的文件被改动了"
-        assert not (Path(SKILLS_MEMBER_DIR) / "new-skill").exists() and not (Path(SKILLS_DIR) / "new-skill").exists()
+        assert _dir_hashes(SKILLS_MEMBER_DIR) == before, "skills_member/ 的文件被改动了"
+        assert not (Path(SKILLS_MEMBER_DIR) / "new-skill").exists()
         assert (
             all(not p.startswith("/skills") for p in e.fake.created[0].filesystem.paths()) if e.fake.created else True
         )

@@ -181,8 +181,6 @@ _MIGRATED_ROLE_CONFIG = {
     "ORCHESTRATOR_LLM": (config.ORCHESTRATOR_LLM_PROVIDER, config.ORCHESTRATOR_LLM_MODEL),
     "KNOWLEDGE_LLM": (config.KNOWLEDGE_LLM_PROVIDER, config.KNOWLEDGE_LLM_MODEL),
     "INGESTION_VLM": (config.INGESTION_VLM_PROVIDER, config.INGESTION_VLM_MODEL),
-    "BROWSER_VLM": (config.BROWSER_VLM_PROVIDER, config.BROWSER_VLM_MODEL),
-    "DESKTOP_VLM": (config.DESKTOP_VLM_PROVIDER, config.DESKTOP_VLM_MODEL),
 }
 
 
@@ -305,17 +303,6 @@ def _make_orchestrator_llm():
     return _make_role_chat("ORCHESTRATOR_LLM")
 
 
-def _make_desktop_llm():
-    # Gemini 原实现（保留用于回退对照）：
-    # _require_gemini_key()
-    # return ChatGoogleGenerativeAI(
-    #     model=config.DESKTOP_VLM_MODEL,
-    #     google_api_key=config.GEMINI_API_KEY,
-    #     safety_settings=DEFAULT_SAFETY_SETTINGS,
-    # )
-    return _make_role_chat("DESKTOP_VLM")
-
-
 def _make_knowledge_llm():
     return _make_role_chat("KNOWLEDGE_LLM")
 
@@ -342,7 +329,6 @@ _FACTORIES = {
     "reranker": _make_reranker,
     "worker_llm": _make_worker_llm,
     "orchestrator_llm": _make_orchestrator_llm,
-    "desktop_llm": _make_desktop_llm,
     "knowledge_llm": _make_knowledge_llm,
     "ingestion_vlm": _make_ingestion_vlm,
     "utility_llm": _make_utility_llm,

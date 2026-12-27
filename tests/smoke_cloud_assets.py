@@ -924,13 +924,14 @@ def test_a7_runbook():
         "checkpoints.db",
         "last_good_commit",
         "127.0.0.1",
-        "main.py --rebuild",
+        "scripts/rebuild_knowledge.py",
         "MEMBER_WELCOME_TEXT",
     ):
         assert needle in text, f"运行手册里缺 {needle}"
     assert re.search(
-        r"(?s)main\.py --rebuild.{0,60}(不要|禁止|永远不)|(不要|禁止|永远不).{0,60}main\.py --rebuild", text
-    ), "要写明大鸡上永远不要运行 main.py --rebuild"
+        r"(?s)scripts/rebuild_knowledge\.py.{0,60}(不要|禁止|永远不)|(不要|禁止|永远不).{0,60}scripts/rebuild_knowledge\.py",
+        text,
+    ), "要写明大鸡上永远不要运行 scripts/rebuild_knowledge.py"
     for no, body in sections.items():
         if no != 9:
             assert "systemctl enable" not in body, f"systemctl enable 只能出现在第 9 节，第 {no} 节里也有"

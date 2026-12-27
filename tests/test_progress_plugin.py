@@ -102,9 +102,8 @@ async def test_cloud_binds_a_sink_that_pushes_to_the_users_openid(monkeypatch):
     assert progress.current_sink() is None  # process_message 一返回就解绑，不会漏给后面的消息
 
 
-@pytest.mark.parametrize("cloud, enabled", [(False, True), (True, False)])
-async def test_no_sink_when_desktop_or_switched_off(monkeypatch, cloud, enabled):
-    seen, pushed, matcher = await _drive(monkeypatch, cloud=cloud, enabled=enabled)
+async def test_no_sink_when_switched_off(monkeypatch):
+    seen, pushed, matcher = await _drive(monkeypatch, cloud=True, enabled=False)
     assert seen["sink"] is None and pushed == []
     assert "最终回答。" in str(matcher.sent[0])
 

@@ -16,11 +16,8 @@ driver = get_driver()
 
 
 def mount_if_enabled() -> bool:
-    """按 WEB_ENABLED 与 DEPLOY_MODE 守卫挂载路由（fail-closed，不崩溃）。"""
+    """按 WEB_ENABLED 守卫挂载路由（fail-closed，不崩溃）。"""
     if not config.WEB_ENABLED:
-        return False
-    if not config.is_cloud_mode():
-        logger.error("[plugins.web] WEB_ENABLED=true 但 DEPLOY_MODE 不是 cloud，拒绝挂载网页路由（fail-closed）")
         return False
     mounted = _web_app.mount_routes(get_app())
     if mounted:
@@ -33,7 +30,7 @@ mount_if_enabled()
 
 @driver.on_startup
 async def _web_startup() -> None:
-    if not (config.WEB_ENABLED and config.is_cloud_mode()):
+    if not config.WEB_ENABLED:
         return
     try:
         web_auth.purge_expired()

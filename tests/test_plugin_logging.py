@@ -1,4 +1,4 @@
-"""QQ 插件（plugins/chat.py）与 CLI 入口（main.py）改成 logging 之后的级别与内容（原生 pytest，共享道；Phase 5 Commit C）。
+"""QQ 插件（plugins/chat.py）改成 logging 之后的级别与内容（原生 pytest，共享道；Phase 5 Commit C）。
 
 不启动 NoneBot，加载方式同 test_progress_plugin。记录直接用挂在 logger 上的 handler 收（不用 caplog，理由见 test_services_logging.py）。
 
@@ -6,8 +6,7 @@
      handle_chat 兜底的文案只有类型名，回复用户的兜底文案不变
   2  QQ 外部调用失败一律 WARNING、不带栈、openid 只显示前 8 位；被忽略的事件是 INFO；图片解码失败 WARNING 带栈
   3  logger 名固定是 plugins.chat（测试以别的模块名加载本文件，也不能落到项目 logger 根集合之外）
-  4  main.py：「❌ 运行出错」的 print 保留，另记一条 cli logger 的 ERROR + 栈
-  5  plugins/chat.py 里不再有 print / traceback
+  4  plugins/chat.py 里不再有 print / traceback
 """
 
 import ast
@@ -222,26 +221,7 @@ def test_logger_name_is_fixed_whatever_the_module_name(plugin):
     assert plugin.logger.name == "plugins.chat"
 
 
-# ── 4 main.py ──
-
-
-def test_cli_run_error_keeps_the_print_and_logs_an_error_with_traceback(cli_logs, capsys):
-    spec = importlib.util.spec_from_file_location("cli_main_logging_under_test", ROOT / "main.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    class Turn:
-        def result(self):
-            raise RuntimeError("boom")
-
-    mod._report_turn(Turn(), stop_sent=False)
-    assert "❌ 运行出错: boom" in capsys.readouterr().out, "CLI 界面上的那一行照旧"
-    [rec] = cli_logs.records
-    assert rec.levelno == logging.ERROR and rec.getMessage() == "❌ 运行出错: RuntimeError"
-    assert rec.exc_info and str(rec.exc_info[1]) == "boom"
-
-
-# ── 5 不再有 print ──
+# ── 4 不再有 print ──
 
 
 def test_no_print_left_in_plugin():

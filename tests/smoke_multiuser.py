@@ -31,7 +31,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 # 本机 .env 里可能是 DEPLOY_MODE=cloud：load_dotenv 不覆盖已有的环境变量，所以这一行能压过它（本测试针对 desktop 形态）。
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 
 from deepagents import (
     GeneralPurposeSubagentProfile,
@@ -719,8 +719,6 @@ def test_14_static_session_insert_is_explicit():
         for f in (ROOT / d).rglob("*.py"):
             for ln, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
                 assert not bad.search(line), f"{f.relative_to(ROOT)}:{ln} 出现 owner 默认值: {line.strip()}"
-    main_py = (ROOT / "main.py").read_text(encoding="utf-8")
-    assert not bad.search(main_py), "main.py 里出现 owner 默认值"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -968,176 +966,6 @@ def test_16_context_propagation_concurrent():
 # ══════════════════════════════════════════════════════════════════════════════
 # 组 8：纵深防御——宿主机相关工具在 member / 无请求上下文时一律拒绝（member 的图里本来就没有它们，这是第二道保险）
 # ══════════════════════════════════════════════════════════════════════════════
-
-
-def test_17_run_host_command_requires_owner():
-    """8.1 run_host_command：无上下文 / member 被拒且命令根本不执行；owner 放行。同步工具经线程池路径也一样。"""
-    from app.agents.experts import file_agent
-    from app.infra import host_shell
-
-    calls = []
-    orig_run, orig_fmt = host_shell.run_command, host_shell.format_result
-    host_shell.run_command = lambda command, cwd=None, timeout=None: (calls.append(command), "RESULT")[1]
-    host_shell.format_result = lambda res: f"ran:{res}"
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            tool_ = {t.name: t for t in file_agent.make_workspace_tools(td)}["run_host_command"]
-
-            out = tool_.invoke({"command": "echo hi"})  # 没有请求上下文
-            assert "仅管理员可用" in out and out.startswith("Error:") and calls == [], (out, calls)
-            with member_context():
-                out = tool_.invoke({"command": "echo hi"})
-            assert "仅管理员可用" in out and calls == [], (out, calls)
-
-            async def via_thread_pool(ctx_factory):
-                with ctx_factory():
-                    return await tool_.ainvoke({"command": "echo hi"})  # 同步工具由 LangChain 放进线程池执行
-
-            assert "仅管理员可用" in asyncio.run(via_thread_pool(member_context)) and calls == []
-            with owner_context():
-                assert tool_.invoke({"command": "echo hi"}) == "ran:RESULT"
-            assert asyncio.run(via_thread_pool(owner_context)) == "ran:RESULT"
-            assert calls == ["echo hi", "echo hi"], calls
-    finally:
-        host_shell.run_command, host_shell.format_result = orig_run, orig_fmt
-
-
-def test_18_markitdown_requires_owner():
-    """8.2 convert_to_markdown（markitdown_tool.build_tools 的 _run）：无上下文 / member 被拒，底层 MCP 工具不被调用。"""
-    from langchain_core.tools import StructuredTool
-
-    from app.tools import markitdown_tool
-
-    inner_calls = []
-
-    async def _inner(uri: str) -> str:
-        inner_calls.append(uri)
-        return "MARKDOWN"
-
-    inner = StructuredTool.from_function(coroutine=_inner, name="convert_to_markdown", description="d")
-    with tempfile.TemporaryDirectory() as td:
-        (Path(td) / "a.txt").write_text("hello", encoding="utf-8")
-        wrapped = markitdown_tool.build_tools([inner], td)[0]
-
-        async def call():
-            return await wrapped.ainvoke({"uri": "/workspace/a.txt"})
-
-        assert "仅管理员可用" in asyncio.run(call()) and inner_calls == []
-        with member_context():
-            assert "仅管理员可用" in asyncio.run(call()) and inner_calls == []
-        with owner_context():
-            assert asyncio.run(call()) == "MARKDOWN"
-        assert len(inner_calls) == 1
-
-
-def test_19_browser_action_requires_owner():
-    """8.3 execute_complex_browser_action：无上下文 / member 被拒，真实浏览器任务不被触发。"""
-    from app.tools import browser_tools
-
-    calls = []
-
-    async def fake_run(instruction):
-        calls.append(instruction)
-        return "BROWSED"
-
-    orig = browser_tools.run_browser_task
-    browser_tools.run_browser_task = fake_run
-    try:
-
-        async def call():
-            return await browser_tools.execute_complex_browser_action.ainvoke({"instruction": "点一下登录"})
-
-        assert "仅管理员可用" in asyncio.run(call()) and calls == []
-        with member_context():
-            assert "仅管理员可用" in asyncio.run(call()) and calls == []
-        with owner_context():
-            assert asyncio.run(call()) == "BROWSED"
-        assert calls == ["点一下登录"]
-    finally:
-        browser_tools.run_browser_task = orig
-
-
-class _DesktopProbeModel(BaseChatModel):
-    """第一次调用发出一个桌面点击；看到工具结果后收尾。"""
-
-    @property
-    def _llm_type(self) -> str:
-        return "desktop-probe"
-
-    def bind_tools(self, tools, **kw):
-        return self
-
-    def _generate(self, messages, stop=None, run_manager=None, **kw):
-        if any(isinstance(m, ToolMessage) for m in messages):
-            msg = AIMessage(content="点击已处理")
-        else:
-            msg = AIMessage(
-                content="", tool_calls=[{"name": "click_grid_center", "args": {"grid_id": "A1"}, "id": "d1"}]
-            )
-        return ChatResult(generations=[ChatGeneration(message=msg)])
-
-
-def test_20_desktop_node_requires_owner():
-    """8.4 DesktopAgent 的 da_tools_node：执行任何工具之前就拒绝（无上下文 / member），点击不会发生；owner 照常执行。"""
-    from app.agents.experts import desktop_agent
-
-    clicks = []
-
-    @tool
-    def click_grid_center(grid_id: str) -> str:
-        """测试用点击工具：记录被真正执行的点击。"""
-        clicks.append(grid_id)
-        return f"clicked {grid_id}"
-
-    graph = desktop_agent.build_desktop_agent_subgraph(
-        desktop_tools=[click_grid_center], system_prompt="x", llm=_DesktopProbeModel()
-    )
-
-    def run():
-        return asyncio.run(
-            graph.ainvoke({"messages": [HumanMessage(content="点击 A1")]}, config={"recursion_limit": 100})
-        )
-
-    def tool_results(res):
-        return [m for m in res["messages"] if isinstance(m, ToolMessage)]
-
-    res = run()  # 没有请求上下文
-    assert clicks == [] and tool_results(res) and all("仅管理员可用" in str(m.content) for m in tool_results(res)), res[
-        "messages"
-    ]
-    with member_context():
-        res = run()
-    assert clicks == [] and tool_results(res) and all("仅管理员可用" in str(m.content) for m in tool_results(res)), res[
-        "messages"
-    ]
-    with owner_context():
-        res = run()
-    assert clicks == ["A1"] and [str(m.content) for m in tool_results(res)] == ["clicked A1"], (clicks, res["messages"])
-
-
-def test_21_guard_call_sites_and_layer():
-    """8.5 守卫就在文档指定的 4 个位置，而且没有加在 L1 的 host_shell 里（运维脚本与测试要能直接用它）。"""
-    expected = {
-        "app/agents/experts/file_agent.py": "run_host_command",
-        "app/tools/markitdown_tool.py": "_run",
-        "app/agents/experts/desktop_agent.py": "da_tools_node",
-        "app/tools/browser_tools.py": "execute_complex_browser_action",
-    }
-    import ast
-
-    for rel, func in expected.items():
-        tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
-        fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == func]
-        assert fns, f"{rel} 里找不到 {func}"
-        calls_guard = any(
-            isinstance(c, ast.Call) and getattr(c.func, "id", None) == "require_owner"
-            for fn in fns
-            for c in ast.walk(fn)
-        )
-        assert calls_guard, f"{rel}:{func} 里没有调用 require_owner()"
-    assert "require_owner" not in (ROOT / "app/infra/host_shell.py").read_text(encoding="utf-8"), (
-        "守卫不要加在 L1 的 host_shell 里"
-    )
 
 
 def test_22_metrics_record_carries_user():
@@ -1564,11 +1392,6 @@ SCENARIOS = [
     ("2.6 静态检查：INSERT INTO sessions 带 user_id、无 owner 默认值", test_14_static_session_insert_is_explicit),
     ("3.1 回溯工具只读自己的会话", test_15_session_tools_isolation),
     ("7.1 请求上下文穿过 task 子专家 / 线程池 / to_thread，并发互不串", test_16_context_propagation_concurrent),
-    ("8.1 run_host_command 仅 owner（含线程池路径）", test_17_run_host_command_requires_owner),
-    ("8.2 convert_to_markdown 仅 owner", test_18_markitdown_requires_owner),
-    ("8.3 execute_complex_browser_action 仅 owner", test_19_browser_action_requires_owner),
-    ("8.4 DesktopAgent da_tools_node 仅 owner", test_20_desktop_node_requires_owner),
-    ("8.5 守卫位置正确且不在 host_shell 里", test_21_guard_call_sites_and_layer),
     ("8.6 LLM 指标记录带 user 字段", test_22_metrics_record_carries_user),
     ("8.7 QQ 插件只处理 C2C，身份来自 openid", test_23_qq_plugin_c2c_only_and_identity),
     ("8.8 _qq_push：主动消息、错误码 / 异常分类、日志卫生", test_24_qq_push_error_mapping),

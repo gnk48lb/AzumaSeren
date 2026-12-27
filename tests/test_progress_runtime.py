@@ -863,11 +863,8 @@ def test_config_clamps_and_falls_back():
     assert _config_in_subprocess(PROGRESS_MAX_PER_TURN="-1")["PROGRESS_MAX_PER_TURN"] == 0
 
 
-def test_progress_active_requires_cloud(monkeypatch):
+def test_progress_active_follows_flag(monkeypatch):
     monkeypatch.setattr(config, "PROGRESS_ENABLED", True)
-    monkeypatch.setattr(config, "DEPLOY_MODE", "desktop")
-    assert config.progress_active() is False
-    monkeypatch.setattr(config, "DEPLOY_MODE", "cloud")
     assert config.progress_active() is True
     monkeypatch.setattr(config, "PROGRESS_ENABLED", False)
     assert config.progress_active() is False

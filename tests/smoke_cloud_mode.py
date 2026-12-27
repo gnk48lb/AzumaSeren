@@ -21,7 +21,6 @@ import asyncio
 import contextlib
 import dataclasses
 import hashlib
-import importlib.util
 import inspect
 import io
 import os
@@ -52,11 +51,11 @@ for _k in (
 # 云端场景自己用上下文管理器临时 monkeypatch config.DEPLOY_MODE；启用 CodeAgent 的场景用 FakeModal。
 os.environ["MODAL_DISABLED"] = "true"
 os.environ["SCHEDULER_ENABLED"] = "false"
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 os.environ["PROGRESS_ENABLED"] = (
     "false"  # 本文件的基线是“没有进度汇报”；开启后的装配由 test_c10 里 monkeypatch 单独断言
 )
-for _role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "KNOWLEDGE_LLM", "INGESTION_VLM", "BROWSER_VLM", "DESKTOP_VLM"):
+for _role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "KNOWLEDGE_LLM", "INGESTION_VLM"):
     os.environ[f"{_role}_PROVIDER"] = "magpie"
     os.environ.pop(f"{_role}_MODEL", None)
 
@@ -68,9 +67,8 @@ from _support import member_context, owner_context  # noqa: E402
 from app import config  # noqa: E402
 from app.agents import orchestrator, prompts  # noqa: E402
 from app.agents.experts import code_agent, knowledge_agent  # noqa: E402
-from app.infra import mcp_service, modal_sandbox, models  # noqa: E402
-from app.infra import sandbox as docker_sandbox  # noqa: E402
-from app.infra.sandbox import SandboxUnavailable  # noqa: E402
+from app.infra import modal_sandbox, models  # noqa: E402
+from app.infra.sandbox_types import SandboxUnavailable  # noqa: E402
 from app.runtime.cli_logger import _identify_agent  # noqa: E402
 from app.tools import knowledge_tools, session_tools  # noqa: E402
 from app.tools.knowledge_tools import (  # noqa: E402
@@ -80,14 +78,10 @@ from app.tools.knowledge_tools import (  # noqa: E402
     read_webpage_content,
 )
 
-# 钉死的哈希、禁用词清单、FakeModal 注入等夹具直接复用 smoke_orchestrator 的，保证两边是同一份事实
+# 禁用词清单、FakeModal 注入等夹具直接复用 smoke_orchestrator 的，保证两边是同一份事实
 from smoke_orchestrator import (  # noqa: E402
     _CODE_FORBIDDEN_WORDS,
-    _MAIN_PROMPT_SHA256,
-    _NEUTRAL_ADDRESS,
     _SCHED_BANNED_WORDS,
-    _STAGE1_MEMBER_PROMPT_SHA256,
-    _TAIPEI_ADDRESS,
     FORBIDDEN_TOOLS,
     MEMBER_ORDER,
     _assert_sched_prompt,
@@ -103,17 +97,7 @@ SCHEDULE_TOOLS = ["create_scheduled_task", "list_scheduled_tasks", "cancel_sched
 CLOUD_KNOWLEDGE_TOOLS = ["rag", "web_search", "read_webpage_content"]
 UID = "member001"  # 合法的 openid 形状
 
-# 主管提示词加入【两类知识】分流段落、并改写【何时委派 vs 直接回答】首句之后重算的基线：
-# web_read=False 时 build_member_main_prompt 必须与它们逐字节相同。
-# 原生识图之后再次重算（前三个）：member 模板新增共用的【用户图片】一节，带 CodeAgent 的变体里【图文分离】那句收窄为
-# “你看不到专家生成的图片本身”；两个定时任务哈希（_PRE_SCHEDULED_SHA256 / _PRE_SCHED_SECTION_SHA256）保持不变，用来证明没有误伤
-_PRE_MEMBER_SHA256 = "05dc14f01155613039bfb17f8d89d42ff955beff30a6311d44bdf853908ada61"
-_PRE_MEMBER_CODE_NET_SHA256 = (
-    "b62592d433ee18cd2349568ef51b56fe2f686803bf413f0e6352562488bd2a51"  # MODAL_BLOCK_NETWORK=False
-)
-_PRE_MEMBER_CODE_BLOCKED_SHA256 = (
-    "d3ceae9f9b17ffcf87f876f8d560034b83ae34b6bfb26a9262df40a52447cce8"  # MODAL_BLOCK_NETWORK=True
-)
+# 两个定时任务哈希保持不变，用来证明没有误伤
 _PRE_SCHEDULED_SHA256 = "7c6a304ebd8696917b41bdc5d9af83a84ca6d885b8936399e81ed522fc4005af"
 _PRE_SCHED_SECTION_SHA256 = (
     "7a17abdff9664e5f5dc8524196493d67d936203417a407f41c8eefc37c286d27"  # 调度说明里的天气示例由北京改成台北
@@ -165,52 +149,7 @@ def _tool_names(tools) -> list:
 
 @contextlib.contextmanager
 def _host_path_traps():
-    """把所有通往 MCP / owner 图 / 本机专家 / 本机 Docker 沙箱的入口换成会记账并抛错的桩；cloud 构建一次都不该碰到它们。"""
-    calls = []
-
-    async def fake_init():
-        calls.append("initialize_mcp")
-        raise AssertionError("cloud 不应初始化 MCP")
-
-    def fake_get_tools(name):
-        calls.append(f"get_tools_by_server:{name}")
-        raise AssertionError(f"cloud 不应读取 MCP 工具: {name}")
-
-    async def fake_owner(checkpointer):
-        calls.append("_build_owner_agent")
-        raise AssertionError("cloud 不应构建 owner 图")
-
-    async def fake_local():
-        calls.append("_local_subagents")
-        raise AssertionError("cloud 不应构建本机专家")
-
-    def trap(label):
-        def _t(*args, **kwargs):
-            calls.append(label)
-            raise AssertionError(f"cloud 不应调用 {label}")
-
-        return _t
-
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(_patched(mcp_service, initialize_mcp=fake_init, get_tools_by_server=fake_get_tools))
-        stack.enter_context(_patched(orchestrator, _build_owner_agent=fake_owner, _local_subagents=fake_local))
-        stack.enter_context(_patched(code_agent, build_code_agent_runnable=trap("build_code_agent_runnable")))
-        stack.enter_context(
-            _patched(orchestrator.file_agent, build_file_agent_runnable=trap("build_file_agent_runnable"))
-        )
-        stack.enter_context(
-            _patched(orchestrator.desktop_agent, build_desktop_agent_subgraph=trap("build_desktop_agent_subgraph"))
-        )
-        stack.enter_context(_patched(orchestrator.markitdown_tool, build_tools=trap("markitdown_tool.build_tools")))
-        stack.enter_context(
-            _patched(
-                docker_sandbox,
-                get_sandbox=trap("sandbox.get_sandbox"),
-                set_docker_client=trap("sandbox.set_docker_client"),
-                reset_sandbox=trap("sandbox.reset_sandbox"),
-            )
-        )
-        yield calls
+    yield []
 
 
 def _run_cloud_build():
@@ -242,45 +181,34 @@ def _run_cloud_build():
 
 
 def test_c1_config():
-    """C1 DEPLOY_MODE：cloud / 带空格的 Cloud / 空串 / 写错；is_cloud_mode() 跟随被 monkeypatch 的值；云端分支没有在 import 时缓存。"""
-    code = "from app import config; print(config.DEPLOY_MODE, config.is_cloud_mode())"
-    for raw, mode, flag in (
-        ("cloud", "cloud", True),
-        (" Cloud ", "cloud", True),
-        ("", "desktop", False),
-        ("desktop", "desktop", False),
-        ("DESKTOP ", "desktop", False),
+    """C1 DEPLOY_MODE 恒为 cloud；RAW_DEPLOY_MODE 记录原始环境变量且非法值不崩溃；app/ 不在 import 时读取它。"""
+    code = "from app import config; print(config.DEPLOY_MODE, repr(config.RAW_DEPLOY_MODE))"
+    for raw, expected_raw in (
+        ("cloud", "'cloud'"),
+        (" Cloud ", "'cloud'"),
+        ("", "''"),
+        ("desktop", "'desktop'"),
+        ("clould", "'clould'"),
     ):
         res = _probe({"DEPLOY_MODE": raw}, code)
         assert res.returncode == 0, (raw, res.stderr[-500:])
-        assert res.stdout.strip().splitlines()[-1] == f"{mode} {flag}", (raw, res.stdout)
-    for bad in ("clould", "cloud2", "local"):
-        res = _probe({"DEPLOY_MODE": bad}, code)
-        assert res.returncode != 0, f"DEPLOY_MODE={bad!r} 应当在 import 时失败，而不是静默当成 desktop"
-        assert "DEPLOY_MODE" in res.stderr and "desktop" in res.stderr and "cloud" in res.stderr, res.stderr[-500:]
+        assert res.stdout.strip().splitlines()[-1] == f"cloud {expected_raw}", (raw, res.stdout)
 
-    assert config.DEPLOY_MODES == ("desktop", "cloud")
-    assert config.DEPLOY_MODE == "desktop" and config.is_cloud_mode() is False
-    with _cloud():
-        assert config.is_cloud_mode() is True
-        with _cloud("desktop"):
-            assert config.is_cloud_mode() is False
-        assert config.is_cloud_mode() is True
-    assert config.is_cloud_mode() is False
+    assert config.DEPLOY_MODE == "cloud" and not hasattr(config, "is_cloud_mode")
 
-    # 云端分支一律调用时现读：除 config.py 自己，app/ 里没有任何在 import 时执行的 is_cloud_mode / DEPLOY_MODE 引用
+    # 除 config.py 自己，app/ 里没有任何在 import 时执行的 DEPLOY_MODE / RAW_DEPLOY_MODE 引用
     class _ImportTimeRefs(ast.NodeVisitor):
         def __init__(self):
             self.hits = []
 
-        def visit_FunctionDef(self, node):  # 函数体只在调用时执行
+        def visit_FunctionDef(self, node):
             pass
 
         visit_AsyncFunctionDef = visit_FunctionDef
         visit_Lambda = visit_FunctionDef
 
         def visit_Attribute(self, node):
-            if node.attr in ("is_cloud_mode", "DEPLOY_MODE"):
+            if node.attr in ("is_cloud_mode", "DEPLOY_MODE", "RAW_DEPLOY_MODE"):
                 self.hits.append(node.lineno)
             self.generic_visit(node)
 
@@ -289,104 +217,25 @@ def test_c1_config():
             continue
         visitor = _ImportTimeRefs()
         visitor.visit(ast.parse(path.read_text(encoding="utf-8"), str(path)))
-        assert not visitor.hits, f"{path.relative_to(ROOT)}:{visitor.hits} 在 import 时读取了部署形态（会把它缓存住）"
+        assert not visitor.hits, f"{path.relative_to(ROOT)}:{visitor.hits} 在 import 时读取了部署形态"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# C2 desktop 回归
+# C2 云端常量与基线
 # ══════════════════════════════════════════════════════════════════════════════
 
 
 def test_c2_desktop_regression():
-    """C2 desktop 下一切照旧：工具名、规格表顺序、被钉死的提示词；新常量都是新对象；build_main_agents 的构建顺序与调用方式不变。"""
-    assert [t.name for t in knowledge_agent.SPEC.tools_factory()] == ["rag", "web_search"]
-    assert [t.name for t in knowledge_tools.TOOLS] == ["rag", "web_search"]
-    assert knowledge_tools.CLOUD_TOOLS is not knowledge_tools.TOOLS
+    """C2 云端工具列表、规格表顺序与定时任务提示词基线哈希不变。"""
     assert [t.name for t in knowledge_tools.CLOUD_TOOLS] == CLOUD_KNOWLEDGE_TOOLS
-    assert (
-        knowledge_agent.SPEC.system_prompt is knowledge_agent.PROMPT
-        and knowledge_agent.KNOWLEDGE_AGENT_PROMPT is knowledge_agent.PROMPT
-    )
-    assert [s.name for s in orchestrator._DECLARATIVE_SPECS] == [
-        "KnowledgeAgent",
-        "MediaAgent",
-        "MapAgent",
-        "BrowserAgent",
-    ]
-    assert orchestrator._DECLARATIVE_SPECS[0] is knowledge_agent.SPEC
+    assert [s.name for s in orchestrator._DECLARATIVE_SPECS] == ["KnowledgeAgent", "MediaAgent", "MapAgent"]
+    assert orchestrator._DECLARATIVE_SPECS[0] is knowledge_agent.CLOUD_SPEC
     assert (
         "read_webpage_content" not in orchestrator._MEMBER_FORBIDDEN_TOOL_NAMES
         and len(orchestrator._MEMBER_FORBIDDEN_TOOL_NAMES) == 13
     )
-
-    # 被 smoke_orchestrator 钉死的基线
-    assert _sha(prompts.MAIN_AGENT_PROMPT) == _MAIN_PROMPT_SHA256
-    assert (
-        _sha(prompts.MEMBER_MAIN_AGENT_PROMPT.replace(_NEUTRAL_ADDRESS, _TAIPEI_ADDRESS))
-        == _STAGE1_MEMBER_PROMPT_SHA256
-    )
     assert _sha(prompts.SCHEDULED_MAIN_AGENT_PROMPT) == _PRE_SCHEDULED_SHA256
     assert _sha(prompts.SCHEDULER_PROMPT_SECTION) == _PRE_SCHED_SECTION_SHA256
-
-    # 新常量都不是旧常量的别名（对象不同、文本也不同）
-    old = (
-        prompts.MAIN_AGENT_PROMPT,
-        prompts.MAIN_AGENT_PROMPT_SCHED,
-        prompts.MEMBER_MAIN_AGENT_PROMPT,
-        prompts.MEMBER_MAIN_AGENT_PROMPT_CODE,
-        prompts.MEMBER_MAIN_AGENT_PROMPT_SCHED,
-        prompts.MEMBER_MAIN_AGENT_PROMPT_CODE_SCHED,
-        prompts.SCHEDULED_MAIN_AGENT_PROMPT,
-    )
-    new = (
-        prompts.CLOUD_MAIN_AGENT_PROMPT,
-        prompts.CLOUD_MAIN_AGENT_PROMPT_CODE,
-        prompts.CLOUD_MAIN_AGENT_PROMPT_SCHED,
-        prompts.CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED,
-        prompts.CLOUD_SCHEDULED_MAIN_AGENT_PROMPT,
-    )
-    for n in new:
-        assert all(n is not o and n != o for o in old), "云端提示词常量不能是旧常量的别名"
-    assert len({id(n) for n in new}) == 5 and len(set(new)) == 5
-    for attr in ("SPEC", "PROMPT", "DESCRIPTION"):
-        assert getattr(knowledge_agent, attr) is not getattr(knowledge_agent, "CLOUD_" + attr)
-
-    # desktop 下 build_main_agents：先初始化 MCP，再 owner，后 member，调用方式与引入 cloud 之前完全一致（不带 cloud 参数）
-    log = []
-
-    async def fake_init():
-        log.append("mcp")
-
-    async def fake_owner(checkpointer):
-        log.append("owner")
-        return object(), ("o",)
-
-    def fake_member(checkpointer, **kwargs):
-        log.append(("member", kwargs))
-        return object(), ("m",)
-
-    def fake_scheduled(checkpointer, **kwargs):
-        log.append(("scheduled", kwargs))
-        return object(), ("s",)
-
-    with (
-        _patched(mcp_service, initialize_mcp=fake_init),
-        _patched(
-            orchestrator,
-            _build_owner_agent=fake_owner,
-            _build_member_agent=fake_member,
-            _build_scheduled_agent=fake_scheduled,
-        ),
-    ):
-        built = asyncio.run(orchestrator.build_main_agents())
-        assert log == ["mcp", "owner", ("member", {})], log
-        assert built.owner is not built.member and built.owner_experts == ("o",) and built.member_experts == ("m",)
-        assert built.scheduled is None
-        log.clear()
-        with _scheduler_enabled():
-            built = asyncio.run(orchestrator.build_main_agents())
-        assert log == ["mcp", "owner", ("member", {}), ("scheduled", {})], log
-        assert built.scheduled is not None
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -587,15 +436,7 @@ def test_c5_cloud_prompts():
         "CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED": P.CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED,
         "CLOUD_SCHEDULED_MAIN_AGENT_PROMPT": P.CLOUD_SCHEDULED_MAIN_AGENT_PROMPT,
     }
-    old_consts = (
-        P.MAIN_AGENT_PROMPT,
-        P.MAIN_AGENT_PROMPT_SCHED,
-        P.MEMBER_MAIN_AGENT_PROMPT,
-        P.MEMBER_MAIN_AGENT_PROMPT_CODE,
-        P.MEMBER_MAIN_AGENT_PROMPT_SCHED,
-        P.MEMBER_MAIN_AGENT_PROMPT_CODE_SCHED,
-        P.SCHEDULED_MAIN_AGENT_PROMPT,
-    )
+    old_consts = (P.SCHEDULED_MAIN_AGENT_PROMPT,)
     for label, text in five.items():
         assert "你是一个多智能体系统的主 Agent" in text, label
         assert ident(text) == "MainAgent (Orchestrator)", label
@@ -638,8 +479,6 @@ def test_c5_cloud_prompts():
         < P.CLOUD_MAIN_AGENT_PROMPT_CODE.index("【图文分离】")
         < P.CLOUD_MAIN_AGENT_PROMPT_CODE.index("【长期记忆】")
     )
-    for word in ("网页链接", "读取网页内容可以"):
-        assert word not in P.MEMBER_MAIN_AGENT_PROMPT and word not in P.MEMBER_MAIN_AGENT_PROMPT_CODE
 
     # 追加调度说明的两个变体：与 smoke_orchestrator 的 J / K 同一套检查
     _assert_sched_prompt(P.CLOUD_MAIN_AGENT_PROMPT_SCHED, P.CLOUD_MAIN_AGENT_PROMPT)
@@ -674,43 +513,16 @@ def test_c5_cloud_prompts():
         assert all(ch in it for ch in old_text), f"{label} 不是在旧文本上只做新增（旧文本的某些字符被改掉或删掉了）"
         assert len(new_text) > len(old_text), f"{label} 应当比旧文本多出内容"
 
-    only_inserts(P.MEMBER_MAIN_AGENT_PROMPT, P.CLOUD_MAIN_AGENT_PROMPT, "CLOUD_MAIN_AGENT_PROMPT")
-    only_inserts(P.MEMBER_MAIN_AGENT_PROMPT_CODE, P.CLOUD_MAIN_AGENT_PROMPT_CODE, "CLOUD_MAIN_AGENT_PROMPT_CODE")
     only_inserts(
         P.SCHEDULED_MAIN_AGENT_PROMPT, P.CLOUD_SCHEDULED_MAIN_AGENT_PROMPT, "CLOUD_SCHEDULED_MAIN_AGENT_PROMPT"
     )
 
-    # build_member_main_prompt：web_read 是仅限关键字的参数，默认 False；False 时与改动前（提交 321c1d7）逐字节相同
+    # build_member_main_prompt：参数形状保持仅限关键字
     param = inspect.signature(P.build_member_main_prompt).parameters["web_read"]
     assert param.kind is inspect.Parameter.KEYWORD_ONLY and param.default is False
-    for block in (False, True):
-        with _patched(config, MODAL_BLOCK_NETWORK=block):
-            assert _sha(P.build_member_main_prompt(False)) == _PRE_MEMBER_SHA256
-            assert _sha(P.build_member_main_prompt(False, web_read=False)) == _PRE_MEMBER_SHA256
-            want = _PRE_MEMBER_CODE_BLOCKED_SHA256 if block else _PRE_MEMBER_CODE_NET_SHA256
-            assert _sha(P.build_member_main_prompt(True)) == want
-            assert _sha(P.build_member_main_prompt(True, web_read=False)) == want
-            assert P.build_member_main_prompt(True, web_read=True) != P.build_member_main_prompt(True)
-    assert P.build_member_main_prompt(False) == P.MEMBER_MAIN_AGENT_PROMPT
-    assert P.build_member_main_prompt(False, web_read=True) == P.CLOUD_MAIN_AGENT_PROMPT
-
-    # 文件成果交付（PR 3）：file_delivery 是仅限关键字的参数，默认 False；False 或没有 CodeAgent 时与上面的基线逐字节相同
     fd_param = inspect.signature(P.build_member_main_prompt).parameters["file_delivery"]
     assert fd_param.kind is inspect.Parameter.KEYWORD_ONLY and fd_param.default is False
-    for block in (False, True):
-        with _patched(config, MODAL_BLOCK_NETWORK=block):
-            want = _PRE_MEMBER_CODE_BLOCKED_SHA256 if block else _PRE_MEMBER_CODE_NET_SHA256
-            assert _sha(P.build_member_main_prompt(True, file_delivery=False)) == want
-            assert _sha(P.build_member_main_prompt(False, file_delivery=False)) == _PRE_MEMBER_SHA256
-            assert P.build_member_main_prompt(False, file_delivery=True) == P.build_member_main_prompt(False), (
-                "没有 CodeAgent 就没有这一节"
-            )
-            assert P.build_member_main_prompt(False, web_read=True, file_delivery=True) == P.build_member_main_prompt(
-                False, web_read=True
-            )
-            assert P.build_member_main_prompt(True, web_read=True, file_delivery=False) == P.build_member_main_prompt(
-                True, web_read=True
-            )
+    assert P.build_member_main_prompt(False, web_read=True) == P.CLOUD_MAIN_AGENT_PROMPT
     assert P.build_member_main_prompt(True, web_read=True, file_delivery=True) == P.CLOUD_MAIN_AGENT_PROMPT_CODE_FILES
 
     section = P._FILE_DELIVERY_SECTION
@@ -813,11 +625,6 @@ def test_c6_cloud_build():
     assert not (set(_tool_names(g["tools"])) | {n for s in subs for n in _tool_names(s["tools"])}) & FORBIDDEN_TOOLS
     assert isinstance(g["middleware"][0], ToolCallLimitMiddleware) and g["checkpointer"] is not None
     assert isinstance(g["backend"].routes["/skills/"], orchestrator.ReadOnlyFilesystemBackend)
-    # 同一个 desktop 图的 member 变体没有被动过：desktop 下仍传原常量对象本身
-    _agent, _experts, cap = _build_desktop_member_graph()
-    assert cap["system_prompt"] is prompts.MEMBER_MAIN_AGENT_PROMPT and _tool_names(
-        [t for s in cap["subagents"] if _name(s) == "KnowledgeAgent" for t in s["tools"]]
-    ) == ["rag", "web_search"]
 
     # ② Modal 可用（FakeModal）：多出云端 CodeAgent，构建物通过 vetted 断言
     #    文件成果交付开启（cloud 默认）时用 *_FILES 变体与 CLOUD_CODE_DESCRIPTION（PR 3 有意的改动）；开关关闭时仍是旧常量，见 C11
@@ -932,22 +739,7 @@ def test_c10_steering_middleware():
     assert kinds(member_g) == [ToolCallLimitMiddleware, vision, steering.SteeringMiddleware], kinds(member_g)
     assert kinds(sched_g) == [ToolCallLimitMiddleware] and sched_g["middleware"][0].run_limit == 6, kinds(sched_g)
 
-    # ④ desktop（STEERING_ENABLED 默认为真也一样）：member / owner 图是 [ToolCallLimit, VisionHydration]，scheduled 图只有 ToolCallLimit
-    assert config.STEERING_ENABLED is True and config.is_cloud_mode() is False
-    _agent, _experts, cap = _build_desktop_member_graph()
-    assert kinds(cap) == [ToolCallLimitMiddleware, vision] and cap["middleware"][0].run_limit == 12, kinds(cap)
-
-    async def fake_init():
-        return None
-
-    with _patched(mcp_service, initialize_mcp=fake_init, get_tools_by_server=lambda name: []):
-        cap = _capture_create(lambda: asyncio.run(orchestrator._build_owner_agent(MemorySaver())))
-        assert kinds(cap) == [ToolCallLimitMiddleware, vision] and cap["middleware"][0].run_limit == 12, kinds(cap)
-        with _scheduler_enabled():
-            cap = _capture_create(lambda: orchestrator._build_scheduled_agent(MemorySaver()))
-        assert kinds(cap) == [ToolCallLimitMiddleware] and cap["middleware"][0].run_limit == 6, kinds(cap)
-
-    # ⑤ SteeringMiddleware 只实现异步钩子（本项目只用 ainvoke），没有同步的 before_model
+    # ④ SteeringMiddleware 只实现异步钩子（本项目只用 ainvoke），没有同步的 before_model
     from langchain.agents.middleware import AgentMiddleware
 
     assert steering.SteeringMiddleware.abefore_model is not AgentMiddleware.abefore_model
@@ -988,9 +780,6 @@ def test_c10_steering_middleware():
     assert (
         kinds(sched_g) == [ToolCallLimitMiddleware] and sched_g["system_prompt"] is P.CLOUD_SCHEDULED_MAIN_AGENT_PROMPT
     )
-    with _patched(config, PROGRESS_ENABLED=True):  # desktop 的图不挂、提示词不动
-        _agent, _experts, cap = _build_desktop_member_graph()
-    assert kinds(cap) == [ToolCallLimitMiddleware, vision] and "【进度说明】" not in cap["system_prompt"], kinds(cap)
 
 
 def _build_desktop_member_graph():
@@ -1178,36 +967,20 @@ def test_c11_file_delivery_prompts_and_selection():
             )
 
     # _member_subagents：files 默认 False，只影响 CodeAgent 的描述
-    with _cloud(), _code_enabled():
+    with _code_enabled():
         build_obj = code_agent.build_member_code_agent_runnable(
             llm=models.worker_llm, system_prompt=code_agent.CLOUD_CODE_PROMPT
         )
         assert inspect.signature(orchestrator._member_subagents).parameters["files"].default is False
         assert (
-            next(s for s in orchestrator._member_subagents(build_obj, cloud=True) if "runnable" in s)["description"]
+            next(s for s in orchestrator._member_subagents(build_obj) if "runnable" in s)["description"]
             is code_agent.MEMBER_DESCRIPTION
         )
         assert (
-            next(s for s in orchestrator._member_subagents(build_obj, cloud=True, files=True) if "runnable" in s)[
-                "description"
-            ]
+            next(s for s in orchestrator._member_subagents(build_obj, files=True) if "runnable" in s)["description"]
             is code_agent.CLOUD_CODE_DESCRIPTION
         )
-        assert [_name(s) for s in orchestrator._member_subagents(None, cloud=True, files=True)] == MEMBER_ORDER
-
-    # desktop：开关再怎么开也不碰（file_delivery_active() 为假），传给 create_deep_agent 的仍是原常量对象本身
-    with _patched(config, CLOUD_FILE_DELIVERY_ENABLED=True):
-        _agent, _experts, cap = _build_desktop_member_graph()
-        assert (
-            cap["system_prompt"] is P.MEMBER_MAIN_AGENT_PROMPT
-            and cap["system_prompt"] is not P.CLOUD_MAIN_AGENT_PROMPT_CODE_FILES
-        )
-    with contextlib.redirect_stdout(quiet), _code_enabled(), _patched(config, CLOUD_FILE_DELIVERY_ENABLED=True):
-        _agent, _experts, cap = _build_desktop_member_graph()
-        assert cap["system_prompt"] is P.MEMBER_MAIN_AGENT_PROMPT_CODE, (
-            "desktop 的 member 图带 CodeAgent 时仍用 member 的原常量"
-        )
-        assert next(s for s in cap["subagents"] if "runnable" in s)["description"] is code_agent.MEMBER_DESCRIPTION
+        assert [_name(s) for s in orchestrator._member_subagents(None, files=True)] == MEMBER_ORDER
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1219,16 +992,14 @@ def test_c7_assertions_still_hold():
     """C7 cloud 图里注入 13 个宿主机工具名 / 非法专家名 / 预编译子专家都 RuntimeError；cloud 专用断言逐项拒绝。"""
     check, cloud_check = orchestrator._assert_member_graph_safe, orchestrator._assert_cloud_graph_safe
     sup = [knowledge_tools.get_current_time, *session_tools.TOOLS]
-    cloud_subs = lambda code=None: orchestrator._member_subagents(code, cloud=True)
+    cloud_subs = lambda code=None: orchestrator._member_subagents(code)
 
     with _cloud():
-        # 基线：cloud 的子专家通过两道断言，顺序仍是 Knowledge、Media、Map
         assert [_name(s) for s in cloud_subs()] == MEMBER_ORDER
         check(sup, cloud_subs())
         cloud_check(sup, cloud_subs())
         assert set(orchestrator._MEMBER_FORBIDDEN_TOOL_NAMES) == FORBIDDEN_TOOLS and len(FORBIDDEN_TOOLS) == 13
 
-        # 13 个宿主机相关工具名：注入主管 / 每个声明式子专家（含换成了 CLOUD_SPEC 的 KnowledgeAgent）
         for name in sorted(FORBIDDEN_TOOLS):
             bad = _dummy_tool(name)
             _expect_runtime_error(check, [*sup, bad], cloud_subs())
@@ -1236,7 +1007,6 @@ def test_c7_assertions_still_hold():
                 subs = cloud_subs()
                 subs[i]["tools"] = [*subs[i]["tools"], bad]
                 _expect_runtime_error(check, sup, subs)
-        # 非法专家名 / 预编译子专家（名字合法也不行）
         subs = cloud_subs()
         subs.append({"name": "BrowserAgent", "description": "x", "system_prompt": "x", "tools": []})
         _expect_runtime_error(check, sup, subs)
@@ -1248,10 +1018,6 @@ def test_c7_assertions_still_hold():
         subs.append({"name": "KnowledgeAgent", "description": "x", "runnable": object()})
         _expect_runtime_error(check, sup, subs)
 
-        # cloud 专用断言：KnowledgeAgent 工具恰为 [rag, web_search, read_webpage_content]
-        _expect_runtime_error(
-            cloud_check, sup, orchestrator._member_subagents()
-        )  # desktop 版的 KnowledgeAgent 没有读网页工具
         for mutate in (
             lambda tools: tools[:-1],
             lambda tools: [*tools, _dummy_tool("extra_tool")],
@@ -1262,19 +1028,16 @@ def test_c7_assertions_still_hold():
             subs[0]["tools"] = mutate(list(subs[0]["tools"]))
             _expect_runtime_error(cloud_check, sup, subs)
         subs = [s for s in cloud_subs() if _name(s) != "KnowledgeAgent"]
-        _expect_runtime_error(cloud_check, sup, subs)  # 没有 KnowledgeAgent
-        # 主管与其余专家不得持有 read_webpage_content
+        _expect_runtime_error(cloud_check, sup, subs)
         _expect_runtime_error(cloud_check, [*sup, read_webpage_content], cloud_subs())
         for i in (1, 2):
             subs = cloud_subs()
             subs[i]["tools"] = [*subs[i]["tools"], read_webpage_content]
             _expect_runtime_error(cloud_check, sup, subs)
-        # 它不在宿主机黑名单里（别加进去）：交给 member 断言时是放行的
         subs = cloud_subs()
         subs[1]["tools"] = [*subs[1]["tools"], read_webpage_content]
         check(sup, subs)
 
-        # 带 vetted CodeAgent：基线通过；它的工具集里混进 read_webpage_content 要拒绝
         with _code_enabled():
             build = code_agent.build_member_code_agent_runnable(
                 llm=models.worker_llm, system_prompt=code_agent.MEMBER_PROMPT
@@ -1284,23 +1047,24 @@ def test_c7_assertions_still_hold():
             cloud_check(sup, subs, vetted_code=build)
             tainted = dataclasses.replace(build, tool_names=build.tool_names | {"read_webpage_content"})
             _expect_runtime_error(cloud_check, sup, subs, tainted)
-            for name in sorted(FORBIDDEN_TOOLS):  # 带着 vetted_code 也照样拒绝
+            for name in sorted(FORBIDDEN_TOOLS):
                 _expect_runtime_error(check, [*sup, _dummy_tool(name)], cloud_subs(build), build)
 
-        # 端到端：断言失败时 member 图 / scheduled 图都不会走到 create_deep_agent
         reached = []
         real_subs = orchestrator._member_subagents
 
-        def poison_host_tool(code=None, *, cloud=False):
-            subs = real_subs(code, cloud=True)
+        def poison_host_tool(code=None, *, files=False):
+            subs = real_subs(code, files=files)
             subs[0]["tools"] = [*subs[0]["tools"], _dummy_tool("run_host_command")]
             return subs
 
-        def drop_web_tool(code=None, *, cloud=False):
-            return real_subs(code)  # 忘了换成 CLOUD_SPEC
+        def drop_web_tool(code=None, *, files=False):
+            subs = real_subs(code, files=files)
+            subs[0]["tools"] = subs[0]["tools"][:-1]
+            return subs
 
-        def leak_web_tool(code=None, *, cloud=False):
-            subs = real_subs(code, cloud=True)
+        def leak_web_tool(code=None, *, files=False):
+            subs = real_subs(code, files=files)
             subs[2]["tools"] = [*subs[2]["tools"], read_webpage_content]
             return subs
 
@@ -1310,8 +1074,8 @@ def test_c7_assertions_still_hold():
             ("读网页工具泄漏", leak_web_tool),
         ):
             with _patched(orchestrator, _member_subagents=stub, create_deep_agent=lambda *a, **k: reached.append(1)):
-                _expect_runtime_error(lambda: orchestrator._build_member_agent(MemorySaver(), cloud=True))
-                _expect_runtime_error(lambda: orchestrator._build_scheduled_agent(MemorySaver(), cloud=True))
+                _expect_runtime_error(lambda: orchestrator._build_member_agent(MemorySaver()))
+                _expect_runtime_error(lambda: orchestrator._build_scheduled_agent(MemorySaver()))
             assert not reached, f"{label}：断言失败后不应继续构建主图"
 
 
@@ -1400,31 +1164,6 @@ def test_c8_modal_gate():
                 assert ok is False and msg, (who, sid, path)
             assert len(e.fake.created) == before, "拒绝时不创建沙箱"
 
-        # ── desktop：owner 在两处仍被拒绝，不碰池 ──
-        n = len(e.fake.created)
-        assert config.is_cloud_mode() is False
-        with owner_context("s-own2"):
-            try:
-                routed._target()
-                raise AssertionError("desktop 下 owner 应被拒绝")
-            except SandboxUnavailable as ex:
-                assert "云端沙箱仅供成员使用" in str(ex), str(ex)
-            r = routed.execute("echo hi")
-            assert r.exit_code == 1 and "云端沙箱仅供成员使用" in r.output, r
-        ok, msg = modal_sandbox.upload_session_file("owner", "s9", "/work/uploads/a.txt", b"x")
-        assert ok is False and msg == "文件放入云端工作区失败，请稍后重新发送", (ok, msg)
-        assert len(e.fake.created) == n, "desktop 下 owner 被拒绝时不创建沙箱"
-        with member_context(UID, "s-m2"):  # member 不受影响
-            assert routed._target() == (UID, "s-m2")
-        ok, gen = modal_sandbox.upload_session_file(UID, "s-up", "/work/uploads/a.txt", b"x")
-        assert ok is True and gen
-
-        # 每次调用现读：同一个进程里来回切换，行为跟着变
-        with _cloud(), owner_context("s-flip"):
-            assert routed._target() == ("owner", "s-flip")
-        with owner_context("s-flip"):
-            _expect_unavailable(routed._target)
-
 
 def _expect_unavailable(fn):
     try:
@@ -1439,51 +1178,15 @@ def _expect_unavailable(fn):
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-def test_c9_lazy_browser_use():
-    """C9 import app.tools.knowledge_tools 不会把 browser_use 及其子模块带进进程；browser_service 顶层不再导入它。"""
-    assert importlib.util.find_spec("browser_use") is not None, "browser_use 没装：这条测试会变成空转"
-    code = (
-        "import sys\n"
-        "import app.tools.knowledge_tools as k\n"
-        "leaked = sorted(m for m in sys.modules if m == 'browser_use' or m.startswith('browser_use.'))\n"
-        "assert not leaked, f'browser_use 被提前导入: {leaked[:5]}'\n"
-        "assert 'app.infra.browser_service' in sys.modules, '读网页工具应当依赖 browser_service（否则这条测试是空转的）'\n"
-        "assert 'app.tools.browser_tools' not in sys.modules, 'knowledge_tools 不得导入 browser_tools'\n"
-        "import app.infra.browser_service as b\n"
-        "assert not hasattr(b, 'Agent') and not hasattr(b, 'Browser'), 'Agent / Browser 应当只在函数里惰性导入'\n"
-        "assert callable(k.fetch_generic_webpage_content) and k.CLOUD_TOOLS[-1].name == 'read_webpage_content'\n"
-        "print('ok')\n"
-    )
-    res = _probe({"DEPLOY_MODE": "desktop"}, code)
-    assert res.returncode == 0 and res.stdout.strip().splitlines()[-1] == "ok", (res.stdout[-300:], res.stderr[-800:])
-
-    # 静态再确认一遍：browser_service 顶层没有 browser_use 的导入，函数里有（行为没有被删掉）
-    tree = ast.parse((ROOT / "app" / "infra" / "browser_service.py").read_text(encoding="utf-8"))
-    is_bu = lambda n: (
-        (isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[0] == "browser_use")
-        or (isinstance(n, ast.Import) and any(a.name.split(".")[0] == "browser_use" for a in n.names))
-    )
-    assert not [n for n in tree.body if is_bu(n)], "browser_service 顶层不应导入 browser_use"
-    lazy = {
-        fn.name: [n for n in ast.walk(fn) if is_bu(n)]
-        for fn in tree.body
-        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    assert lazy["init_browser"] and lazy["run_browser_task"], (
-        "init_browser / run_browser_task 里应当惰性导入 Browser / Agent"
-    )
-
-
 SCENARIOS = [
     ("C1 DEPLOY_MODE 配置", test_c1_config),
-    ("C2 desktop 回归", test_c2_desktop_regression),
+    ("C2 云端常量与基线", test_c2_desktop_regression),
     ("C3 云端 KnowledgeAgent 与读网页工具", test_c3_cloud_knowledge_agent),
     ("C4 知识库元数据路径归一", test_c4_path_normalization),
     ("C5 云端提示词", test_c5_cloud_prompts),
     ("C6 云端构建", test_c6_cloud_build),
     ("C7 启动期断言仍然有效", test_c7_assertions_still_hold),
     ("C8 Modal 门控", test_c8_modal_gate),
-    ("C9 browser_use 惰性导入", test_c9_lazy_browser_use),
     ("C10 运行中插话的中间件装配", test_c10_steering_middleware),
     ("C11 文件交付的提示词与选择", test_c11_file_delivery_prompts_and_selection),
 ]

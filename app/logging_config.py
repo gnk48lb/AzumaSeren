@@ -1,6 +1,6 @@
 """日志装配（顶层模块，与 bootstrap 同级，不在分层表里，只由入口调用）
 
-入口在 bootstrap.apply() 之后调用 setup_logging(mode)：bot.py -> "server"，main.py -> "cli"，scripts/ 里的脚本 -> "script"。
+入口在 bootstrap.apply() 之后调用 setup_logging(mode)：bot.py -> "server"，scripts/ 里的脚本 -> "script"（"cli" 仅保留为旧参数值）。
 app/ 内部的业务模块只写 `logger = logging.getLogger(__name__)`，不 import 本模块（tests/smoke_architecture.py 的 B 会拦）。
 
 运行模式：

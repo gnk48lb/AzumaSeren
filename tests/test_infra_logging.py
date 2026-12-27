@@ -17,47 +17,25 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.infra import browser_service, checkpointer, mcp_service, milvus_client, modal_support, schedule_store
+from app.infra import checkpointer, milvus_client, modal_support, schedule_store
 
 INFRA = Path(__file__).resolve().parent.parent / "app" / "infra"
 FILES = (
-    "mcp_service.py",
     "browser_service.py",
     "checkpointer.py",
     "milvus_client.py",
     "schedule_store.py",
     "modal_box.py",
-    "sandbox.py",
     "modal_support.py",
 )
 LEAK_MARK = "do-not-log-this-detail"
 
 EXPECTED = [
-    ("mcp_service.py", "未在 config 或环境变量中找到", "warning", False),
-    ("mcp_service.py", "MCP 已初始化，跳过", "info", False),
-    ("mcp_service.py", "加载 MCP 配置文件", "info", False),
-    ("mcp_service.py", "个 MCP 服务：", "info", False),
-    ("mcp_service.py", "正在连接 MCP 服务器", "info", False),
-    ("mcp_service.py", "] 获取到 ", "info", False),
-    ("mcp_service.py", "工具拉取失败", "warning", False),
-    ("mcp_service.py", "MCP 工具初始化完成", "info", False),
-    ("mcp_service.py", "个)：", "info", False),
-    ("mcp_service.py", "正在关闭所有 MCP 服务", "info", False),
-    ("mcp_service.py", "所有 MCP 服务已安全关闭", "info", False),
-    ("browser_service.py", "正在启动可见模式浏览器", "info", False),
-    ("browser_service.py", "数据目录", "info", False),
-    ("browser_service.py", "浏览器进程启动成功", "info", False),
-    ("browser_service.py", "浏览器启动失败", "warning", False),
-    ("browser_service.py", "浏览器进程已关闭", "info", False),
-    ("browser_service.py", "关闭浏览器失败", "warning", True),
-    ("browser_service.py", "路径已全自动绝对化", "debug", False),
-    ("browser_service.py", "[BrowserAgent Error]", "exception", False),
     ("checkpointer.py", "checkpointer 关闭失败", "warning", True),
     ("checkpointer.py", "嵌套 checkpoint 清理失败", "warning", True),
     ("milvus_client.py", "关闭客户端异常", "warning", True),
     ("schedule_store.py", "变更监听器出错", "warning", False),
     ("modal_box.py", "[Modal Run #", "info", False),
-    ("sandbox.py", "[Sandbox Run #", "info", False),
     ("modal_support.py", "_redact(message)", "warning", False),
     ("modal_support.py", "json.dumps(record", "info", False),  # 审计日志自己的 logger（gnk48.modal_audit），原有，不动
 ]
@@ -165,13 +143,6 @@ def test_milvus_close_failure_is_a_warning_with_traceback(logs, monkeypatch):
     _warning_with_trace(logs.one("app.infra.milvus_client"), "[MilvusClient] ❌ 关闭客户端异常: boom")
 
 
-async def test_browser_close_failure_is_a_warning_with_traceback(logs, monkeypatch):
-    monkeypatch.setattr(browser_service, "_browser", SimpleNamespace(kill=_aboom))
-    await browser_service.close_browser()
-    assert browser_service._browser is None
-    _warning_with_trace(logs.one("app.infra.browser_service"), "[BrowserService] ❌ 关闭浏览器失败: boom")
-
-
 async def test_checkpointer_close_failure_is_a_warning_with_traceback(logs):
     await checkpointer.close_checkpointer(SimpleNamespace(conn=SimpleNamespace(close=_aboom)))
     _warning_with_trace(logs.one("app.infra.checkpointer"), "⚠️ 警告：checkpointer 关闭失败 (非致命): boom")
@@ -201,11 +172,3 @@ def test_listener_failure_keeps_type_name_only(logs):
         None,
         "[WARN] schedule_store: 变更监听器出错: RuntimeError",
     )
-
-
-def test_missing_mcp_placeholder_is_a_plain_warning(logs, monkeypatch):
-    monkeypatch.delenv("NO_SUCH_VAR_P6D", raising=False)
-    assert mcp_service._resolve_placeholder("x ${NO_SUCH_VAR_P6D} y") == "x ${NO_SUCH_VAR_P6D} y"
-    rec = logs.one("app.infra.mcp_service")
-    assert (rec.levelno, rec.exc_info) == (logging.WARNING, None)
-    assert "${NO_SUCH_VAR_P6D}" in rec.getMessage() and rec.getMessage().endswith("已保留原样。")

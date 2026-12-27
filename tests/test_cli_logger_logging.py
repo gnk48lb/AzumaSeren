@@ -79,7 +79,7 @@ class Logs:
 @pytest.fixture
 def start_logging(monkeypatch, tmp_path):
     """装真的 setup_logging(mode)（文件写到 tmp）；返回 start(mode, thinking=, debug=) -> Logs。结束时还原 root / 项目 logger / 钩子。
-    conftest 为了不让 import main.py 装真 handler，把 setup_logging 拦成了空操作，这里先摘掉哨兵（同 test_logging_config.log_dir）。"""
+    conftest 把 setup_logging 拦成了空操作，这里先摘掉哨兵（同 test_logging_config.log_dir）。"""
     root = logging.getLogger()
     saved_root = (root.level, list(root.handlers))
     saved = {}

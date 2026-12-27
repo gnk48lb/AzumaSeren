@@ -183,7 +183,7 @@ def test_a1_config_defaults():
         "MODAL_IDLE_TIMEOUT_SECONDS": 900,
         "EXTRA": [],
         "DENY": [],
-        "ACTIVE": False,
+        "ACTIVE": True,
         "CODE_BUDGET": 20,
     }, c
 
@@ -249,17 +249,14 @@ def test_a2_config_clamping_and_ext_sets():
 
 
 def test_a3_file_delivery_active_follows_mode_at_call_time():
-    """A3 file_delivery_active() = cloud 且开关为真；每次调用现读，不缓存。"""
+    """A3 file_delivery_active() 跟随 CLOUD_FILE_DELIVERY_ENABLED，每次调用现读，不缓存。"""
     assert _probe(mode="cloud")["ACTIVE"] is True
     assert _probe({"CLOUD_FILE_DELIVERY_ENABLED": "false"}, mode="cloud")["ACTIVE"] is False
-    assert _probe(mode="desktop")["ACTIVE"] is False
-    with patched(config, DEPLOY_MODE="desktop", CLOUD_FILE_DELIVERY_ENABLED=True):
-        assert config.file_delivery_active() is False
-    with patched(config, DEPLOY_MODE="cloud", CLOUD_FILE_DELIVERY_ENABLED=True):
+    with patched(config, CLOUD_FILE_DELIVERY_ENABLED=True):
         assert config.file_delivery_active() is True
         with patched(config, CLOUD_FILE_DELIVERY_ENABLED=False):
             assert config.file_delivery_active() is False
-    assert config.file_delivery_active() is False, "用完要还原"
+    assert config.file_delivery_active() is True, "用完要还原"
 
 
 # ══════════════════════════════════════════════════════════════════════════════

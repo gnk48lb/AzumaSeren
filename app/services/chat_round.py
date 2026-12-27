@@ -234,9 +234,8 @@ async def wake(session_id: str, *, turn_start: float | None = None, raw_id: str 
                     sem.release()
         except (Exception, asyncio.CancelledError) as e:
             reason, detail = _failure_reason(e, user_id)
-            if (not is_owner or config.is_cloud_mode()) and reason != "user_stop":
+            if reason != "user_stop":
                 # 超时 / 递归上限 / 异常 / 非 /stop 的取消：已经在云端沙箱里起了的命令不会因为 asyncio 任务被取消而停下（它跑在线程里）。
-                # desktop 下的 owner 没有云端沙箱（它的命令在本机），cloud 下 owner 与 member 一样要中断。
                 # user_stop 已由 _stop_current_turn 处理，不重复
                 try:
                     modal_sandbox.interrupt_session_nowait(user_id, session_id)

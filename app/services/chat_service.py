@@ -17,9 +17,8 @@ process_message 只负责“写入入站事件 + wake(session_id)”，wake 不�
   普通消息不回忙提示，而是写进事件日志后站在锁外等（_queue_followup）；在途那一轮在步骤边界（app/runtime/steering.py 的中间件）
   或发前复查（_recheck_followups）把它并入后，它拿到锁时发现 processed_seq 已经覆盖自己，返回 None；没被并入的自己接管。
   wake 在这种模式下只把游标推进到“已送入模型的最大 seq”；_stop_current_turn 在 cancel 之前丢弃还没并入的补充。详见 README 2.14。
-- cloud 形态（DEPLOY_MODE=cloud，config.is_cloud_mode() 在每次调用时现读，不缓存）：owner 与 member 走同一条云端沙箱路径，
-  上面“owner 路径上没有任何 Modal 调用”只对 desktop 成立。cloud 下 owner 的 /reset、/stop、失败回合与文件接收都和 member 一样走 Modal
-  （沙箱键是 ('owner', session_id)），不碰本机 Docker 沙箱、宿主机命令与浏览器，也没有宿主机 inbox。
+- cloud 形态：仓库仅保留 cloud 形态，owner 与 member 共用同一张主图与云端沙箱路径（沙箱键分别为 ('owner', session_id) 与 (user_id, session_id)），
+  不碰本机 Docker 沙箱、宿主机命令与浏览器，也没有宿主机 inbox。
   owner 的特殊待遇不变：管理类命令仅 owner、不占 member 的并发信号量、单文件上限更高。
 - /archive 与 /export 和 /new、/switch 一样在该用户的锁内执行；锁被占用时回忙提示（_busy_reply），不走 /reset 的“先强杀在途任务”分支，
   也不进 steering 的补充队列（它们是斜杠命令）。/archive 是软删除（sessions.archived_at），归档后该会话在聊天链路里完全不可见，
@@ -288,6 +287,8 @@ def _identity_consistent(identity: Any) -> bool:
 def _startup_notices() -> list[str]:
     """启动时需要提醒运营者的事项（纯函数，便于测试）。"""
     notices: list[str] = []
+    if config.RAW_DEPLOY_MODE and config.RAW_DEPLOY_MODE != "cloud":
+        notices.append(f"⚠️ DEPLOY_MODE={config.RAW_DEPLOY_MODE!r} 已废弃且不再生效，当前仓库仅支持 cloud 形态。")
     if not config.OWNER_USER_IDS:
         notices.append(
             "⚠️⚠️ 未配置 OWNER_USER_IDS：此时 QQ 上没有 owner，所有 QQ 用户都是 member（没有文件 / 命令 / 桌面 / 浏览器能力；代码只能在云端沙箱里跑）。\n"
@@ -324,13 +325,6 @@ async def init_service() -> None:
             chat_state._agents["scheduled"] = scheduled
         await recover_orphans()
         info = store.get_session(sid, user_id=OWNER_USER_ID)
-        if config.QQ_FILE_ENABLED and not config.is_cloud_mode():  # cloud 没有宿主机 inbox
-            try:
-                removed = await asyncio.to_thread(file_staging.cleanup_expired_inbox)
-                if removed > 0:
-                    logger.info(f"🧹 [chat_service] 清理过期 inbox 目录 {removed} 个")
-            except Exception as e:
-                logger.warning(f"⚠️ 警告：清理过期 inbox 失败 (非致命): {type(e).__name__}")
         try:
             await asyncio.to_thread(trace_recorder.prune_traces)
         except Exception as e:
@@ -342,20 +336,14 @@ async def init_service() -> None:
         await checkpointer.close_checkpointer(saver)
         session_store.close_store()
         raise
-    cloud = config.is_cloud_mode()
-    if cloud:
-        # cloud 下 owner 与 member 是同一张图（同一个专家元组）：只打印一行；多一行部署形态，方便运营者确认自己连的是哪台机器
-        logger.info("🌐 [chat_service] 部署形态: cloud")
-        logger.info(f"🧩 [chat_service] cloud 主图专家（owner 与 member 共用）: {', '.join(built.member_experts)}")
-    else:
-        logger.info(f"🧩 [chat_service] owner 图专家: {', '.join(built.owner_experts)}")
-        logger.info(f"🧩 [chat_service] member 图专家: {', '.join(built.member_experts)}")
+    logger.info("🌐 [chat_service] 部署形态: cloud")
+    logger.info(f"🧩 [chat_service] cloud 主图专家（owner 与 member 共用）: {', '.join(built.member_experts)}")
     logger.info(
         f"⏰ [chat_service] 定时任务：{'已启用' if chat_state._agents.get('scheduled') is not None else '未启用'}"
     )
-    # 以真正编译出来的结果为准，不要自己再算一遍门控（cloud 下它同时代表 owner 的可用性）
+    # 以真正编译出来的结果为准，不要自己再算一遍门控
     chat_state._member_code_enabled = "CodeAgent" in built.member_experts
-    code_label = "云端 CodeAgent（owner 与 member 共用）" if cloud else "member 云端 CodeAgent"
+    code_label = "云端 CodeAgent（owner 与 member 共用）"
     if chat_state._member_code_enabled:
         logger.info(f"☁️ [chat_service] {code_label}：已启用（Modal）")
     else:
@@ -386,24 +374,11 @@ async def shutdown_service() -> None:
         await asyncio.to_thread(modal_sandbox.shutdown_pool)
     except Exception as e:
         logger.warning(f"⚠️ 警告：云端沙箱销毁失败 (非致命): {e}", exc_info=True)
-    cloud = config.is_cloud_mode()  # cloud 从不启动本机浏览器与本机 Docker 沙箱：下面两处只在 desktop 下 import 与调用
-    from app.infra import mcp_service, milvus_client
+    from app.infra import milvus_client
     from app.tools import amap
 
-    await mcp_service.shutdown_mcp()  # 幂等：cloud 里没初始化过也无害
-    if not cloud:
-        from app.infra import browser_service
-
-        await browser_service.close_browser()
     milvus_client.close_client()
     await amap.aclose()
-    if not cloud:
-        try:
-            from app.infra import sandbox
-
-            await asyncio.to_thread(sandbox.shutdown_sandbox)
-        except Exception as e:
-            logger.warning(f"⚠️ 警告：沙箱销毁失败 (非致命): {e}", exc_info=True)
     chat_state._agents = {}
     chat_state._initialized = False
     _reset_runtime_state()
@@ -456,24 +431,11 @@ async def _cmd_reset(turn_start: float, identity: Identity) -> ChatReply:
     store.clear_turn_state(sid)
     store.emit_event(sid, "session_reset", {})
     store.mark_processed(sid)
-    if identity.is_owner and not config.is_cloud_mode():
-        # 本机 Docker 沙箱是进程级全局、只属于 desktop 下的 owner：member 的 /reset 绝不能去重置它；cloud 里根本没有它
-        try:
-            from app.infra import sandbox
-
-            await asyncio.to_thread(sandbox.reset_sandbox)
-        except Exception as e:
-            logger.warning(f"⚠️ 警告：沙箱重置失败 (非致命): {e}", exc_info=True)
-        try:
-            await asyncio.to_thread(file_staging.clear_session_inbox, sid)  # 该会话上传的文件一并清掉
-        except Exception as e:
-            logger.warning(f"⚠️ 警告：清理会话 inbox 失败 (非致命): {type(e).__name__}")
-    else:
-        # 云端沙箱按 (用户, 会话) 隔离（member，以及 cloud 下的 owner）：只终止当前会话的那一个（/new、/switch 不动它）
-        try:
-            await asyncio.to_thread(modal_sandbox.reset_session, uid, sid)
-        except Exception as e:
-            logger.warning(f"⚠️ 警告：云端沙箱重置失败 (非致命): {e}", exc_info=True)
+    # 云端沙箱按 (用户, 会话) 隔离（owner 与 member 一致）：只终止当前会话的那一个（/new、/switch 不动它）
+    try:
+        await asyncio.to_thread(modal_sandbox.reset_session, uid, sid)
+    except Exception as e:
+        logger.warning(f"⚠️ 警告：云端沙箱重置失败 (非致命): {e}", exc_info=True)
     return _command_reply("对话上下文已清空，会话记录仍保留。已开始新的对话。", turn_start)
 
 
@@ -532,30 +494,11 @@ async def _cmd_block(arg: str, turn_start: float, *, blocked: bool) -> ChatReply
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-def _kill_side_effects() -> int:
-    """终止这一轮已在宿主机 / 沙箱里起的进程（阻塞调用，放线程里跑）。返回被终止的宿主机命令数。
-
-    两个终止原语都是进程级全局的，调用方必须保证只有 desktop 下 owner 的 /stop 才走到这里（cloud 里没有宿主机命令与本机 Docker 沙箱）。
-    """
-    from app.infra import host_shell, sandbox
-
-    killed = 0
-    try:
-        killed = int(host_shell.kill_all_running())
-    except Exception as e:
-        logger.warning(f"⚠️ [/stop] 终止宿主机命令失败 (非致命): {e}", exc_info=True)
-    try:
-        sandbox.interrupt_sandbox()
-    except Exception as e:
-        logger.warning(f"⚠️ [/stop] 中断沙箱失败 (非致命): {e}", exc_info=True)
-    return killed
-
-
 async def _stop_current_turn(user_id: str) -> tuple[str, int]:
-    """中止该用户当前正在运行的一轮（/stop、/reset、/block、关闭服务共用）。返回 (状态, 被终止的宿主机命令数)。
+    """中止该用户当前正在运行的一轮（/stop、/reset、/block、关闭服务共用）。返回 (状态, 0)。
 
     状态：idle（没有在跑的轮）/ stopped（已收尾）/ timeout（已发出中止，但 AGENT_STOP_WAIT_SECONDS 内没收尾）。
-    只取消 user_id 自己的那一轮，绝不碰别人的。顺序是先 cancel 再杀进程：反过来的话，被杀进程的“失败结果”会让图再往前走一步。
+    只取消 user_id 自己的那一轮，绝不碰别人的。顺序是先 cancel 再中断沙箱：反过来的话，被中断的“失败结果”会让图再往前走一步。
     """
     handle = _current_turns.get(user_id)
     if handle is None or handle.task.done():
@@ -569,23 +512,15 @@ async def _stop_current_turn(user_id: str) -> tuple[str, int]:
         # 标记放在中止完成之后的话，补充拿到锁时看不到它，会在 /stop 之后又开一轮
         _abandon_queued_followups(handle)
         handle.task.cancel()
-    killed = 0
-    if handle.source == "scheduled":
-        pass  # 无人值守的图里没有宿主机命令、本机沙箱和云端沙箱：不调用任何终止原语（member 的 /stop 也绝不触发它们）
-    elif user_id == OWNER_USER_ID and not config.is_cloud_mode():
-        # 宿主机命令与 Docker 沙箱只有 desktop 下的 owner 能用，而这两个终止原语是进程级全局的：member 的 /stop 绝不能触发它们，
-        # 否则会杀掉 owner 正在跑的命令。
-        killed = await asyncio.to_thread(_kill_side_effects)
-    else:
-        # member，以及 cloud 下的 owner：只中断它自己这个会话的云端命令（起守护线程，立即返回）；绝不走到 _kill_side_effects，
-        # 否则会杀掉 desktop 下 owner 正在跑的命令（cloud 里它根本不存在）
+    if handle.source != "scheduled":
+        # 只中断该用户当前会话的云端命令（起守护线程，立即返回）
         try:
             modal_sandbox.interrupt_session_nowait(user_id, handle.session_id)
         except Exception as e:
             logger.warning(f"⚠️ [/stop] 中断云端沙箱失败 (非致命): {e}", exc_info=True)
     # 不用 wait_for：它超时会再取消一次
     await asyncio.wait({handle.task}, timeout=config.AGENT_STOP_WAIT_SECONDS)
-    return ("stopped" if handle.task.done() else "timeout"), killed
+    return ("stopped" if handle.task.done() else "timeout"), 0
 
 
 async def _stop_all_turns() -> None:

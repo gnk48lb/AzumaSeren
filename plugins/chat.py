@@ -440,12 +440,7 @@ async def handle_chat(matcher: Matcher, event: MessageEvent, bot: QQBot | None =
             if reply is None:
                 return
 
-            if (
-                config.WEB_ENABLED
-                and config.is_cloud_mode()
-                and getattr(reply, "persisted", False)
-                and (reply.images or reply.files)
-            ):
+            if config.WEB_ENABLED and getattr(reply, "persisted", False) and (reply.images or reply.files):
                 try:
                     from app.services import web_chat
 

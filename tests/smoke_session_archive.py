@@ -44,7 +44,7 @@ for _k in (
 # 云端场景由 _Svc 临时 monkeypatch config.DEPLOY_MODE；Modal 与 Docker 沙箱的入口都换成记账的替身。
 os.environ["MODAL_DISABLED"] = "true"
 os.environ["SCHEDULER_ENABLED"] = "false"
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage  # noqa: E402
 from langgraph.graph import END, START, StateGraph  # noqa: E402
@@ -83,7 +83,6 @@ _stub(app.services, "startup", run_global_database_init=lambda: None)
 
 from app import config  # noqa: E402
 from app.infra import checkpointer, modal_sandbox, session_store  # noqa: E402
-from app.infra import sandbox as docker_sandbox  # noqa: E402
 from app.infra.session_store import SessionEvent, SessionInfo, SessionStore  # noqa: E402
 from app.runtime import hitl  # noqa: E402
 from app.services import chat_service as cs  # noqa: E402
@@ -854,11 +853,9 @@ class _Svc:
         session_store.set_store(self.store)
         self.agent = _build_agent(self.saver, self.model_calls)
         self._patches: list = []
-        overrides = {"DEPLOY_MODE": "cloud" if self.cloud else "desktop", **self.cfg}
+        overrides = {"DEPLOY_MODE": "cloud", **self.cfg}
         for k, v in overrides.items():
             self._patch(config, k, v)
-        self._patch(docker_sandbox, "reset_sandbox", lambda: self.log.append(("docker.reset_sandbox",)))
-        self._patch(file_staging, "clear_session_inbox", self._clear_inbox)
         self._patch(modal_sandbox, "reset_session", self._modal_reset)
         self._patch(
             modal_sandbox, "interrupt_session_nowait", lambda uid, sid: self.log.append(("modal.interrupt", uid, sid))
@@ -1056,26 +1053,6 @@ async def test_c4_usage_for_extra_arguments():
         assert len(await v.messages(s)) == 2
 
 
-async def test_c5a_cleanup_desktop_owner():
-    """desktop 下的 owner：只清该会话的宿主机 inbox，不重置 Docker 沙箱，不调 Modal。"""
-    async with _Svc() as v:
-        await _say(ID, "旧话题")
-        s1 = _sid("owner")
-        await _say(ID, "/new 新会话")
-        s2 = _sid("owner")
-        await _say(ID, "新话题")
-        loop_thread = threading.get_ident()
-        await _say(ID, f"/archive {s1[:8]}")
-        inbox = v.calls("inbox.clear")
-        assert len(inbox) == 1 and inbox[0][1] == s1 and inbox[0][2] != loop_thread and inbox[0][3] is True, inbox
-        assert v.calls("docker.reset_sandbox") == [] and v.calls("modal.reset_session") == []
-        assert [e[1:] for e in v.calls("checkpoint.delete")] == [(s1, True)]
-        # 再归档活动会话：同样只清它自己的 inbox
-        await _say(ID, "/archive")
-        assert [e[1] for e in v.calls("inbox.clear")] == [s1, s2]
-        assert v.calls("docker.reset_sandbox") == [] and v.calls("modal.reset_session") == []
-
-
 async def test_c5b_cleanup_member():
     """member：只终止该 (用户, 会话) 的云端沙箱（恰好一次、不在事件循环线程里），不碰 Docker 与 inbox。"""
     async with _Svc() as v:
@@ -1117,7 +1094,7 @@ async def test_c5d_cleanup_failures_are_non_fatal():
         s1 = _sid("owner")
         await _say(ID, "/new 二")
         s2 = _sid("owner")
-        v.fail.update(checkpoint=True, inbox=True)
+        v.fail.update(checkpoint=True)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             r = await _say(ID, f"/archive {s1[:8]}")
@@ -1125,9 +1102,9 @@ async def test_c5d_cleanup_failures_are_non_fatal():
         assert r.text == f"已归档会话 {s1[:8]}「话题一」（1轮）。当前仍在会话 {s2[:8]}「二」里。" + PERMANENT_NOTE, (
             r.text
         )
-        assert "⚠️ 警告：清理会话 checkpoint 失败 (非致命)" in out and "⚠️ 警告：清理会话 inbox 失败 (非致命)" in out, out
+        assert "⚠️ 警告：清理会话 checkpoint 失败 (非致命)" in out, out
         assert v.store.get_session(s1, include_archived=True).is_archived
-        assert len(v.calls("checkpoint.delete")) == 1 and len(v.calls("inbox.clear")) == 1, "一步失败不影响后一步"
+        assert len(v.calls("checkpoint.delete")) == 1
     async with _Svc() as v:
         await _say(MEMBER, "话题一")
         s1 = _sid(MEMBER.user_id)
@@ -1843,65 +1820,8 @@ def test_d6_adapter_contract():
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# E CLI 落盘
+# E 运维脚本
 # ══════════════════════════════════════════════════════════════════════════════
-
-
-def test_e1_cli_save_files_stays_in_outbox():
-    """CLI 的 save_files 把文件写进 OUTBOX_DEBUG_DIR 并打印路径；文件名含 ../ 或盘符也只落在这个目录里。"""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("cli_main_archive_under_test", ROOT / "main.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    tmp = tempfile.mkdtemp(prefix="arch_cli_")
-    old = config.OUTBOX_DEBUG_DIR
-    try:
-        outbox = os.path.join(tmp, "outbox")
-        config.OUTBOX_DEBUG_DIR = outbox
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            mod.save_files([])
-        assert not os.path.exists(outbox), "没有文件时不创建目录"
-        files = [
-            cs.OutgoingFile("会话_abcd1234_标题.md", "正常内容\n".encode()),
-            cs.OutgoingFile("../../escape.md", b"x"),
-            cs.OutgoingFile("..\\..\\escape2.md", b"y"),
-            cs.OutgoingFile("C:\\Windows\\win.md", b"z"),
-            cs.OutgoingFile("..", b"dots"),
-            cs.OutgoingFile("", b"empty"),
-        ]
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            mod.save_files(files)
-        out = buf.getvalue()
-        assert sorted(os.listdir(tmp)) == ["outbox"], f"没有任何文件逃出 OUTBOX_DEBUG_DIR：{os.listdir(tmp)}"
-        written = sorted(os.listdir(outbox))
-        assert (
-            "会话_abcd1234_标题.md" in written
-            and "escape.md" in written
-            and "escape2.md" in written
-            and "win.md" in written
-        ), written
-        assert "file" in written and len(written) == 5, (
-            written
-        )  # ".." 与空名都被清洗成 file（后写的覆盖先写的），其余各自一个文件
-        assert all(os.sep not in n and n not in ("", ".", "..") for n in written), written
-        with open(os.path.join(outbox, "会话_abcd1234_标题.md"), "rb") as fh:
-            assert fh.read() == "正常内容\n".encode()
-        assert out.count("[文件已保存]") == 6 and "[文件保存失败]" not in out and outbox in out and "字节" in out, out
-        # _print_reply：有 files 时打印“收到 N 个文件”并落盘；没有时不打印
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            mod._print_reply(cs.ChatReply("已导出", [], files=[files[0]]))
-        assert "收到 1 个文件" in buf.getvalue() and "[文件已保存]" in buf.getvalue()
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            mod._print_reply(cs.ChatReply("普通", []))
-        assert "收到" not in buf.getvalue() and "[文件已保存]" not in buf.getvalue()
-    finally:
-        config.OUTBOX_DEBUG_DIR = old
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _load_manage_sessions():
@@ -2048,7 +1968,6 @@ SCENARIOS = [
     ("C2 /archive 唯一会话：自动新建默认会话", _run(test_c2_archive_only_session_creates_default)),
     ("C3 /archive 非活动会话（序号 / 完整 id）与 member 措辞", _run(test_c3_archive_inactive_member_wording)),
     ("C4 多余参数回用法提示", _run(test_c4_usage_for_extra_arguments)),
-    ("C5a 清理钩子：desktop owner 只清 inbox", _run(test_c5a_cleanup_desktop_owner)),
     ("C5b 清理钩子：member 只终止云端沙箱", _run(test_c5b_cleanup_member)),
     ("C5c 清理钩子：cloud 下的 owner 同 member", _run(test_c5c_cleanup_cloud_owner)),
     ("C5d 清理钩子：失败不改变归档结果", _run(test_c5d_cleanup_failures_are_non_fatal)),
@@ -2068,7 +1987,6 @@ SCENARIOS = [
     ("D4 插件：取不到 bot 视为上传失败", test_d4_no_bot_counts_as_upload_failure),
     ("D5 插件：无文件时行为不变", test_d5_no_files_path_unchanged),
     ("D6 适配器契约（_request / _reply_seq / get_api_base）", test_d6_adapter_contract),
-    ("E1 CLI save_files 只落在 OUTBOX_DEBUG_DIR", test_e1_cli_save_files_stays_in_outbox),
     ("E2 manage_sessions：list / show / unarchive / delete", test_e2_manage_sessions_script),
 ]
 

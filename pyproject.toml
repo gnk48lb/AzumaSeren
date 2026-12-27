@@ -5,8 +5,6 @@ description = "基于 DeepAgents 与 LangGraph 的多智能体 QQ 机器人与�
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "browser-use>=0.12.6",
-    "docker>=7.0.0",
     "httpx>=0.28.1",
     "huggingface-hub>=0.20.0",
     "deepagents>=0.7,<0.8",
@@ -17,7 +15,6 @@ dependencies = [
     "langchain-core>=1.6.1",
     "langchain-google-genai>=4.3.7",
     "langchain-huggingface>=0.1.0",
-    "langchain-mcp-adapters>=0.1.0",
     "langchain-text-splitters>=0.3.0",
     "langgraph>=0.2.35",
     "langgraph-prebuilt>=0.1.0",
@@ -26,17 +23,14 @@ dependencies = [
     "nonebot-adapter-qq>=1.6.7",
     "nonebot2[fastapi]>=2.5.0",
     "pillow>=10.0.0",
-    "playwright>=1.59.0",
     "pymilvus[milvus_lite,model]>=2.4.0",
     "milvus-lite>=2.4.0",
     "pymilvus-model>=0.3.0",
     "pymupdf>=1.23.0",
     "pymysql>=1.1.0",
     "python-dotenv>=1.0.0",
+    "python-multipart",
     "scipy>=1.10.0",
-    "pyautogui>=0.9.54",
-    "pyperclip>=1.11.0",
-    "mcp>=1.26.0",
     "fastapi>=0.136.1",
     "uvicorn[standard]>=0.46.0",
     "requests>=2.32.5",
@@ -64,7 +58,7 @@ build-backend = "hatchling.build"
 packages = ["app"]
 
 [dependency-groups]
-test = ["pytest", "pytest-asyncio", "pytest-xdist", "pytest-cov", "pytest-timeout"]
+test = ["pytest", "pytest-asyncio", "pytest-xdist", "pytest-cov", "pytest-timeout", "python-docx", "pypdf"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -107,15 +101,13 @@ ignore = [
 "tests/**" = ["B007", "B011", "B018", "B023", "B904", "B905", "ASYNC110", "ASYNC240", "T201"]
 # 沙箱镜像里的脚本，CI 不扫 deploy/，留给后续波次；deploy/sandbox/delivery/ 的 stdout 是单行 JSON 协议
 "deploy/**" = ["B904", "T201"]
-# print 是用户可见输出、不是日志：CLI 界面、运维脚本、MCP 服务（stdout 是协议通道）
-"main.py" = ["T201"]
+# print 是用户可见输出、不是日志：运维脚本
 "scripts/**" = ["T201"]
-"mcp_servers/**" = ["T201"]
 # 三引号提示词里的行尾空格是内容的一部分，不能改
 "app/knowledge/query_transform.py" = ["W291"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["app", "plugins", "mcp_servers"]
+known-first-party = ["app", "plugins"]
 
 [tool.ruff.format]
 # 只格式化 .py：ruff 0.17 默认也会格式化 Markdown 里的 python 代码块（README、skills/*/SKILL.md 是给人/模型读的文案，不归格式化器管）
@@ -130,7 +122,6 @@ python_version = "3.12"                  # 与 requires-python 下限、ruff tar
 platform = "linux"                       # CI 是 Linux；Windows 本机也按 Linux 口径查，两边结果一致
 files = [
     "bot.py",
-    "main.py",
     "app/__init__.py",
     "app/bootstrap.py",
     "app/config.py",
@@ -150,15 +141,12 @@ disable_error_code = ["annotation-unchecked"]  # 只是"未注解函数体不检
 [[tool.mypy.overrides]]
 # 没有内联类型、本仓库也没装 stubs 的第三方库：按 Any 处理（不为它们加 types-* 依赖，不改 uv.lock）
 module = [
-    "docker.*",
     "fitz.*",
     "milvus_lite.*",
     "pptx.*",
-    "pyautogui.*",
     "pymilvus.*",
     "pymupdf4llm.*",
     "pymysql.*",
-    "pyperclip.*",
     "requests.*",
     "weasyprint.*",
     "yaml.*",

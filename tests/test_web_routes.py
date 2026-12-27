@@ -480,29 +480,7 @@ async def test_plugin_mount_guard_and_lifecycle(tmp_path, monkeypatch):
     await hooks["startup"]()  # type: ignore[operator]
     assert not web_db.exists()
 
-    # 2. WEB_ENABLED=True + desktop：不挂载、记 ERROR、不崩溃
-    records: list[logging.LogRecord] = []
-
-    class _H(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            records.append(record)
-
-    lg = logging.getLogger("plugins.web")
-    h = _H()
-    lg.addHandler(h)
-    try:
-        monkeypatch.setattr(config, "DEPLOY_MODE", "desktop")
-        monkeypatch.setattr(config, "WEB_ENABLED", True)
-        app_desk = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-        _mod2, hooks2 = _load_web_plugin(app_desk)
-        assert app_desk.routes == []
-        await hooks2["startup"]()  # type: ignore[operator]
-        assert not web_db.exists()
-        assert any(r.levelno >= logging.ERROR for r in records)
-    finally:
-        lg.removeHandler(h)
-
-    # 3. WEB_ENABLED=True + cloud：挂载成功、幂等、无文档端点、启停正常
+    # 2. WEB_ENABLED=True + cloud：挂载成功、幂等、无文档端点、启停正常
     monkeypatch.setattr(config, "DEPLOY_MODE", "cloud")
     monkeypatch.setattr(config, "WEB_ENABLED", True)
     app_on = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)

@@ -22,7 +22,7 @@ for _k in (
     os.environ[_k] = "dummy"
 os.environ["MODAL_DISABLED"] = "true"
 os.environ["SCHEDULER_ENABLED"] = "false"
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 # 阶段性进度汇报默认开（cloud 下才生效）。旧的 cloud 图装配 / 提示词断言（smoke_cloud_mode 等）的基线是“没有进度”，这里钉成关；
 # 进度本身由 test_progress_*.py 用 monkeypatch.setattr(config, "PROGRESS_ENABLED", True) 打开
 os.environ["PROGRESS_ENABLED"] = "false"
@@ -34,7 +34,6 @@ _TEST_RUNTIME_DIR = tempfile.mkdtemp(prefix="gnk48-test-")
 atexit.register(shutil.rmtree, _TEST_RUNTIME_DIR, ignore_errors=True)
 _TEST_STORAGE_DIR = os.path.join(_TEST_RUNTIME_DIR, "storage")
 os.environ["STORAGE_DIR"] = _TEST_STORAGE_DIR
-os.environ["WORKSPACE_DIR"] = os.path.join(_TEST_RUNTIME_DIR, "workspace")
 os.environ["LLM_METRICS_PATH"] = os.path.join(_TEST_STORAGE_DIR, "llm_metrics.jsonl")
 os.environ["MODAL_AUDIT_LOG"] = os.path.join(_TEST_STORAGE_DIR, "modal_audit.log")
 # 应用日志目录同理：就算哪个测试装了文件 handler，也只写进临时目录，不会弄脏仓库里的 logs/
@@ -48,7 +47,7 @@ for _k, _fname in {
     "MILVUS_DB_PATH": "milvus.db",
 }.items():  # 双保险：这几个现在没有测试写，但以后新增写入也不会落到真实 storage/
     os.environ[_k] = os.path.join(_TEST_STORAGE_DIR, _fname)
-for _role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "KNOWLEDGE_LLM", "INGESTION_VLM", "BROWSER_VLM", "DESKTOP_VLM"):
+for _role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "KNOWLEDGE_LLM", "INGESTION_VLM"):
     os.environ[f"{_role}_PROVIDER"] = "magpie"
     os.environ.pop(f"{_role}_MODEL", None)
 
@@ -94,7 +93,7 @@ async def _legacy_teardown(request):
 
 
 # 旧 main() 用 `with owner_context(): fn()` 包住每个场景
-_OWNER_CONTEXT_MODULES = {"smoke_file_agent", "smoke_budget"}
+_OWNER_CONTEXT_MODULES = {"smoke_budget"}
 
 
 @pytest.fixture(autouse=True)
@@ -114,12 +113,11 @@ def _legacy_build_prelude(request):
     模块结束时必须还原，否则后面的 smoke_cloud_mode 会拿到被替换的 create_deep_agent。"""
     if request.module.__name__ == "smoke_orchestrator":
         from app.agents import orchestrator
-        from app.infra import mcp_service
 
-        saved = (orchestrator.create_deep_agent, mcp_service.initialize_mcp, mcp_service.get_tools_by_server)
+        saved = orchestrator.create_deep_agent
         request.module._build()
         yield
-        orchestrator.create_deep_agent, mcp_service.initialize_mcp, mcp_service.get_tools_by_server = saved
+        orchestrator.create_deep_agent = saved
     else:
         yield
 

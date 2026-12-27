@@ -9,7 +9,6 @@ from app.infra import modal_sandbox, session_store
 from app.runtime import hitl, image_stash
 from app.services import (
     chat_state,
-    file_staging,
     session_log,
     web_auth,
 )
@@ -184,16 +183,10 @@ async def _cleanup_session_resources(sid: str, identity: Identity) -> None:
             await chat_state._checkpointer.adelete_thread(sid)
         except Exception as e:
             logger.warning(f"⚠️ 警告：清理会话 checkpoint 失败 (非致命): {type(e).__name__}")
-    if identity.is_owner and not config.is_cloud_mode():
-        try:
-            await asyncio.to_thread(file_staging.clear_session_inbox, sid)
-        except Exception as e:
-            logger.warning(f"⚠️ 警告：清理会话 inbox 失败 (非致命): {type(e).__name__}")
-    else:
-        try:
-            await asyncio.to_thread(modal_sandbox.reset_session, uid, sid)
-        except Exception as e:
-            logger.warning(f"⚠️ 警告：云端沙箱重置失败 (非致命): {e}", exc_info=True)
+    try:
+        await asyncio.to_thread(modal_sandbox.reset_session, uid, sid)
+    except Exception as e:
+        logger.warning(f"⚠️ 警告：云端沙箱重置失败 (非致命): {e}", exc_info=True)
 
 
 async def _cmd_archive(arg: str, turn_start: float, identity: Identity) -> ChatReply:
@@ -284,25 +277,15 @@ async def _cmd_export(arg: str, turn_start: float, identity: Identity) -> ChatRe
 
 
 def _cmd_whoami(turn_start: float, identity: Identity) -> ChatReply:
-    """所有人可用的纯文本自查：平台 ID（拿去写 OWNER_USER_IDS）、内部 ID、身份、CodeAgent 后端。
-    cloud 下后端对所有人都是云端沙箱（或未启用），并多一行部署形态；desktop 的输出不变。"""
-    cloud = config.is_cloud_mode()
-    if cloud:
-        backend = "云端沙箱（Modal）" if chat_state._member_code_enabled else "未启用"
-    else:
-        backend = (
-            "本机 Docker"
-            if identity.is_owner
-            else ("云端沙箱（Modal）" if chat_state._member_code_enabled else "未启用")
-        )
+    """所有人可用的纯文本自查：平台 ID（拿去写 OWNER_USER_IDS）、内部 ID、身份、CodeAgent 后端。"""
+    backend = "云端沙箱（Modal）" if chat_state._member_code_enabled else "未启用"
     msg = (
         f"平台 ID：{identity.raw_id}\n"
         f"内部 ID：{identity.user_id}\n"
         f"身份：{'管理员' if identity.is_owner else '成员'}\n"
-        f"CodeAgent 后端：{backend}"
+        f"CodeAgent 后端：{backend}\n"
+        f"部署形态：cloud"
     )
-    if cloud:
-        msg += "\n部署形态：cloud"
     return _command_reply(msg, turn_start)
 
 
@@ -310,7 +293,7 @@ def _cmd_web(arg: str, turn_start: float, identity: Identity) -> ChatReply:
     """/web 获取一次性网页登录码，/web off 撤销当前身份的全部网页登录会话。"""
     if web_auth.is_cli_raw_id(identity.raw_id):
         return _command_reply("命令行里不需要网页登录。", turn_start)
-    if not config.WEB_ENABLED or not config.is_cloud_mode():
+    if not config.WEB_ENABLED:
         return _command_reply("网页入口未开启。", turn_start)
     sub = arg.strip().lower()
     if sub == "off":

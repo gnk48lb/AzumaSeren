@@ -37,7 +37,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 # 本机 .env 里可能是 DEPLOY_MODE=cloud / 真实的 Modal 令牌 / 定时任务开关：load_dotenv 不覆盖已有的环境变量，所以下面几行能压过它。
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 os.environ["MODAL_DISABLED"] = "true"
 os.environ["SCHEDULER_ENABLED"] = "false"
 
@@ -90,7 +90,7 @@ _stub(app.memory, "extractor", extract_and_store_memory=_fake_extract_memory)
 _stub(app.services, "startup", run_global_database_init=lambda: None)
 
 from app import config  # noqa: E402
-from app.infra import checkpointer, modal_sandbox, sandbox, session_store  # noqa: E402
+from app.infra import checkpointer, modal_sandbox, session_store  # noqa: E402
 from app.infra.session_store import SessionStore  # noqa: E402
 from app.runtime import image_stash as stash  # noqa: E402
 from app.services import chat_service as cs  # noqa: E402
@@ -959,13 +959,12 @@ class _Chain:
         self.search_calls.clear()
         self.mem_calls.clear()
         self._cfg = _Cfg(**self.cfg).__enter__()
-        self._orig = sandbox.reset_sandbox, modal_sandbox.reset_session
-        sandbox.reset_sandbox = lambda: None
+        self._orig = modal_sandbox.reset_session
         modal_sandbox.reset_session = lambda *a, **k: None
         return self
 
     async def __aexit__(self, *exc):
-        sandbox.reset_sandbox, modal_sandbox.reset_session = self._orig
+        modal_sandbox.reset_session = self._orig
         self._cfg.__exit__(*exc)
         cs.chat_state._agents, cs.chat_state._initialized, cs.chat_state._checkpointer = {}, False, None
         cs._reset_runtime_state()  # 清掉每用户的锁 / 信号量 / 当前轮句柄：它们不能跨 asyncio.run 复用
@@ -1356,12 +1355,6 @@ def test_v9_prompts():
     from app.agents import prompts as P
 
     interactive = {
-        "MAIN_AGENT_PROMPT": P.MAIN_AGENT_PROMPT,
-        "MAIN_AGENT_PROMPT_SCHED": P.MAIN_AGENT_PROMPT_SCHED,
-        "MEMBER_MAIN_AGENT_PROMPT": P.MEMBER_MAIN_AGENT_PROMPT,
-        "MEMBER_MAIN_AGENT_PROMPT_CODE": P.MEMBER_MAIN_AGENT_PROMPT_CODE,
-        "MEMBER_MAIN_AGENT_PROMPT_SCHED": P.MEMBER_MAIN_AGENT_PROMPT_SCHED,
-        "MEMBER_MAIN_AGENT_PROMPT_CODE_SCHED": P.MEMBER_MAIN_AGENT_PROMPT_CODE_SCHED,
         "CLOUD_MAIN_AGENT_PROMPT": P.CLOUD_MAIN_AGENT_PROMPT,
         "CLOUD_MAIN_AGENT_PROMPT_CODE": P.CLOUD_MAIN_AGENT_PROMPT_CODE,
         "CLOUD_MAIN_AGENT_PROMPT_SCHED": P.CLOUD_MAIN_AGENT_PROMPT_SCHED,
@@ -1371,7 +1364,7 @@ def test_v9_prompts():
         "SCHEDULED_MAIN_AGENT_PROMPT": P.SCHEDULED_MAIN_AGENT_PROMPT,
         "CLOUD_SCHEDULED_MAIN_AGENT_PROMPT": P.CLOUD_SCHEDULED_MAIN_AGENT_PROMPT,
     }
-    assert len(interactive) == 10
+    assert len(interactive) == 4
     section = P._USER_IMAGE_SECTION
     assert section.startswith("【用户图片】\n") and section.endswith("\n\n")
 
@@ -1428,8 +1421,6 @@ def test_v9_prompts():
             assert "CodeAgent" not in text and "沙箱" not in text, f"{name} 没有 CodeAgent，不得出现 CodeAgent / 沙箱"
 
     # 这些变体编进图时用的是模块常量（身份比较靠它）：新增片段没有改变“同一个对象”的约定
-    assert P.build_member_main_prompt(False) == P.MEMBER_MAIN_AGENT_PROMPT
-    assert P.build_member_main_prompt(True) == P.MEMBER_MAIN_AGENT_PROMPT_CODE
     assert P.build_member_main_prompt(False, web_read=True) == P.CLOUD_MAIN_AGENT_PROMPT
     assert P.build_member_main_prompt(True, web_read=True) == P.CLOUD_MAIN_AGENT_PROMPT_CODE
 

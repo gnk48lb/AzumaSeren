@@ -236,7 +236,7 @@ def log_dir(monkeypatch, tmp_path):
     saved_state, lc._state = (
         lc._state,
         None,
-    )  # conftest 为了不让 import main.py 装真 handler，把 setup_logging 拦成了空操作；这里要测真的
+    )  # conftest 把 setup_logging 拦成了空操作；这里要测真的
     directory = tmp_path / "logs"
     monkeypatch.setattr(config, "APP_LOG_DIR", str(directory))
     for attr, value in {
@@ -1060,7 +1060,7 @@ def test_support_handler_keeps_project_loggers_off_root():
 
 
 def test_setup_logging_is_a_noop_under_the_test_suite():
-    """smoke_scheduler / smoke_session_archive 会在进程里 import main.py；它顶层的 setup_logging 不能往测试进程装真 handler。"""
+    """conftest 把 setup_logging 拦成空操作，避免往测试进程装真 handler。"""
     root = logging.getLogger()
     before = (list(root.handlers), root.level, logging.getLogger("app").level)
     lc.setup_logging("cli")

@@ -7,7 +7,7 @@ MySQL 账号是不是只读、知识库元数据里的文章与图片路径在 L
 期望数量来自 deploy/cloud/expected_counts.json（Windows 本机快照）。user_memory 一类会随使用变化的集合，数量不同只记 INFO。
 work.jsonl 里有非空 code 的行数 N 不随使用变化：MySQL works、Neo4j Work 节点、Milvus av_works 都应等于 N（--no-compare 也做）。
 
-Milvus Lite 目录同一时刻只允许一个进程打开：跑之前先 sudo systemctl stop gnk48-bot，并确认没有在跑 main.py。
+Milvus Lite 目录同一时刻只允许一个进程打开：跑之前先 sudo systemctl stop gnk48-bot，并确认没有在跑会打开 Milvus Lite 的脚本。
 
 顺序：Lite 目录从 Windows 复制过来后，先跑 scripts/fix_lite_paths.py 修 manifest.json 里的路径，再跑本脚本。
 没修的 Lite 在 Linux 上读不到数据，所以本脚本在非 Windows 上会先扫一遍，没修就不打开它（输出一条 FAIL）。
@@ -40,7 +40,9 @@ DEFAULT_EXPECTED = os.path.join(config.PROJECT_ROOT, "deploy", "cloud", "expecte
 MYSQL_TABLES = ("works", "actresses", "work_actress")
 MILVUS_KEYS = ("knowledge", "av_works", "user_memory", "user_memory_v2")
 METADATA_QUERY_LIMIT = 16384  # Milvus 单次 query 的上限
-LOCK_HINT = "Lite 目录同一时刻只允许一个进程打开：先 sudo systemctl stop gnk48-bot，并确认没有在跑 main.py"
+LOCK_HINT = (
+    "Lite 目录同一时刻只允许一个进程打开：先 sudo systemctl stop gnk48-bot，并确认没有在跑会打开 Milvus Lite 的脚本"
+)
 
 # 只读账号只应该有 USAGE 和 SELECT；授权里出现下面任何一个词都判不是只读。
 # 其中两个词故意拆成相邻的字符串字面量：tests/smoke_cloud_data.py 的 D6 用子串检查「脚本源码不含破坏性关键字」，写全会被它拦下。

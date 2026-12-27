@@ -40,10 +40,6 @@ CLI_DEBUG_MAX_CHARS = os.getenv("CLI_DEBUG_MAX_CHARS", "600")
 CLI_METRICS = os.getenv("CLI_METRICS", "1")
 LLM_METRICS_PATH = _resolve_path(os.getenv("LLM_METRICS_PATH") or "storage/llm_metrics.jsonl")
 
-# Workspace / Filesystem MCP 配置
-WORKSPACE_DIR = _resolve_path(os.getenv("WORKSPACE_DIR") or os.path.join(PROJECT_ROOT, "workspace"))
-os.makedirs(WORKSPACE_DIR, exist_ok=True)
-
 # 路径常量（全部绝对路径 str）
 DATA_DIR = os.path.join(PROJECT_ROOT, "data")
 STORAGE_DIR = _resolve_path(
@@ -56,7 +52,6 @@ PIPELINE_SUMMARIES_DIR = os.path.join(PROJECT_ROOT, "data", "pipeline", "summari
 MEDIA_SOURCE_FILE = os.path.join(PROJECT_ROOT, "data", "graphrag", "work.jsonl")
 BM25_MODEL_PATH = os.path.join(PROJECT_ROOT, "storage", "bm25_model.json")
 AV_BM25_MODEL_PATH = os.path.join(PROJECT_ROOT, "storage", "av_bm25_model.json")
-BROWSER_PROFILE_DIR = os.path.join(PROJECT_ROOT, "storage", "browser_profile")
 OUTBOX_DEBUG_DIR = os.path.join(PROJECT_ROOT, "storage", "outbox_debug")
 
 # 设置环境变量供 Hugging Face 和 Tavily 等库自动识别
@@ -122,8 +117,6 @@ def _role_model(env_name: str, provider: str, gemini_default: str) -> str:
 # 原硬编码 Gemini 配置（保留用于迁移对照）：
 # WORKER_LLM_MODEL = "gemini-3.5-flash-lite"
 # ORCHESTRATOR_LLM_MODEL = "gemini-3.5-flash-lite"
-# BROWSER_VLM_MODEL = "gemini-3.5-flash-lite"
-# DESKTOP_VLM_MODEL = "gemini-3.5-flash-lite"
 
 # 重任务：主管与各工具型专家（Anthropic / Magpie，可逐角色回退 Gemini）
 WORKER_LLM_PROVIDER = _llm_provider("WORKER_LLM_PROVIDER")
@@ -137,12 +130,6 @@ KNOWLEDGE_LLM_MODEL = _role_model("KNOWLEDGE_LLM_MODEL", KNOWLEDGE_LLM_PROVIDER,
 
 INGESTION_VLM_PROVIDER = _llm_provider("INGESTION_VLM_PROVIDER")
 INGESTION_VLM_MODEL = _role_model("INGESTION_VLM_MODEL", INGESTION_VLM_PROVIDER, "gemini-3.5-flash-lite")
-
-BROWSER_VLM_PROVIDER = _llm_provider("BROWSER_VLM_PROVIDER")
-BROWSER_VLM_MODEL = _role_model("BROWSER_VLM_MODEL", BROWSER_VLM_PROVIDER, "gemini-3.5-flash-lite")
-
-DESKTOP_VLM_PROVIDER = _llm_provider("DESKTOP_VLM_PROVIDER")
-DESKTOP_VLM_MODEL = _role_model("DESKTOP_VLM_MODEL", DESKTOP_VLM_PROVIDER, "gemini-3.5-flash-lite")
 
 # 轻量、低延迟调用：固定保留 Gemini
 UTILITY_LLM_MODEL = os.getenv("UTILITY_LLM_MODEL") or "gemini-3.5-flash-lite"
@@ -159,20 +146,10 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
 # Advanced RAG Configurations
 ENABLE_QUERY_TRANSFORM = False
 
-# Docker Sandbox Configuration
-DOCKER_IMAGE_NAME = "python-ds:latest"
-DOCKER_MAX_MEM = os.getenv("DOCKER_MAX_MEM", "1g")
-DOCKER_PIDS_LIMIT = int(os.getenv("DOCKER_PIDS_LIMIT", "128"))
-DOCKER_NANO_CPUS = int(os.getenv("DOCKER_NANO_CPUS", "1000000000"))
-SANDBOX_TIMEOUT_SECONDS = int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "60"))
-SANDBOX_MAX_TIMEOUT_SECONDS = int(os.getenv("SANDBOX_MAX_TIMEOUT_SECONDS", "300"))
-SANDBOX_IDLE_TTL_SECONDS = int(os.getenv("SANDBOX_IDLE_TTL_SECONDS", "1800"))
+# 云端沙箱输出截断与图片缩放上限（被 modal_box / code_tools / code_agent 共用）
 SANDBOX_MAX_STDOUT_CHARS = int(os.getenv("SANDBOX_MAX_STDOUT_CHARS", "8000"))
 SANDBOX_MAX_STDERR_CHARS = int(os.getenv("SANDBOX_MAX_STDERR_CHARS", "3000"))
 SANDBOX_EXECUTE_MAX_OUTPUT_CHARS = int(os.getenv("SANDBOX_EXECUTE_MAX_OUTPUT_CHARS", "2000000"))
-SANDBOX_WORK_TMPFS_MB = int(os.getenv("SANDBOX_WORK_TMPFS_MB", "256"))
-SANDBOX_MOUNT_WORKSPACE = os.getenv("SANDBOX_MOUNT_WORKSPACE", "true").lower() in ("1", "true", "yes")
-SANDBOX_IMAGE_VERSION = os.getenv("SANDBOX_IMAGE_VERSION", "3")
 SANDBOX_MAX_IMAGES = int(os.getenv("SANDBOX_MAX_IMAGES", "4"))
 SANDBOX_MAX_IMAGE_MB = int(os.getenv("SANDBOX_MAX_IMAGE_MB", "10"))
 SANDBOX_USER_IMAGE_MAX_SIDE = int(os.getenv("SANDBOX_USER_IMAGE_MAX_SIDE", "1600"))
@@ -234,69 +211,11 @@ MODAL_INTERRUPT_MODE = (os.getenv("MODAL_INTERRUPT_MODE") or "").strip().lower()
 if MODAL_INTERRUPT_MODE not in ("soft", "terminate"):
     MODAL_INTERRUPT_MODE = "soft"
 
-# ── 部署形态（见 .env.example）──
-# desktop（默认）：Windows 本机，owner 有全部 7 个专家，member 只有 Knowledge / Media / Map（配了 Modal 令牌时多一个云端 CodeAgent）。
-# cloud：Linux 云主机，只编译一张主图，owner 与 member 共用：Knowledge / Media / Map（Modal 可用时再加云端 CodeAgent），
-#        不构建 FileAgent / DesktopAgent / BrowserAgent，不加载本机 MCP，不碰本机 Docker 沙箱与宿主机命令。
-# 与上面的数值配置不同，这里写错必须报错而不是回退：静默当成 desktop 会在云主机上拉起宿主机相关的专家。
-# 取值只在 import 时解析；云端分支要在调用时用 is_cloud_mode() 现读，不要缓存它的结果（测试靠 monkeypatch DEPLOY_MODE 切换）。
-DEPLOY_MODES = ("desktop", "cloud")
-DEPLOY_MODE = (os.getenv("DEPLOY_MODE") or "desktop").strip().lower()
-if DEPLOY_MODE not in DEPLOY_MODES:
-    raise ValueError(
-        f"DEPLOY_MODE 的值不合法: {DEPLOY_MODE!r}，合法取值只有 {' / '.join(DEPLOY_MODES)}（留空等于 desktop）"
-    )
-
-
-def is_cloud_mode() -> bool:
-    """当前是不是云主机形态；每次读模块属性，不缓存。"""
-    return DEPLOY_MODE == "cloud"
-
-
-# 宿主机命令执行（FileAgent 的 run_host_command，见 app/infra/host_shell.py）。
-# 这是在用户真实机器上跑命令，没有任何沙箱：防线只有 人工授权 + 环境变量白名单 + 提示词约束。
-HOST_SHELL_TIMEOUT_SECONDS = int(os.getenv("HOST_SHELL_TIMEOUT_SECONDS", "60"))
-HOST_SHELL_MAX_TIMEOUT_SECONDS = int(os.getenv("HOST_SHELL_MAX_TIMEOUT_SECONDS", "180"))
-HOST_SHELL_MAX_OUTPUT_CHARS = int(
-    os.getenv("HOST_SHELL_MAX_OUTPUT_CHARS", "30000")
-)  # 返回给模型的上限：头 60% + 尾 40%
-HOST_SHELL_HARD_CAP_BYTES = int(
-    os.getenv("HOST_SHELL_HARD_CAP_BYTES", str(16 * 1024 * 1024))
-)  # 内存里最多缓存的原始输出，超过即终止进程
-HOST_SHELL_MAX_COMMAND_CHARS = int(os.getenv("HOST_SHELL_MAX_COMMAND_CHARS", "2000"))
-# 额外放行给命令子进程的环境变量名（逗号分隔，不区分大小写），如 "JAVA_HOME,GOPATH"
-HOST_SHELL_ENV_ALLOW = tuple(n.strip().upper() for n in os.getenv("HOST_SHELL_ENV_ALLOW", "").split(",") if n.strip())
-# 免授权命令：整条命令（空白折叠、忽略大小写）必须与某一项完全一致；只收无副作用的只读查询，
-# 要加新的就在这里按“整条命令”加。含 & | < > ^ % ! ; ` $ ( ) 引号 的条目会被运行时忽略。
-HOST_SHELL_AUTO_APPROVE_COMMANDS = (
-    "whoami",
-    "hostname",
-    "ver",
-    "git --version",
-    "python --version",
-    "pip --version",
-    "uv --version",
-    "node --version",
-    "npm --version",
-    "git status",
-    "git status -s",
-    "git status --short",
-    "git status -sb",
-    "git diff",
-    "git diff --stat",
-    "git diff --name-only",
-    "git diff --cached",
-    "git diff --cached --stat",
-    "git log --oneline",
-    "git log --oneline -n 10",
-    "git log --oneline -n 20",
-    "git log -n 5",
-    "git branch",
-    "git branch -a",
-    "git branch -vv",
-    "git branch --show-current",
-    "git remote -v",
-)
+# ── 部署形态 ──
+# 仓库仅保留 cloud 形态（desktop / owner 本机路径已移除）；轨迹记录仍读取 DEPLOY_MODE 常量。
+# 环境变量 DEPLOY_MODE 若设成其它值，不在 import 时崩溃，由 chat_service 启动时打一条警告。
+RAW_DEPLOY_MODE = (os.getenv("DEPLOY_MODE") or "").strip().lower()
+DEPLOY_MODE = "cloud"
 
 REFRESH_COLLECTION = False
 CLEAR_MEMORY_ON_STARTUP = False
@@ -319,7 +238,6 @@ QQ_FILE_MAX_PER_SESSION = min(
     max(1, _env_int("QQ_FILE_MAX_PER_SESSION", 20)), 200
 )  # 每会话（自上次 /reset 起）最多接收几个文件
 QQ_FILE_MAX_CONCURRENT = min(max(1, _env_int("QQ_FILE_MAX_CONCURRENT", 3)), 10)  # 全局并发落地数
-QQ_INBOX_TTL_DAYS = max(0, _env_int("QQ_INBOX_TTL_DAYS", 7))  # owner inbox 保留天数，0 = 不自动清理
 QQ_FILE_INJECT_MAX_ITEMS = min(max(1, _env_int("QQ_FILE_INJECT_MAX_ITEMS", 10)), 50)  # 单次注入的清单最多列几个文件
 # 回执 / 清单里把文件名中的 "." 显示成 "[.]"，防止 QQ 把 a.py、README.md 之类当域名拒收（未经真机验证的防御假设）
 QQ_FILE_SAFE_NAMES = os.getenv("QQ_FILE_SAFE_NAMES", "true").strip().lower() in ("1", "true", "yes")
@@ -358,8 +276,8 @@ DELIVERY_DENY_EXTS = _env_ext_set("DELIVERY_DENY_EXTS")  # 从白名单里剔除
 
 
 def file_delivery_active() -> bool:
-    """文件交付是否生效：cloud 形态且开关为真。每次读模块属性，不缓存（测试靠 monkeypatch DEPLOY_MODE 切换）。"""
-    return is_cloud_mode() and CLOUD_FILE_DELIVERY_ENABLED
+    """文件交付是否生效：每次读模块属性，不缓存。"""
+    return CLOUD_FILE_DELIVERY_ENABLED
 
 
 # ── 主管原生识图（见 app/services/image_intake.py、app/runtime/image_stash.py 与 README 2.15）──
@@ -419,8 +337,8 @@ PROGRESS_MAX_CHARS = min(max(20, _env_int("PROGRESS_MAX_CHARS", 60)), 120)  # �
 
 
 def progress_active() -> bool:
-    """阶段性进度汇报是否生效：cloud 形态且开关为真。每次读模块属性，不缓存（测试靠 monkeypatch DEPLOY_MODE 切换）。"""
-    return is_cloud_mode() and PROGRESS_ENABLED
+    """阶段性进度汇报是否生效：每次读模块属性，不缓存。"""
+    return PROGRESS_ENABLED
 
 
 # 新 member 的第一条回复前附带一次
@@ -490,9 +408,6 @@ SUBAGENT_TOOL_LIMITS = {
     "MediaAgent": 7,
     "MapAgent": 7,
     "CodeAgent": 20,
-    "BrowserAgent": 6,
-    "FileAgent": 20,
-    "DesktopAgent": 20,
 }
 
 # 单轮 Agent 运行总时限（秒）
@@ -500,15 +415,6 @@ AGENT_TURN_TIMEOUT_SECONDS = 600
 
 # /stop 等待被取消的那一轮真正收尾的时限（秒）；超时后回复“任务还在收尾”，不会再次取消那一轮
 AGENT_STOP_WAIT_SECONDS = 15
-
-# MCP 单次工具调用超时（秒）
-MCP_CALL_TIMEOUT_SECONDS = 60
-
-# MarkItDown MCP 配置
-MARKITDOWN_ALLOW_HTTP = os.getenv("MARKITDOWN_ALLOW_HTTP", "false").lower() in ("1", "true", "yes")
-MARKITDOWN_MAX_FILE_MB = 50
-MCP_CALL_TIMEOUT_SECONDS_BY_SERVER = {"markitdown": 180}
-MCP_STARTUP_TIMEOUT_SECONDS = 180
 
 # 网页抓取文本上限
 WEBPAGE_MAX_CHARS = 30000

@@ -64,11 +64,9 @@ async def test_cli_identity_rejected_without_creating_db(web_env, monkeypatch, i
     assert not web_db.exists()
 
 
-@pytest.mark.parametrize("deploy_mode, web_enabled", [("cloud", False), ("desktop", True), ("desktop", False)])
-async def test_disabled_or_non_cloud_rejected_without_creating_db(web_env, monkeypatch, deploy_mode, web_enabled):
+async def test_disabled_rejected_without_creating_db(web_env, monkeypatch):
     sessions, web_db = web_env
-    monkeypatch.setattr(config, "DEPLOY_MODE", deploy_mode)
-    monkeypatch.setattr(config, "WEB_ENABLED", web_enabled)
+    monkeypatch.setattr(config, "WEB_ENABLED", False)
 
     member = resolve_platform_user(MEMBER_A_OID)
     reply = await chat_service.process_message("/web", None, identity=member)

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from app import config
-from app.tools import browser_tools, code_tools, knowledge_tools, media_tools, schedule_tools, sql_tools
+from app.tools import code_tools, knowledge_tools, media_tools, schedule_tools, sql_tools
 
 TOOLS_DIR = Path(__file__).resolve().parent.parent / "app" / "tools"
 FILES = (
@@ -24,8 +24,6 @@ FILES = (
     "code_tools.py",
     "media_tools.py",
     "schedule_tools.py",
-    "browser_tools.py",
-    "markitdown_tool.py",
     "sql_tools.py",
 )
 LEAK_MARK = "do-not-log-this-detail"
@@ -60,8 +58,6 @@ EXPECTED = [
     ("schedule_tools.py", "[Tool Call: create_scheduled_task]", "debug", False),
     ("schedule_tools.py", "[Tool Call: list_scheduled_tasks]", "debug", False),
     ("schedule_tools.py", "[Tool Call: cancel_scheduled_task]", "debug", False),
-    ("browser_tools.py", "已拒绝（用户", "warning", False),
-    ("markitdown_tool.py", "已拒绝（用户", "warning", False),
     ("sql_tools.py", "[Tool Call: execute_sql]", "debug", False),
 ]
 
@@ -189,7 +185,7 @@ def test_sandbox_unexpected_error_is_an_error_with_type_name_only(logs):
     def broken():
         raise RuntimeError(LEAK_MARK)
 
-    out = code_tools._run_code(broken, "print(1)", workspace_hint=False)
+    out = code_tools._run_code(broken, "print(1)")
     assert out == f"沙箱执行遇到未预期异常：RuntimeError: {LEAK_MARK}", "返回给模型的文本不变"
     assert logs.rows("app.tools.code_tools") == [
         (logging.DEBUG, "[Tool Call: execute_python_code] 代码长度: 8 字符", False),
@@ -218,14 +214,6 @@ def test_schedule_store_error_is_an_error_without_traceback(logs):
 def test_execute_sql_call_is_debug(logs):
     assert sql_tools.execute_sql.invoke({"sql_query": "DELETE FROM t"}).startswith("Error: Security Check Failed")
     assert logs.rows("app.tools.sql_tools") == [(logging.DEBUG, "[Tool Call: execute_sql] SQL: DELETE FROM t", False)]
-
-
-async def test_browser_action_refusal_is_a_plain_warning(logs):
-    out = await browser_tools.execute_complex_browser_action.ainvoke({"instruction": "点一下"})
-    assert out == "Error: execute_complex_browser_action 仅管理员可用，已拒绝执行。"
-    [(level, message, exc)] = logs.rows("app.tools.browser_tools")
-    assert (level, exc) == (logging.WARNING, False)
-    assert message.startswith("🚫 [execute_complex_browser_action] 已拒绝（用户 无请求上下文）: ")
 
 
 # ── 3 文本与残留 ──

@@ -52,7 +52,7 @@ for _k in (
 # 云端场景由各夹具临时 monkeypatch config.DEPLOY_MODE。
 os.environ["MODAL_DISABLED"] = "true"
 os.environ["SCHEDULER_ENABLED"] = "false"
-os.environ["DEPLOY_MODE"] = "desktop"
+os.environ["DEPLOY_MODE"] = "cloud"
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # noqa: E402
 from PIL import Image  # noqa: E402
@@ -93,7 +93,7 @@ from _support import member_context  # noqa: E402
 from app import config  # noqa: E402
 from app.agents.experts import code_agent  # noqa: E402
 from app.infra import modal_sandbox, session_store  # noqa: E402
-from app.infra.sandbox import OutputsResult, RunResult, SandboxFile  # noqa: E402
+from app.infra.sandbox_types import OutputsResult, RunResult, SandboxFile  # noqa: E402
 from app.infra.session_store import SessionStore  # noqa: E402
 from app.runtime import outbox  # noqa: E402
 from app.services import chat_service as cs  # noqa: E402
@@ -135,7 +135,7 @@ class _Env:
         self.audit_path = os.path.join(self.tmp, "audit", "modal_audit.log")
         overrides = {
             "MODAL_AUDIT_LOG": self.audit_path,
-            "DEPLOY_MODE": "cloud" if self.cloud else "desktop",
+            "DEPLOY_MODE": "cloud",
             "CLOUD_FILE_DELIVERY_ENABLED": True,
             "DELIVERY_MAX_FILE_MB": 5,
             "DELIVERY_MAX_FILES_PER_TURN": 3,
@@ -345,14 +345,9 @@ def test_a2_mime_defang_and_switch():
     )
     assert d("报告.PDF", ["报告.pdf"]) == "报告.PDF", "精确匹配，大小写不同不算"
 
-    for deploy, flag, expect in (
-        ("cloud", True, True),
-        ("cloud", False, False),
-        ("desktop", True, False),
-        ("desktop", False, False),
-    ):
-        with _setattrs(config, DEPLOY_MODE=deploy, CLOUD_FILE_DELIVERY_ENABLED=flag):
-            assert config.file_delivery_active() is expect, (deploy, flag)
+    for flag, expect in ((True, True), (False, False)):
+        with _setattrs(config, CLOUD_FILE_DELIVERY_ENABLED=flag):
+            assert config.file_delivery_active() is expect, flag
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -473,22 +468,18 @@ def test_b3_scan_caps():
 
 
 def test_b4_not_active_keeps_legacy_behaviour():
-    """B4 desktop 或总开关关闭：非图片产物仍只报告不导出，输出逐字与改动前一致，res.files 恒为空。"""
-    for env_kwargs in ({"cloud": False}, {"cloud": True, "CLOUD_FILE_DELIVERY_ENABLED": False}):
-        with _Env(**env_kwargs) as e, e.sandbox() as (sb, fs):
-            e.put(fs, "/work/outputs/data.csv", b"1,2,3")
-            e.put(fs, "/work/outputs/.hidden.md", b"x")
-            e.put(fs, "/work/outputs/sub/deep.csv", b"1")
-            e.put(fs, "/work/outputs/a.png", _png())
-            res = sb.run_python("print(1)")
-            assert res.files == [], env_kwargs
-            assert sorted(res.other_files) == [(".hidden.md", 1), ("data.csv", 5), ("deep.csv", 1)], (
-                env_kwargs,
-                res.other_files,
-            )
-            assert "非图片产物未导出：data.csv (5 字节)" in res.notes, res.notes
-            assert [i.name for i in res.images] == ["a.png"]
-            assert not e.audit() or all(r["event"] != "deliver" for r in e.audit())
+    """B4 总开关关闭：非图片产物仍只报告不导出，输出逐字与改动前一致，res.files 恒为空。"""
+    with _Env(CLOUD_FILE_DELIVERY_ENABLED=False) as e, e.sandbox() as (sb, fs):
+        e.put(fs, "/work/outputs/data.csv", b"1,2,3")
+        e.put(fs, "/work/outputs/.hidden.md", b"x")
+        e.put(fs, "/work/outputs/sub/deep.csv", b"1")
+        e.put(fs, "/work/outputs/a.png", _png())
+        res = sb.run_python("print(1)")
+        assert res.files == []
+        assert sorted(res.other_files) == [(".hidden.md", 1), ("data.csv", 5), ("deep.csv", 1)], res.other_files
+        assert "非图片产物未导出：data.csv (5 字节)" in res.notes, res.notes
+        assert [i.name for i in res.images] == ["a.png"]
+        assert not e.audit() or all(r["event"] != "deliver" for r in e.audit())
 
 
 def test_b5_audit_and_read_failures():
@@ -698,7 +689,7 @@ def _run_result(**kw) -> RunResult:
 
 
 def test_d2_run_code_text():
-    """D2 _run_code：cloud 下交付文件并在文本里列出已交付 / 未能交付；desktop 的文本与改动前一致（没有“已向用户交付”）。"""
+    """D2 _run_code：开启交付时列出已交付 / 未能交付；总开关关闭时保持旧文案且不推送。"""
 
     def inner():
         res = _run_result(
@@ -707,9 +698,9 @@ def test_d2_run_code_text():
             notes=["deck.pptx 的类型不支持"],
             work_listing=["a.txt"],
         )
-        with _setattrs(config, DEPLOY_MODE="cloud", CLOUD_FILE_DELIVERY_ENABLED=True):
+        with _setattrs(config, CLOUD_FILE_DELIVERY_ENABLED=True):
             outbox.begin()
-            text = code_tools._run_code(lambda: _StubSandbox(res), "print(1)", workspace_hint=False)
+            text = code_tools._run_code(lambda: _StubSandbox(res), "print(1)")
             assert isinstance(text, str)
             assert "已向用户交付文件：报告.pdf (100 B)" in text and "未能交付的文件: deck.pptx (5 字节)" in text, text
             assert "未导出的非图片产物" not in text and "• deck.pptx 的类型不支持" in text
@@ -718,20 +709,20 @@ def test_d2_run_code_text():
             with _setattrs(config, DELIVERY_MAX_FILES_PER_TURN=1):
                 outbox.begin()
                 over = _run_result(files=[_sf("a.csv"), _sf("b.csv")])
-                text = code_tools._run_code(lambda: _StubSandbox(over), "print(1)", workspace_hint=False)
+                text = code_tools._run_code(lambda: _StubSandbox(over), "print(1)")
                 assert "已向用户交付文件：a.csv" in text and "b.csv：本轮已交付 1 个文件" in text, text
 
-        with _setattrs(config, DEPLOY_MODE="desktop"):
+        with _setattrs(config, CLOUD_FILE_DELIVERY_ENABLED=False):
             outbox.begin()
             res = _run_result(other_files=[("data.csv", 5)], notes=["非图片产物未导出：data.csv (5 字节)"])
-            text = code_tools._run_code(lambda: _StubSandbox(res), "print(1)", workspace_hint=False)
+            text = code_tools._run_code(lambda: _StubSandbox(res), "print(1)")
             assert (
                 "未导出的非图片产物: data.csv (5 字节)" in text
                 and "已向用户交付" not in text
                 and "未能交付" not in text
             ), text
-            leaked = _run_result(files=[_sf("x.csv")])  # 即使有人塞了 files：desktop 下不推送
-            code_tools._run_code(lambda: _StubSandbox(leaked), "print(1)", workspace_hint=False)
+            leaked = _run_result(files=[_sf("x.csv")])  # 即使有人塞了 files：开关关闭时不推送
+            code_tools._run_code(lambda: _StubSandbox(leaked), "print(1)")
             assert outbox.current_files() == []
 
     contextvars.Context().run(inner)
@@ -798,13 +789,6 @@ def test_e1_middleware_triggers():
 
         assert asyncio.run(go()) == 2
 
-    with _Env(cloud=False) as e, e.sandbox() as (sb, fs):
-        counting = _CountingSandbox(sb)
-        mw = code_agent.SandboxOutputsMiddleware(counting)
-        mw.wrap_tool_call(_request("write_file", file_path="/work/outputs/a.md"), _tool_result())
-        assert counting.calls == 0, "desktop 下 write_file 不触发采集（行为与改动前一致）"
-        mw.wrap_tool_call(_request("execute", command="ls"), _tool_result())
-        assert counting.calls == 1
     with _Env(CLOUD_FILE_DELIVERY_ENABLED=False) as e, e.sandbox() as (sb, fs):
         counting = _CountingSandbox(sb)
         code_agent.SandboxOutputsMiddleware(counting).wrap_tool_call(
@@ -1420,7 +1404,7 @@ def test_g8_filename_defang_and_urls():
 
 def test_h1_end_to_end():
     """H1 真 ModalSandbox + 真中间件 + 真 _finalize_round：模型用 write_file 写 /work/outputs/ 与 run_python 各产出文件，
-    收尾回复带齐文件、MIME 正确；desktop 形态下同样的动作不会产生任何文件。"""
+    收尾回复带齐文件、MIME 正确；关闭开关后同样的动作不会产生任何文件。"""
     st = _Store()
     try:
 
@@ -1433,7 +1417,7 @@ def test_h1_end_to_end():
                     _request("write_file", file_path="/work/outputs/项目方案对比.md"), _tool_result("已写入")
                 )
                 e.put(fs, "/work/outputs/销售表.xlsx", b"PK\x03\x04-fake-xlsx")
-                text = code_tools._run_code(lambda: sb, "print(1)", workspace_hint=False)
+                text = code_tools._run_code(lambda: sb, "print(1)")
                 assert "已向用户交付文件：销售表.xlsx" in text, text
                 return _finalize(st, "文档和表格都做好了。")
 
@@ -1444,18 +1428,18 @@ def test_h1_end_to_end():
         assert reply.files[0].mime.startswith("text/markdown") and reply.files[1].mime.endswith("spreadsheetml.sheet")
         assert reply.files[0].data == "# 方案\n内容".encode() and reply.atomic_files is False
 
-        def desktop_turn():
-            with _Env(cloud=False) as e, e.sandbox() as (sb, fs):
+        def disabled_turn():
+            with _Env(CLOUD_FILE_DELIVERY_ENABLED=False) as e, e.sandbox() as (sb, fs):
                 outbox.begin()
                 mw = code_agent.SandboxOutputsMiddleware(sb)
                 e.put(fs, "/work/outputs/项目方案对比.md", b"x")
                 result = mw.wrap_tool_call(_request("execute", command="ls"), _tool_result("无"))
                 assert result.content == "无" or "[系统提示] 已向用户交付" not in str(result.content)
-                text = code_tools._run_code(lambda: sb, "print(1)", workspace_hint=False)
+                text = code_tools._run_code(lambda: sb, "print(1)")
                 assert "已向用户交付" not in text
-                return _finalize(st, "桌面形态")
+                return _finalize(st, "开关关闭")
 
-        reply = contextvars.Context().run(desktop_turn)
+        reply = contextvars.Context().run(disabled_turn)
         assert reply.files == [] and reply.atomic_files is True
     finally:
         st.close()

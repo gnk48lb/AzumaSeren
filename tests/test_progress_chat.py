@@ -63,7 +63,7 @@ _stub(app.memory, "extractor", extract_and_store_memory=_fake_extract_memory)
 _stub(app.services, "startup", run_global_database_init=lambda: None)
 
 from app import config  # noqa: E402
-from app.infra import checkpointer, modal_sandbox, sandbox, session_store  # noqa: E402
+from app.infra import checkpointer, modal_sandbox, session_store  # noqa: E402
 from app.infra.session_store import SessionStore  # noqa: E402
 from app.runtime import image_stash, progress, steering  # noqa: E402
 from app.services import chat_service as cs  # noqa: E402
@@ -143,7 +143,6 @@ async def stack(monkeypatch):
     monkeypatch.setattr(modal_sandbox, "interrupt_session_nowait", lambda *a, **k: None)
     monkeypatch.setattr(modal_sandbox, "reset_session", lambda *a, **k: None)
     monkeypatch.setattr(modal_sandbox, "reset_user", lambda *a, **k: 0)
-    monkeypatch.setattr(sandbox, "reset_sandbox", lambda: None)
     yield env
     cs.chat_state._agents, cs.chat_state._initialized, cs.chat_state._checkpointer = {}, False, None
     cs._reset_runtime_state()
@@ -230,11 +229,9 @@ async def test_stale_progress_is_not_sent_while_final_answer_is_written(stack, m
     assert reply.text == "最终回答。" and got == [], got
 
 
-@pytest.mark.parametrize("variant", ["desktop", "switch_off", "no_sink"])
+@pytest.mark.parametrize("variant", ["switch_off", "no_sink"])
 async def test_silent_when_inactive(stack, monkeypatch, variant):
-    if variant == "desktop":
-        monkeypatch.setattr(config, "DEPLOY_MODE", "desktop")
-    elif variant == "switch_off":
+    if variant == "switch_off":
         monkeypatch.setattr(config, "PROGRESS_ENABLED", False)
     install(stack, [task_step("我先查一下资料，稍等。"), "最终回答。"], sub_pause=1.0)
     got, sink = collector()

@@ -2,18 +2,16 @@
 tests/smoke_architecture.py
 
 架构契约与分层离线冒烟测试：
-- A 导入可解析性与禁令 (无裸 import config, app/ 无相对导入, 无 from app.config import X, mcp_servers 无 app.* 导入)
+- A 导入可解析性与禁令 (无裸 import config, app/ 无相对导入, 无 from app.config import X)
 - B 分层与单向依赖校验 (L0..L5 单向依赖, 同层互不 import, tools 互不 import, experts 互不 import, app/ 不得 import app.bootstrap)
 - C __init__.py 卫生 (除 app/tools/amap/__init__.py 外均无 Import 节点)
 - D 提示词单例与角色识别 (_identify_agent 对主 Agent、记忆提取器与各专家 Prompt 准确识别, WORKER_BASE_PROMPT 唯一赋值)
 - E 专家规格表 (ExpertSpec 结构、属性名、工具顺序与 _DECLARATIVE_SPECS 顺序)
 - F 轻量导入 (子进程中导入轻量模块时不触发 models / milvus_client / knowledge / memory)
 - G 无 key 导入 (子进程中清除全部 API key 后可安全导入 app 全模块，访问模型抛 ValueError，BM25 缓存单例正常)
-- H MCP 配置文件 (mcp_servers.json 中的脚本路径真实存在)
 """
 
 import ast
-import json
 import os
 import re
 import subprocess
@@ -49,7 +47,7 @@ def _collect_py_files(dirs: list[str]) -> list[Path]:
 
 def test_a_imports_and_bans():
     """A 导入可解析性与语法禁令。"""
-    targets = ["app", "plugins", "scripts", "tests", "bot.py", "main.py", "mcp_servers"]
+    targets = ["app", "plugins", "scripts", "tests", "bot.py"]
     files = _collect_py_files(targets)
 
     # 预加载模块顶层名字缓存，用于快速判断 from M import N 是否存在
@@ -94,7 +92,6 @@ def test_a_imports_and_bans():
     for f in files:
         rel_str = str(f.relative_to(ROOT)).replace("\\", "/")
         is_app = rel_str.startswith("app/")
-        is_mcp = rel_str.startswith("mcp_servers/")
         content = f.read_text(encoding="utf-8")
         tree = ast.parse(content, str(f))
 
@@ -103,14 +100,10 @@ def test_a_imports_and_bans():
                 for alias in node.names:
                     name = alias.name
                     assert name != "config", f"{rel_str}:{node.lineno} 禁止裸 import config"
-                    if is_mcp:
-                        assert not name.startswith("app"), f"{rel_str}:{node.lineno} mcp_servers 禁止导入 app.*"
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 assert not (is_app and node.level > 0), f"{rel_str}:{node.lineno} app/ 内部禁止相对导入"
                 assert mod != "app.config", f"{rel_str}:{node.lineno} 禁止使用 from app.config import ..."
-                if is_mcp:
-                    assert not mod.startswith("app"), f"{rel_str}:{node.lineno} mcp_servers 禁止导入 app.*"
 
                 if mod.startswith("app"):
                     # 检查模块是否存在
@@ -213,7 +206,7 @@ def test_d_prompt_uniqueness_and_identity():
     """D 提示词单例与角色识别验证。"""
     # 1. 验证 WORKER_BASE_PROMPT 在全仓只有一处赋值
     assigns = []
-    for d in ["app", "plugins", "scripts", "mcp_servers"]:
+    for d in ["app", "plugins", "scripts"]:
         for f in (ROOT / d).rglob("*.py"):
             tree = ast.parse(f.read_text(encoding="utf-8"), str(f))
             for node in ast.walk(tree):
@@ -227,22 +220,19 @@ def test_d_prompt_uniqueness_and_identity():
     from langchain_core.messages import SystemMessage
 
     from app.agents.experts import (
-        browser_agent,
         code_agent,
-        desktop_agent,
-        file_agent,
         knowledge_agent,
         map_agent,
         media_agent,
     )
     from app.agents.prompts import (
-        MAIN_AGENT_PROMPT,
-        MAIN_AGENT_PROMPT_SCHED,
-        MEMBER_MAIN_AGENT_PROMPT,
-        MEMBER_MAIN_AGENT_PROMPT_CODE,
-        MEMBER_MAIN_AGENT_PROMPT_CODE_SCHED,
-        MEMBER_MAIN_AGENT_PROMPT_SCHED,
-        SCHEDULED_MAIN_AGENT_PROMPT,
+        CLOUD_MAIN_AGENT_PROMPT,
+        CLOUD_MAIN_AGENT_PROMPT_CODE,
+        CLOUD_MAIN_AGENT_PROMPT_CODE_FILES,
+        CLOUD_MAIN_AGENT_PROMPT_CODE_FILES_SCHED,
+        CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED,
+        CLOUD_MAIN_AGENT_PROMPT_SCHED,
+        CLOUD_SCHEDULED_MAIN_AGENT_PROMPT,
     )
     from app.memory.extractor import MEMORY_EXTRACTOR_PROMPT, MEMORY_RECONCILER_PROMPT
     from app.runtime.cli_logger import _identify_agent
@@ -250,40 +240,37 @@ def test_d_prompt_uniqueness_and_identity():
     def ident(p: str) -> str:
         return _identify_agent([[SystemMessage(content=p)]], None, None)
 
-    assert ident(MAIN_AGENT_PROMPT) == "MainAgent (Orchestrator)"
-    assert ident(MEMBER_MAIN_AGENT_PROMPT) == "MainAgent (Orchestrator)"
+    assert ident(CLOUD_MAIN_AGENT_PROMPT) == "MainAgent (Orchestrator)"
     assert ident(MEMORY_EXTRACTOR_PROMPT) == "MemoryExtractor"
     assert ident(MEMORY_RECONCILER_PROMPT) == "MemoryExtractor"
     assert ident(knowledge_agent.PROMPT) == "KnowledgeAgent"
     assert ident(media_agent.PROMPT) == "MediaAgent"
     assert ident(map_agent.PROMPT) == "MapAgent"
-    assert ident(code_agent.PROMPT) == "CodeAgent"
-    assert ident(browser_agent.PROMPT) == "BrowserAgent"
-    assert ident(desktop_agent.PROMPT) == "DesktopAgent"
-    assert ident(file_agent.PROMPT + file_agent.PROMPT_MARKITDOWN) == "FileAgent"
-    assert ident(code_agent.MEMBER_PROMPT) == "CodeAgent", "member 的云端 CodeAgent 提示词要能被 cli_logger 识别"
-    assert ident(MEMBER_MAIN_AGENT_PROMPT_CODE) == "MainAgent (Orchestrator)"
-    for _sched in (
-        MAIN_AGENT_PROMPT_SCHED,
-        MEMBER_MAIN_AGENT_PROMPT_SCHED,
-        MEMBER_MAIN_AGENT_PROMPT_CODE_SCHED,
-        SCHEDULED_MAIN_AGENT_PROMPT,
+    assert ident(code_agent.MEMBER_PROMPT) == "CodeAgent", "云端 CodeAgent 提示词要能被 cli_logger 识别"
+    assert ident(code_agent.CLOUD_CODE_PROMPT) == "CodeAgent"
+    for _p in (
+        CLOUD_MAIN_AGENT_PROMPT_CODE,
+        CLOUD_MAIN_AGENT_PROMPT_SCHED,
+        CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED,
+        CLOUD_MAIN_AGENT_PROMPT_CODE_FILES,
+        CLOUD_MAIN_AGENT_PROMPT_CODE_FILES_SCHED,
+        CLOUD_SCHEDULED_MAIN_AGENT_PROMPT,
     ):
-        assert ident(_sched) == "MainAgent (Orchestrator)", "追加了调度说明的主管提示词仍要被识别为主管"
+        assert ident(_p) == "MainAgent (Orchestrator)", "cloud 主管提示词仍要被识别为主管"
     for _p in (
         media_agent.PROMPT,
         media_agent.DESCRIPTION,
-        MAIN_AGENT_PROMPT,
-        MEMBER_MAIN_AGENT_PROMPT,
-        MEMBER_MAIN_AGENT_PROMPT_CODE,
+        CLOUD_MAIN_AGENT_PROMPT,
+        CLOUD_MAIN_AGENT_PROMPT_CODE,
         code_agent.MEMBER_PROMPT,
         code_agent.MEMBER_DESCRIPTION,
+        code_agent.CLOUD_CODE_PROMPT,
+        code_agent.CLOUD_CODE_DESCRIPTION,
     ):
         assert "SQLAgent" not in _p, "合并后不应再出现 SQLAgent"
     assert len(re.findall(r"(?<!如果)你是\s*[A-Za-z]+Agent", media_agent.PROMPT)) == 1
-    assert code_agent.MEMBER_PROMPT.count("你是 CodeAgent") == 1, (
-        "member 的 CodeAgent 提示词里 “你是 CodeAgent” 恰好一次"
-    )
+    assert code_agent.MEMBER_PROMPT.count("你是 CodeAgent") == 1
+    assert code_agent.CLOUD_CODE_PROMPT.count("你是 CodeAgent") == 1
 
 
 def test_e_expert_spec_table():
@@ -292,7 +279,6 @@ def test_e_expert_spec_table():
 
     from app.agents import orchestrator
     from app.agents.experts import (
-        browser_agent,
         code_agent,
         knowledge_agent,
         map_agent,
@@ -300,15 +286,14 @@ def test_e_expert_spec_table():
     )
 
     expected_specs = [
-        (knowledge_agent.SPEC, "KnowledgeAgent", "knowledge_llm", ["rag", "web_search"], ()),
-        (media_agent.SPEC, "MediaAgent", "worker_llm", ["av_graph_rag", "execute_sql"], ()),
         (
-            browser_agent.SPEC,
-            "BrowserAgent",
-            "worker_llm",
-            ["read_webpage_content", "execute_complex_browser_action"],
+            knowledge_agent.CLOUD_SPEC,
+            "KnowledgeAgent",
+            "knowledge_llm",
+            ["rag", "web_search", "read_webpage_content"],
             (),
         ),
+        (media_agent.SPEC, "MediaAgent", "worker_llm", ["av_graph_rag", "execute_sql"], ()),
     ]
 
     for spec, name, model_key, tool_names, skills in expected_specs:
@@ -319,13 +304,11 @@ def test_e_expert_spec_table():
         )
         assert spec.skills == skills, f"Skills mismatch for {name}: {spec.skills} != {skills}"
 
-    # CodeAgent 已升级为 CompiledSubAgent 工作台，不再是声明式 ExpertSpec
-    assert hasattr(code_agent, "build_code_agent_runnable") and callable(code_agent.build_code_agent_runnable)
+    # CodeAgent 为 CompiledSubAgent 云端工作台，不再是声明式 ExpertSpec
     assert hasattr(code_agent, "SANDBOX_FS_TOOLS")
     assert "delete" not in code_agent.SANDBOX_FS_TOOLS
     assert "execute" in code_agent.SANDBOX_FS_TOOLS
     assert "read_file" in code_agent.SANDBOX_FS_TOOLS
-    # member 的云端 CodeAgent（阶段 2）
     assert callable(code_agent.build_member_code_agent_runnable) and hasattr(code_agent, "MemberCodeAgentBuild")
     assert isinstance(code_agent.MEMBER_DESCRIPTION, str) and isinstance(code_agent.MEMBER_PROMPT, str)
 
@@ -336,8 +319,8 @@ def test_e_expert_spec_table():
     snap_data = json.loads((ROOT / "app/tools/amap/tools_snapshot.json").read_text(encoding="utf-8"))
     assert [t.name for t in map_agent.SPEC.tools_factory()] == [item["name"] for item in snap_data]
 
-    # orchestrator._DECLARATIVE_SPECS 顺序验证 (不含 CodeAgent/FileAgent/DesktopAgent)
-    expected_order = ["KnowledgeAgent", "MediaAgent", "MapAgent", "BrowserAgent"]
+    # orchestrator._DECLARATIVE_SPECS 顺序验证
+    expected_order = ["KnowledgeAgent", "MediaAgent", "MapAgent"]
     actual_order = [s.name for s in orchestrator._DECLARATIVE_SPECS]
     assert actual_order == expected_order, f"Declarative specs order mismatch: {actual_order} != {expected_order}"
 
@@ -357,9 +340,7 @@ import app.agents.spec
 import app.agents.budget
 import app.agents.prompts
 import app.agents.skills
-import app.infra.host_shell
-import app.agents.experts.file_agent
-import app.tools.markitdown_tool
+import app.infra.sandbox_types
 import app.tools.amap
 import app.infra.session_store
 import app.infra.checkpointer
@@ -398,7 +379,7 @@ for k in keys:
     os.environ[k] = ""
 
 # 固定走 Magpie 默认路径，验证没有 Gemini key 也能离线构造 Anthropic 客户端。
-for role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "KNOWLEDGE_LLM", "INGESTION_VLM", "BROWSER_VLM", "DESKTOP_VLM"):
+for role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "KNOWLEDGE_LLM", "INGESTION_VLM"):
     os.environ[role + "_PROVIDER"] = "magpie"
     os.environ.pop(role + "_MODEL", None)
 os.environ["MAGPIE_BASE_URL"] = "http://127.0.0.1:3425"
@@ -433,26 +414,6 @@ assert models.bm25_ef is not models.av_bm25_ef, "bm25_ef 与 av_bm25_ef 不应�
     assert res.returncode == 0, f"无 Key 导入测试失败:\n{res.stdout}\n{res.stderr}"
 
 
-def test_h_mcp_config():
-    """H mcp_servers.json 配置文件参数有效性。"""
-    from app import config
-    from app.infra.mcp_service import _resolve_placeholder
-
-    config_file = ROOT / "mcp_servers.json"
-    assert config_file.exists(), "mcp_servers.json 配置文件不存在"
-    data = json.loads(config_file.read_text(encoding="utf-8"))
-    assert "desktop" in data, "缺少 desktop MCP 服务"
-    assert "cwd" in data["desktop"], "desktop 配置必须包含 cwd"
-    assert _resolve_placeholder("${PROJECT_ROOT}") == config.PROJECT_ROOT
-
-    for server_name, server_cfg in data.items():
-        args = server_cfg.get("args", [])
-        for arg in args:
-            if isinstance(arg, str) and arg.endswith(".py"):
-                p = ROOT / arg
-                assert p.exists(), f"MCP 服务器 {server_name} 依赖的脚本 {arg} 不存在！"
-
-
 SCENARIOS = [
     ("A 导入可解析性与语法禁令", test_a_imports_and_bans),
     ("B 分层架构与单向依赖校验", test_b_layering_and_deps),
@@ -461,7 +422,6 @@ SCENARIOS = [
     ("E 专家规格表契约验证", test_e_expert_spec_table),
     ("F 轻量模块导入隔离性", test_f_lightweight_imports_subprocess),
     ("G 无 key 导入与模型惰性化", test_g_empty_key_imports_subprocess),
-    ("H MCP 配置文件校验", test_h_mcp_config),
 ]
 
 

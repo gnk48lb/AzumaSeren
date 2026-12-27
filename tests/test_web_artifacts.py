@@ -1523,11 +1523,6 @@ async def test_qq_plugin_persists_assistant_artifacts_for_web_and_falls_back(web
     assert w.get_artifacts_for_events(sess2.id, [seq_skip]) == {}
 
     monkeypatch.setattr(config, "WEB_ENABLED", True)
-    monkeypatch.setattr(config, "DEPLOY_MODE", "desktop")
-    matcher_desk, _ = await _invoke_qq()
-    assert matcher_desk.finished
-    assert w.get_artifacts_for_events(sess2.id, [seq_skip]) == {}
-
     monkeypatch.setattr(config, "DEPLOY_MODE", "cloud")
 
     def _boom(*args, **kwargs):
