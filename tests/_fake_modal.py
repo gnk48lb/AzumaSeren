@@ -444,6 +444,32 @@ class FakeFilesystem:
             names |= {d[len("/work/") :].split("/")[0] for d in self._dirs if d.startswith("/work/")}
             return "".join(n + "\n" for n in sorted(names) if n and not n.startswith(".")).encode("utf-8")
 
+    def _rotate_outputs(self, dst: str) -> bytes:
+        """模拟把 /work/outputs 下的全部内容挪到 dst，返回移动的顶层条目数。"""
+        prefix = "/work/outputs/"
+        dst = dst.rstrip("/") or "/"
+        with self._lock:
+            moved_top: set[str] = set()
+            to_move = [p for p in list(self._files) if p.startswith(prefix)]
+            dirs_to_move = [d for d in list(self._dirs) if d.startswith(prefix)]
+            for p in to_move:
+                rel = p[len(prefix) :]
+                moved_top.add(rel.split("/", 1)[0])
+                data, mtime = self._files.pop(p)
+                target = f"{dst}/{rel}"
+                self._mkparents(target)
+                self._files[target] = (data, mtime)
+            for d in dirs_to_move:
+                rel = d[len(prefix) :]
+                moved_top.add(rel.split("/", 1)[0])
+                self._dirs.discard(d)
+                target = f"{dst}/{rel}"
+                self._mkparents(target + "/x")
+                self._dirs.add(target)
+            if moved_top:
+                self._dirs.add(dst)
+            return f"{len(moved_top)}\n".encode()
+
     def _wipe(self) -> None:
         with self._lock:
             self._files.clear()
@@ -612,6 +638,8 @@ class FakeSandbox:
             return Out(stdout=self.filesystem._ls_work())
         if inner[:2] == ("find", "/work/outputs"):
             return Out(stdout=self.filesystem._render_outputs())
+        if inner[:2] == ("python3", "-c") and len(inner) >= 4 and "gnk48_rotate_outputs" in inner[2]:
+            return Out(stdout=self.filesystem._rotate_outputs(inner[3]))
         if inner[:2] == ("python3", "-c") and len(inner) > 2 and "_kill_wrapper_trees" in inner[2]:
             self.softkill_scripts.append(inner[2])
             effect = self.softkill_effect

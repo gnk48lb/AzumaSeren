@@ -201,8 +201,8 @@ MODAL_MAX_LIFETIME_SECONDS = max(  # 沙箱最长存活
     MODAL_EXEC_MAX_TIMEOUT_SECONDS + 60, _env_int("MODAL_MAX_LIFETIME_SECONDS", 3600)
 )
 MODAL_STARTUP_TIMEOUT_SECONDS = max(1, _env_int("MODAL_STARTUP_TIMEOUT_SECONDS", 120))  # 创建沙箱（含冷启动）的整体超时
-MODAL_MAX_SANDBOXES_PER_USER = max(1, _env_int("MODAL_MAX_SANDBOXES_PER_USER", 2))
-MODAL_MAX_SANDBOXES_TOTAL = max(MODAL_MAX_SANDBOXES_PER_USER, _env_int("MODAL_MAX_SANDBOXES_TOTAL", 8))
+MODAL_MAX_SANDBOXES_PER_USER = max(1, _env_int("MODAL_MAX_SANDBOXES_PER_USER", 4))
+MODAL_MAX_SANDBOXES_TOTAL = max(MODAL_MAX_SANDBOXES_PER_USER, _env_int("MODAL_MAX_SANDBOXES_TOTAL", 10))
 MODAL_BLOCK_NETWORK = os.getenv("MODAL_BLOCK_NETWORK", "false").strip().lower() in ("1", "true", "yes")
 MODAL_AUDIT_LOG = _resolve_path(os.getenv("MODAL_AUDIT_LOG") or "storage/modal_audit.log")
 # 中止方式（/stop、卡住的命令）：soft 只杀沙箱里我们自己起的命令进程、保留 /work，失败自动回退 terminate；

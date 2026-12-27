@@ -55,6 +55,7 @@ from app.infra.modal_box import (  # noqa: F401  re-export：旧名字仍可从 
     _kill_script,
     _kill_wrapper_trees,
     _Run,
+    _validate_history_label,
 )
 from app.infra.modal_support import (  # noqa: F401  re-export：旧名字仍可从 modal_sandbox 取到（审计三件套除外：它们会被 global 重绑，不 re-export）
     _AUDIT_FIELD_CHARS,
@@ -155,6 +156,7 @@ class ModalSandboxPool:
         self._clock = clock
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str], _Entry] = {}
+        self._pins: dict[tuple[str, str], int] = {}
         self._closing = False
         self._app: Any = None
         self._app_lock = threading.Lock()
@@ -194,7 +196,8 @@ class ModalSandboxPool:
                     for k in [
                         k
                         for k, e in self._entries.items()
-                        if e.busy == 0 and (e.sandbox.dead or now - e.last_used > stale_after)
+                        if e.busy == 0
+                        and (e.sandbox.dead or (self._pins.get(k, 0) == 0 and now - e.last_used > stale_after))
                     ]:
                         to_close.append((self._entries.pop(k), "evict"))
                     # 每用户上限：从这个用户自己的空闲条目里驱逐最久没用的
@@ -221,8 +224,44 @@ class ModalSandboxPool:
                 victim_entry.sandbox.close(reason)
 
     def _oldest_idle(self, match: Callable[[tuple[str, str]], bool]) -> tuple[str, str] | None:
-        candidates = [(e.last_used, k) for k, e in self._entries.items() if match(k) and e.busy == 0]
+        candidates = [
+            (e.last_used, k) for k, e in self._entries.items() if match(k) and e.busy == 0 and self._pins.get(k, 0) == 0
+        ]
         return min(candidates)[1] if candidates else None
+
+    def _unpin(self, key: tuple[str, str]) -> None:
+        with self._lock:
+            count = self._pins.get(key, 0)
+            if count <= 1:
+                self._pins.pop(key, None)
+            else:
+                self._pins[key] = count - 1
+
+    def pin_session(self, user_id: str, session_id: str) -> Callable[[], None]:
+        """钉住 (user_id, session_id)：计数期间不参与驱逐（沙箱尚未创建也有效）。
+        返回幂等的释放函数；同一键可嵌套钉住，全部释放后才重新参与驱逐。"""
+        key = (user_id, session_id)
+        with self._lock:
+            self._pins[key] = self._pins.get(key, 0) + 1
+        released = False
+        release_lock = threading.Lock()
+
+        def release() -> None:
+            nonlocal released
+            with release_lock:
+                if released:
+                    return
+                released = True
+            self._unpin(key)
+
+        return release
+
+    def rotate_session_outputs(self, user_id: str, session_id: str, label: str) -> bool:
+        """把会话 /work/outputs 下的全部内容挪到 /work/history/<label>/ 并清空指纹。
+        label 只允许 [A-Za-z0-9_-]；沙箱不存在或已失效时什么都不做，绝不创建沙箱。"""
+        _validate_history_label(label)
+        with self.lease(user_id, session_id, create=False) as sb:
+            return sb.rotate_outputs(label) if sb is not None else False
 
     # ── 重置、中止、关闭 ──────────────────────────────────────────────────────
 
@@ -428,6 +467,8 @@ class ModalRoutedSandbox(BaseSandbox):
 _modal_override: Any = None
 _pool: ModalSandboxPool | None = None
 _pool_lock = threading.Lock()
+_pool_epoch = 0
+_pending_pins: dict[tuple[str, str], int] = {}
 _routed: ModalRoutedSandbox | None = None
 
 
@@ -474,9 +515,11 @@ def load_modal() -> Any:
 
 def set_modal_module(mod: Any) -> None:
     """测试钩子：注入 FakeModal（传 None 恢复真实导入）。同时清空池单例、关闭并重置审计 handler。"""
-    global _modal_override, _pool
+    global _modal_override, _pool, _pool_epoch
     with _pool_lock:
         old, _pool = _pool, None
+        _pool_epoch += 1
+        _pending_pins.clear()
         _modal_override = mod
     if old is not None:
         try:
@@ -496,7 +539,13 @@ def get_pool() -> ModalSandboxPool:
             except Exception as e:
                 _console(f"⚠️ [modal] 无法加载 modal 包: {_safe_text(e)}")
                 raise SandboxUnavailable(_MSG_UNAVAILABLE) from None
-            _pool = ModalSandboxPool(modal_mod)
+            pool = ModalSandboxPool(modal_mod)
+            if _pending_pins:
+                with pool._lock:
+                    for k, count in _pending_pins.items():
+                        pool._pins[k] = pool._pins.get(k, 0) + count
+                _pending_pins.clear()
+            _pool = pool
         return _pool
 
 
@@ -507,6 +556,55 @@ def get_routed_sandbox() -> ModalRoutedSandbox:
         if _routed is None:
             _routed = ModalRoutedSandbox()
         return _routed
+
+
+def pin_session(user_id: str, session_id: str) -> Callable[[], None]:
+    """钉住 (user_id, session_id)，返回幂等释放函数（可嵌套计数）。
+    池或沙箱尚未创建时同样有效，不 import modal、不创建沙箱。"""
+    key = (user_id, session_id)
+    with _pool_lock:
+        if _pool is not None:
+            return _pool.pin_session(user_id, session_id)
+        epoch = _pool_epoch
+        _pending_pins[key] = _pending_pins.get(key, 0) + 1
+
+    released = False
+    release_lock = threading.Lock()
+
+    def release() -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+        with _pool_lock:
+            if _pool_epoch != epoch:
+                return
+            if _pool is None:
+                count = _pending_pins.get(key, 0)
+                if count <= 1:
+                    _pending_pins.pop(key, None)
+                else:
+                    _pending_pins[key] = count - 1
+            else:
+                _pool._unpin(key)
+
+    return release
+
+
+def rotate_session_outputs(user_id: str, session_id: str, label: str) -> bool:
+    """把该会话 /work/outputs 下的全部内容挪到 /work/history/<label>/ 并清空交付指纹。
+    label 只允许 [A-Za-z0-9_-]（非法抛 ValueError）。池未创建 / 沙箱不存在或已失效时什么都不做，绝不创建沙箱。"""
+    _validate_history_label(label)
+    pool = _pool
+    if pool is None:
+        return False
+    try:
+        return pool.rotate_session_outputs(user_id, session_id, label)
+    except ValueError:
+        raise
+    except Exception:
+        return False
 
 
 def reset_session(user_id: str, session_id: str) -> None:
@@ -602,10 +700,12 @@ def interrupt_session_nowait(user_id: str, session_id: str) -> None:
 
 def shutdown_pool() -> None:
     """终止全部沙箱（池还没创建时是空操作）。之后再用会建一个新池，所以关闭服务后重启不会被旧的 closing 状态卡住。"""
-    global _pool
+    global _pool, _pool_epoch
     try:
         with _pool_lock:
             pool, _pool = _pool, None
+            _pool_epoch += 1
+            _pending_pins.clear()
         if pool is not None:
             pool.shutdown()
     except Exception:

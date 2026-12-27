@@ -139,8 +139,8 @@ def test_b1_config_defaults():
         "MODAL_EXEC_TIMEOUT_SECONDS": 120,
         "MODAL_EXEC_MAX_TIMEOUT_SECONDS": 300,
         "MODAL_STARTUP_TIMEOUT_SECONDS": 120,
-        "MODAL_MAX_SANDBOXES_PER_USER": 2,
-        "MODAL_MAX_SANDBOXES_TOTAL": 8,
+        "MODAL_MAX_SANDBOXES_PER_USER": 4,
+        "MODAL_MAX_SANDBOXES_TOTAL": 10,
         "MODAL_BLOCK_NETWORK": False,
         "MODAL_INTERRUPT_MODE": "soft",
     }, c
@@ -843,7 +843,7 @@ def test_d_pool_lease_and_eviction():
         assert len(e.fake.created) == 3, "不同会话、不同用户的同名会话各一个沙箱"
 
     # 2 每用户上限（2）：第 3 个会话驱逐该用户最久空闲的那个（先 s1 再 s2，再用一次 s1 → s2 最久没用）
-    with _Env() as e:
+    with _Env(MODAL_MAX_SANDBOXES_PER_USER=2) as e:
         for s in ("s1", "s2", "s1"):
             _touch(e.pool, UID, s)
             e.fake.clock.advance(1)
@@ -862,7 +862,7 @@ def test_d_pool_lease_and_eviction():
         assert not created[0].alive and all(sb.alive for sb in created[1:]), [sb.alive for sb in created]
 
     # 4 全部都在忙：拒绝，两种文案、两种审计
-    with _Env() as e:
+    with _Env(MODAL_MAX_SANDBOXES_PER_USER=2) as e:
         with e.pool.lease(UID, "s1"), e.pool.lease(UID, "s2"):
             try:
                 with e.pool.lease(UID, "s3"):
@@ -880,7 +880,7 @@ def test_d_pool_lease_and_eviction():
         assert any(r["event"] == "reject" and r.get("reason") == "cap_total" for r in e.audit())
 
     # 5 忙的条目绝不被驱逐（线程 A 一直占着 s1 的命令，B 触发驱逐）
-    with _Env() as e:
+    with _Env(MODAL_MAX_SANDBOXES_PER_USER=2) as e:
         e.fake.on_exec_all("hold-s1", Hang())
         holder = _Job(lambda: _touch(e.pool, UID, "s1", "hold-s1"))
         _wait_until(

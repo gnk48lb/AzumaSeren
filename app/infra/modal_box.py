@@ -5,6 +5,7 @@ import inspect
 import io
 import logging
 import posixpath
+import re
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -92,6 +93,35 @@ _MSG_INTERRUPTED = "命令已被中止"
 
 
 _MSG_OVERFLOW = "输出量过大，命令已终止"
+
+
+_LABEL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+# 轮转脚本标记 gnk48_rotate_outputs 供 FakeModal 识别；通过 sys.argv[1] 传入目标目录，避免拼壳转义。
+_ROTATE_OUTPUTS_SCRIPT = (
+    "# gnk48_rotate_outputs\n"
+    "import os, shutil, sys\n"
+    "src, dst = '/work/outputs', sys.argv[1]\n"
+    "names = os.listdir(src) if os.path.isdir(src) else []\n"
+    "if not names:\n"
+    "    print(0)\n"
+    "    sys.exit(0)\n"
+    "os.makedirs(dst, exist_ok=True)\n"
+    "for name in names:\n"
+    "    sp, dp = os.path.join(src, name), os.path.join(dst, name)\n"
+    "    if os.path.lexists(dp) and not (os.path.isdir(dp) and not os.path.islink(dp)):\n"
+    "        os.unlink(dp)\n"
+    "    shutil.move(sp, dp)\n"
+    "print(len(names))\n"
+)
+
+
+def _validate_history_label(label: Any) -> str:
+    """校验产物历史目录名：只允许 [A-Za-z0-9_-] 且不能为空。"""
+    if not isinstance(label, str) or not _LABEL_RE.fullmatch(label):
+        raise ValueError("history label 只允许 [A-Za-z0-9_-] 且不能为空")
+    return label
 
 
 def _kill_wrapper_trees(proc_root="/proc", *, self_pid=None, kill=None):
@@ -203,8 +233,12 @@ def _fs_error_code(exc: BaseException, modal_mod: Any) -> str:
 class ModalSandbox:
     """包装一个 Modal 沙箱，接口与本机 Docker 沙箱对齐（惰性创建、会话级常驻、空闲由 Modal 回收）。
 
-    并发规则：每个实例一把 RLock，run_python / execute / upload_files / download_files / collect_new_outputs
-    持锁执行（同一沙箱里的并行工具调用被串行化）；interrupt() 与 close() 不取这把锁，
+    并发规则：分两把锁——
+      - _state_lock（配 _state_cond 与 _creating）：保护沙箱实例引用、创建互斥、失效标记和产物指纹；
+        任何网络调用或命令执行都不得持 _state_lock（包括 _create 里的建目录与 _is_alive 探活）。
+      - _exec_lock（RLock）：串行 run_python / execute / collect_new_outputs / rotate_outputs；
+        upload_files / download_files 只在确保沙箱存在时短暂取 _state_lock，读写本身不持 _exec_lock。
+    锁序只允许 _exec_lock -> _state_lock，绝不反向。interrupt() 与 close() 不取任何锁，
     否则中断要等被中断的命令跑完，等于没中断。锁里绝不保持池的锁。
     """
 
@@ -216,7 +250,10 @@ class ModalSandbox:
         self._session_id = session_id
         self._uh = _uhash(user_id)
         self._sh = _shash(session_id)
-        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._state_cond = threading.Condition(self._state_lock)
+        self._creating = False
+        self._exec_lock = threading.RLock()
         self._sb: Any = None  # 当前的 modal 沙箱对象；None = 还没创建 / 已死 / 已关闭
         self._dead = False  # 被回收 / 被我们终止后置位，下一次命令惰性重建
         self._closed = False  # close() 之后永久置位（池里的条目已摘掉）
@@ -248,7 +285,7 @@ class ModalSandbox:
     def generation(self, *, check_remote: bool = True) -> str | None:
         """当前这一代云端沙箱的标识（modal 沙箱的 object_id）：沙箱被回收 / 重建 / 重置后标识就变了，
         /work 里的文件也随之消失，所以它可以用来判断“之前上传的文件还在不在”。
-        只读：不创建沙箱、不取 _lock（别被长命令堵住）、不调用 _mark_dead、永不抛异常。"""
+        只读：不创建沙箱、不取锁（别被长命令堵住）、不调用 _mark_dead、永不抛异常。"""
         try:
             sb = self._sb
             if sb is None or self._dead or self._closed:
@@ -343,24 +380,57 @@ class ModalSandbox:
         return sb
 
     def _ensure(self) -> tuple[Any, list[str]]:
-        """确保沙箱存在且活着（持 _lock 调用）。返回 (modal 沙箱, 一次性 notes)。"""
-        if self._closed:
-            raise SandboxUnavailable(_MSG_UNAVAILABLE)
-        notes: list[str] = []
-        sb = self._sb
-        if sb is not None and not self._dead and not self._is_alive(sb):
-            self._mark_dead()
-            sb = None
-        if sb is None or self._dead:
-            was_created = self._ever_created
-            sb = self._create()
-            self._sb = sb
-            self._dead = False
-            self._ever_created = True
-            self._seen_outputs.clear()
-            if was_created:
-                notes.append(_MSG_REBUILT)
-        return sb, notes
+        """确保沙箱存在且活着。只在读写状态字段时短暂持 _state_lock；创建、探活、终止都在锁外执行。
+        返回 (modal 沙箱, 一次性 notes)。"""
+        while True:
+            with self._state_lock:
+                while self._creating and not self._closed:
+                    self._state_cond.wait()
+                if self._closed:
+                    raise SandboxUnavailable(_MSG_UNAVAILABLE)
+                sb = self._sb
+                dead = self._dead
+                was_created = self._ever_created
+                if sb is None or dead:
+                    self._creating = True
+                    sb = None
+            if sb is not None:
+                if self._is_alive(sb):
+                    return sb, []
+                if self._mark_dead(sb):
+                    self._terminate_quietly(sb, "dead")
+                continue
+
+            # 锁外创建（含 App.lookup、Sandbox.create 与初始化目录 mkdir -p）；_creating 保证同一时间只建一个
+            try:
+                new_sb = self._create()
+            except BaseException:
+                with self._state_lock:
+                    self._creating = False
+                    self._state_cond.notify_all()
+                raise
+
+            terminate_closed = False
+            with self._state_lock:
+                self._creating = False
+                if self._closed:
+                    terminate_closed = True
+                else:
+                    self._sb = new_sb
+                    self._dead = False
+                    self._ever_created = True
+                    self._seen_outputs.clear()
+                    # close() 不取锁：再查一次 _closed，收口极端竞态窗口
+                    if self._closed:
+                        self._sb = None
+                        self._dead = True
+                        self._seen_outputs.clear()
+                        terminate_closed = True
+                self._state_cond.notify_all()
+            if terminate_closed:
+                self._terminate_quietly(new_sb, "close")
+                raise SandboxUnavailable(_MSG_UNAVAILABLE)
+            return new_sb, ([_MSG_REBUILT] if was_created else [])
 
     @staticmethod
     def _is_alive(sb: Any) -> bool:
@@ -369,10 +439,17 @@ class ModalSandbox:
         except Exception:
             return False
 
-    def _mark_dead(self) -> None:
-        self._dead = True
-        self._sb = None
-        self._seen_outputs.clear()
+    def _mark_dead(self, expected_sb: Any = None) -> bool:
+        """在 _state_lock 下标记失效并清空产物指纹；指定 expected_sb 时仅在仍是当前实例才操作。
+        返回 True 表示这次调用把它从活状态转成了死状态（调用方据此决定是否 terminate，避免重复）。"""
+        with self._state_lock:
+            if expected_sb is not None and self._sb is not expected_sb:
+                return False
+            was_dead = self._dead
+            self._dead = True
+            self._sb = None
+            self._seen_outputs.clear()
+            return not was_dead
 
     def _terminate_quietly(self, sb: Any, reason: str) -> None:
         try:
@@ -448,7 +525,7 @@ class ModalSandbox:
             return False
 
     def _run(self, sb: Any, argv: list[str], n: int, out_buf: StreamingBuffer, err_buf: StreamingBuffer) -> _Run:
-        """起命令、并发读两路输出、判定退出原因（持 _lock 调用）。绝不抛异常。"""
+        """起命令、并发读两路输出、判定退出原因（持 _exec_lock、不持 _state_lock 调用）。绝不抛异常。"""
         gen0 = self._interrupt_gen
         start = self._clock()
         buf_lock = threading.Lock()
@@ -495,9 +572,8 @@ class ModalSandbox:
                 notes.append(f"{_MSG_INTERRUPTED}；沙箱已重置，/work 已清空")
             elif not capped.is_set():
                 notes.append(_MSG_DEAD)
-            if not self._dead:  # interrupt() 的 terminate 回退已经终止过它了：不重复
+            if self._mark_dead(sb):  # interrupt() 的 terminate 回退或并发操作已处理过则不重复终止
                 self._terminate_quietly(sb, "dead")
-            self._mark_dead()
             alive = False
             code = 1
         elif code == -1:
@@ -512,8 +588,8 @@ class ModalSandbox:
                 code = None
                 notes.append("执行超时，云端看门狗终止了该命令")
                 if not self._health_ok(sb):
-                    self._terminate_quietly(sb, "dead")
-                    self._mark_dead()
+                    if self._mark_dead(sb):
+                        self._terminate_quietly(sb, "dead")
                     alive = False
                     notes.append("沙箱已重置，/work 已清空")
         elif capped.is_set():
@@ -548,7 +624,7 @@ class ModalSandbox:
 
     def run_python(self, code: str, *, timeout: int | None = None) -> RunResult:
         """在沙箱里执行 Python 代码。创建失败时抛 SandboxUnavailable（由 execute_python_code 转成文本）。"""
-        with self._lock:
+        with self._exec_lock:
             self._run_count += 1
             code_bytes = str(code).encode("utf-8", "replace")
             if len(code_bytes) > _MAX_CODE_BYTES:
@@ -569,8 +645,8 @@ class ModalSandbox:
                 sb.filesystem.write_bytes(code_bytes, snippet_path)
             except Exception as e:
                 if not self._is_alive(sb):
-                    self._terminate_quietly(sb, "dead")
-                    self._mark_dead()
+                    if self._mark_dead(sb):
+                        self._terminate_quietly(sb, "dead")
                     notes.append(_MSG_DEAD)
                 return RunResult(
                     stdout="",
@@ -597,7 +673,9 @@ class ModalSandbox:
             other_files: list[tuple[str, int]] = []
             files: list[SandboxFile] = []
             work_listing: list[str] = []
-            if run.alive and self._sb is not None:
+            with self._state_lock:
+                cur_sb = self._sb
+            if run.alive and cur_sb is not None:
                 try:
                     outputs = self.collect_new_outputs()
                     images.extend(outputs.images)
@@ -606,12 +684,15 @@ class ModalSandbox:
                     notes.extend(outputs.notes)
                 except Exception as e:
                     notes.append(f"产物提取异常: {_safe_text(e)}")
-                try:
-                    exit_ls, raw_ls = self._capture(self._sb, ("ls", "-1", "/work"), _HELPER_EXEC_TIMEOUT)
-                    if exit_ls == 0:
-                        work_listing = _decode_lines(raw_ls)[:20]
-                except Exception:
-                    pass
+                with self._state_lock:
+                    cur_sb = self._sb
+                if cur_sb is not None:
+                    try:
+                        exit_ls, raw_ls = self._capture(cur_sb, ("ls", "-1", "/work"), _HELPER_EXEC_TIMEOUT)
+                        if exit_ls == 0:
+                            work_listing = _decode_lines(raw_ls)[:20]
+                    except Exception:
+                        pass
 
             logger.info(
                 f"[Modal Run #{self._run_count}] exit={run.exit_code} duration={run.duration:.2f}s "
@@ -643,7 +724,7 @@ class ModalSandbox:
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """执行 Shell 命令，满足 BaseSandbox 契约且绝不向外抛异常（创建失败也返回带说明的结果）。"""
         try:
-            with self._lock:
+            with self._exec_lock:
                 n = self._effective_timeout(timeout)
                 sb, notes = self._ensure()
                 buf = StreamingBuffer(config.SANDBOX_EXECUTE_MAX_OUTPUT_CHARS)  # 两路输出共用一个缓冲（读流时加锁）
@@ -707,23 +788,23 @@ class ModalSandbox:
                 todo.append((i, path, norm, bytes(data)))
         if todo:
             try:
-                with self._lock:
-                    sb, _notes = self._ensure()
-                    for i, path, norm, data in todo:
-                        try:
-                            sb.filesystem.make_directory(posixpath.dirname(norm) or "/", create_parents=True)
-                            sb.filesystem.write_bytes(data, norm)
-                            responses[i] = FileUploadResponse(path=path, error=None)
-                            _audit("upload", self._user_id, self._session_id, path=norm, bytes=len(data))
-                        except Exception as e:
-                            responses[i] = FileUploadResponse(path=path, error=_fs_error_code(e, self._modal))
-                            if not self._is_alive(sb):
+                sb, _notes = self._ensure()
+                # 只在 _ensure 内短暂持 _state_lock；文件读写本身不持任何锁，不与长命令互斥
+                for i, path, norm, data in todo:
+                    try:
+                        sb.filesystem.make_directory(posixpath.dirname(norm) or "/", create_parents=True)
+                        sb.filesystem.write_bytes(data, norm)
+                        responses[i] = FileUploadResponse(path=path, error=None)
+                        _audit("upload", self._user_id, self._session_id, path=norm, bytes=len(data))
+                    except Exception as e:
+                        responses[i] = FileUploadResponse(path=path, error=_fs_error_code(e, self._modal))
+                        if not self._is_alive(sb):
+                            if self._mark_dead(sb):
                                 self._terminate_quietly(sb, "dead")
-                                self._mark_dead()
-                                for j, other_path, _n, _d in todo:  # 沙箱没了：剩下的文件也一并报错
-                                    if responses[j] is None:
-                                        responses[j] = FileUploadResponse(path=other_path, error=_MSG_DEAD)
-                                break
+                            for j, other_path, _n, _d in todo:  # 沙箱没了：剩下的文件也一并报错
+                                if responses[j] is None:
+                                    responses[j] = FileUploadResponse(path=other_path, error=_MSG_DEAD)
+                            break
             except SandboxUnavailable as e:
                 for i, path, _norm, _data in todo:
                     if responses[i] is None:
@@ -748,26 +829,24 @@ class ModalSandbox:
                 todo.append((i, path, posixpath.normpath(path)))
         if todo:
             try:
-                with self._lock:
-                    sb, _notes = self._ensure()
-                    for i, path, norm in todo:
-                        try:
-                            content = sb.filesystem.read_bytes(norm)
-                            responses[i] = FileDownloadResponse(path=path, content=bytes(content), error=None)
-                            _audit("download", self._user_id, self._session_id, path=norm, bytes=len(content))
-                        except Exception as e:
-                            responses[i] = FileDownloadResponse(
-                                path=path, content=None, error=_fs_error_code(e, self._modal)
-                            )
-                            if not self._is_alive(sb):
+                sb, _notes = self._ensure()
+                # 只在 _ensure 内短暂持 _state_lock；文件读取本身不持任何锁，不与长命令互斥
+                for i, path, norm in todo:
+                    try:
+                        content = sb.filesystem.read_bytes(norm)
+                        responses[i] = FileDownloadResponse(path=path, content=bytes(content), error=None)
+                        _audit("download", self._user_id, self._session_id, path=norm, bytes=len(content))
+                    except Exception as e:
+                        responses[i] = FileDownloadResponse(
+                            path=path, content=None, error=_fs_error_code(e, self._modal)
+                        )
+                        if not self._is_alive(sb):
+                            if self._mark_dead(sb):
                                 self._terminate_quietly(sb, "dead")
-                                self._mark_dead()
-                                for j, other_path, _n in todo:  # 沙箱没了：剩下的文件也一并报错
-                                    if responses[j] is None:
-                                        responses[j] = FileDownloadResponse(
-                                            path=other_path, content=None, error=_MSG_DEAD
-                                        )
-                                break
+                            for j, other_path, _n in todo:  # 沙箱没了：剩下的文件也一并报错
+                                if responses[j] is None:
+                                    responses[j] = FileDownloadResponse(path=other_path, content=None, error=_MSG_DEAD)
+                            break
             except SandboxUnavailable as e:
                 for i, path, _norm in todo:
                     if responses[i] is None:
@@ -782,11 +861,13 @@ class ModalSandbox:
         ]
 
     def collect_new_outputs(self) -> OutputsResult:
-        """扫描 /work/outputs，按指纹 (路径: (大小, mtime)) 提取新增或修改的产物。不会为了扫描而创建沙箱。"""
-        with self._lock:
-            sb = self._sb
-            if sb is None or self._dead or self._closed:
-                return OutputsResult()
+        """扫描 /work/outputs，按指纹 (路径: (大小, mtime)) 提取新增或修改的产物。不会为了扫描而创建沙箱。
+        持 _exec_lock 串行于命令执行与轮转；只在读写沙箱引用和产物指纹时短暂持 _state_lock。"""
+        with self._exec_lock:
+            with self._state_lock:
+                sb = self._sb
+                if sb is None or self._dead or self._closed:
+                    return OutputsResult()
 
             images: list[SandboxImage] = []
             other_files: list[tuple[str, int]] = []
@@ -808,26 +889,30 @@ class ModalSandbox:
                 entries = entries[:_MAX_OUTPUT_ENTRIES]
 
             new_or_modified: list[tuple[str, int, float]] = []
-            for entry in entries:
-                parts = entry.split("\t")
-                if len(parts) != 3:
-                    continue
-                try:
-                    size = int(parts[1])
-                    mtime = float(parts[2])
-                except ValueError:
-                    continue
-                norm_rel = posixpath.normpath(parts[0])
-                if norm_rel.startswith("..") or norm_rel.startswith("/") or "/../" in f"/{norm_rel}/":
-                    continue
-                if self._seen_outputs.get(norm_rel) != (size, mtime):
-                    new_or_modified.append((norm_rel, size, mtime))
+            with self._state_lock:
+                if self._sb is not sb or self._dead or self._closed:
+                    return OutputsResult()
+                for entry in entries:
+                    parts = entry.split("\t")
+                    if len(parts) != 3:
+                        continue
+                    try:
+                        size = int(parts[1])
+                        mtime = float(parts[2])
+                    except ValueError:
+                        continue
+                    norm_rel = posixpath.normpath(parts[0])
+                    if norm_rel.startswith("..") or norm_rel.startswith("/") or "/../" in f"/{norm_rel}/":
+                        continue
+                    if self._seen_outputs.get(norm_rel) != (size, mtime):
+                        new_or_modified.append((norm_rel, size, mtime))
+                for norm_rel, size, mtime in new_or_modified:
+                    self._seen_outputs[norm_rel] = (size, mtime)  # 因超限被跳过的文件也记为已见
 
             deliver = config.file_delivery_active()  # 调用时现读：cloud 且开关为真才交付非图片文件
             candidates: list[tuple[str, int, float]] = []  # 可交付的非图片文件（稍后统一按 mtime 取）
             subdir_skipped: list[str] = []
             for norm_rel, size, mtime in new_or_modified:
-                self._seen_outputs[norm_rel] = (size, mtime)  # 因超限被跳过的文件也记为已见
                 basename = posixpath.basename(norm_rel)
                 ext = posixpath.splitext(basename)[1].lower()
                 if ext not in _IMAGE_EXTS:
@@ -883,11 +968,41 @@ class ModalSandbox:
             files = self._read_deliverables(sb, candidates, other_files, notes) if candidates else []
             return OutputsResult(images=images, other_files=other_files, notes=notes, files=files)
 
+    def rotate_outputs(self, label: str) -> bool:
+        """把 /work/outputs 下全部内容挪到 /work/history/<label>/，清空交付指纹并记审计。
+        label 只允许 [A-Za-z0-9_-]（非法抛 ValueError）。沙箱不存在或已失效时什么都不做，绝不创建沙箱。"""
+        _validate_history_label(label)
+        with self._exec_lock:
+            with self._state_lock:
+                sb = self._sb
+                if sb is None or self._dead or self._closed:
+                    return False
+            dst = f"/work/history/{label}"
+            try:
+                code, raw = self._capture(sb, ("python3", "-c", _ROTATE_OUTPUTS_SCRIPT, dst), _HELPER_EXEC_TIMEOUT)
+            except Exception as e:
+                if not self._is_alive(sb) and self._mark_dead(sb):
+                    self._terminate_quietly(sb, "dead")
+                _audit("rotate_outputs", self._user_id, self._session_id, label=label, ok=False, error=_safe_text(e))
+                return False
+            if code != 0:
+                _audit("rotate_outputs", self._user_id, self._session_id, label=label, ok=False, exit=code)
+                return False
+            try:
+                moved = int(raw.decode("utf-8", errors="replace").strip() or "0")
+            except ValueError:
+                moved = 0
+            with self._state_lock:
+                if self._sb is sb:
+                    self._seen_outputs.clear()
+            _audit("rotate_outputs", self._user_id, self._session_id, label=label, ok=True, moved=moved)
+            return True
+
     def _read_deliverables(
         self, sb: Any, candidates: list[tuple[str, int, float]], other_files: list[tuple[str, int]], notes: list[str]
     ) -> list[SandboxFile]:
         """读出可交付文件的字节：按 mtime 升序，单次扫描内最多 DELIVERY_MAX_FILES_PER_TURN 个、累计不超过 DELIVERY_MAX_TOTAL_MB；
-        超出的不读字节，只写说明（让模型打成一个 zip）。只在持有 self._lock 时调用。审计只记数量与字节数，不记文件名与内容。"""
+        超出的不读字节，只写说明（让模型打成一个 zip）。只在持有 self._exec_lock 时调用。审计只记数量与字节数，不记文件名与内容。"""
         max_files = config.DELIVERY_MAX_FILES_PER_TURN
         max_total = config.DELIVERY_MAX_TOTAL_MB * 1024 * 1024
         max_single = config.DELIVERY_MAX_FILE_MB * 1024 * 1024
@@ -921,7 +1036,7 @@ class ModalSandbox:
             _audit("deliver", self._user_id, self._session_id, files=len(files), bytes=total)
         return files
 
-    # ── 中止与关闭（不取 _lock）──────────────────────────────────────────────
+    # ── 中止与关闭（不取锁）──────────────────────────────────────────────────
 
     def _soft_interrupt(self, sb: Any) -> bool:
         """软杀：只杀命令包装进程树，保留 /work；随后做健康检查。任何一步失败 / 超时都返回 False（由调用方回退 terminate）。"""
