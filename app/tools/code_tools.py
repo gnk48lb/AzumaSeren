@@ -14,7 +14,7 @@ from langchain_core.tools import StructuredTool, tool
 
 from app import config
 from app.infra import modal_sandbox, sandbox
-from app.infra.sandbox import SandboxUnavailable
+from app.infra.sandbox_types import SandboxImage, SandboxUnavailable
 from app.runtime import outbox
 from app.utils.files import format_file_size, guess_mime, sanitize_filename
 from app.utils.images import encode_image_bytes
@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 def publish_images(
-    images: list[sandbox.SandboxImage],
+    images: list[SandboxImage],
     notes: list[str] | None = None,
 ) -> tuple[list[str], list[dict[str, typing.Any]], list[str]]:
     """将产物图片推送到 outbox（用户高清版），并生成回传给模型的缩略图多模态 blocks。

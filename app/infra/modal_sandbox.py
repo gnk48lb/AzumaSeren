@@ -89,7 +89,7 @@ from app.infra.modal_support import (  # noqa: F401  re-export：旧名字仍可
     root_cause,
     sandbox_create_kwargs,
 )
-from app.infra.sandbox import (
+from app.infra.sandbox_types import (
     OutputsResult,
     RunResult,
     SandboxUnavailable,

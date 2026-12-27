@@ -30,7 +30,14 @@ from app.infra.modal_support import (
     _uhash,
     sandbox_create_kwargs,
 )
-from app.infra.sandbox import OutputsResult, RunResult, SandboxFile, SandboxImage, SandboxUnavailable, StreamingBuffer
+from app.infra.sandbox_types import (
+    OutputsResult,
+    RunResult,
+    SandboxFile,
+    SandboxImage,
+    SandboxUnavailable,
+    StreamingBuffer,
+)
 from app.utils import delivery as file_rules
 
 logger = logging.getLogger(__name__)
