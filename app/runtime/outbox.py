@@ -41,6 +41,13 @@ def current() -> list:
     return lst if lst is not None else []
 
 
+def replace(items: list) -> None:
+    """原地替换当前上下文的图片发件箱内容（供 job 按来源文件名去重保留最新版）；未 begin() 时是空操作。"""
+    lst = _outbox.get()
+    if lst is not None:
+        lst[:] = items
+
+
 def push_file(item: dict) -> None:
     """推一个待交付文件；同名先删后插（后者覆盖，并移到末尾）。没有调用过 begin() 的上下文里是空操作。"""
     box = _file_outbox.get()
