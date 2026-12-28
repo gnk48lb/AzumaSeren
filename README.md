@@ -649,6 +649,7 @@ DeepAgentsRefactor/
 │   │   ├── hitl.py           # 人工授权 (HITL) 辅助与中断恢复
 │   │   ├── steering.py       # 运行中插话（cloud）：SteerSession、pull_pending、SteeringMiddleware（步骤边界并入补充）
 │   │   ├── turn_info.py      # 主管回合信息（ContextVar）：用户原话 inputs、代码回执 receipts、已转发下标 forwarded（只用标准库）
+│   │   ├── job_context.py    # 后台异步 job 运行上下文（ContextVar）：JobRun、汇报槽位、分享状态与回调（只用标准库）
 │   │   ├── progress.py       # 阶段性进度汇报（cloud）：ProgressChannel（延迟 / 委派门控 / 护栏 / 熔断）、sanitize 与模板兜底、contextvars 绑定、ProgressMiddleware（只用 awrap_model_call，不增加图节点）
 │   │   ├── image_stash.py    # 用户图片的进程内暂存（LRU + 空闲滑动 TTL）、水合窗口规则与 VisionHydrationMiddleware（发给模型的瞬间还原图片，图状态里只有文字占位）
 │   │   ├── cli_logger.py     # Agent 执行脉络（LLM / 工具 / 委派 / HITL / 回合）的 logging 记录与角色识别：文件写全文，终端画框线预览
@@ -690,11 +691,13 @@ DeepAgentsRefactor/
 │   │   ├── media_tools.py    # 媒体图谱检索工具
 │   │   ├── sql_tools.py      # MySQL 查询工具
 │   │   ├── code_tools.py     # 云端 Python 代码执行工具（build_member_tools）
+│   │   ├── job_report_tools.py # 后台 job 侧工具（submit_report / share_now，仅通过 JobRun 回调发布）
 │   │   └── amap/             # 高德地图本地 Tool 实现与契约快照
 │   ├── agents/               # L4: 智能体编排与专家定义
 │   │   ├── spec.py           # 声明式 ExpertSpec 数据结构
 │   │   ├── budget.py         # 专家工具调用预算（软 / 硬两级停止条件）
-│   │   ├── prompts.py        # 主 Agent 提示词（7 个 CLOUD_* 变体与底本 SCHEDULED_MAIN_AGENT_PROMPT）与 WORKER_BASE_PROMPT
+│   │   ├── prompts.py        # 主 Agent 提示词（7 个 CLOUD_* 变体与底本 SCHEDULED_MAIN_AGENT_PROMPT）、WEB_CHANNEL_CONTEXT、JOB_CODE_PROMPT 与 WORKER_BASE_PROMPT
+│   │   ├── job_agent.py      # 后台 job CodeAgent 装配、JobInboxMiddleware 与构建物断言
 │   │   ├── skills.py         # Skills 只读路由（ReadOnlyFilesystemBackend + skills_member/）
 │   │   ├── orchestrator.py   # cloud 主图（owner 与 member 共用）及无人值守定时任务图的构建与安全断言
 │   │   └── experts/          # 4 个垂直领域子专家实现
@@ -713,6 +716,7 @@ DeepAgentsRefactor/
 │       ├── chat_steering.py  # chat_service 拆出：cloud 下运行中插话的排队与接管，以及忙提示 / 失败回复
 │       ├── image_intake.py   # 用户图片入站：校验、下载（复用 file_staging._download）、EXIF 转正、缩放重编码成 JPEG data URI，失败给固定中文文案
 │       ├── scheduler_service.py # 定时任务调度器：到点认领、reminder / agent 执行、推送失败策略、全局节流（不 import chat_service，run_turn 与 push 由调用方传入）
+│       ├── job_service.py    # 后台异步 job 运行时：调度循环、独立上下文启动、输入组装、结局判定、取消/超时/停机/恢复与统一发布（S1-3 尚未接主管与启动流程）
 │       ├── task_commands.py  # /tasks 斜杠命令（列出 / rm / pause / resume / all），只依赖存储与时间工具
 │       ├── web_auth.py       # 网页登录认证服务（2.19）：一次性登录码、会话校验、撤销与进程内限速
 │       └── session_log.py    # 事件日志镜像（mirror_messages）、命令输出格式化与 /export 的 Markdown 渲染（render_session_markdown）
