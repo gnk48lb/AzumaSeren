@@ -13,6 +13,7 @@ from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
 from app import config
+from app.agents import prompts
 from app.infra import checkpointer, modal_sandbox, session_store
 from app.memory import extractor, injector
 from app.runtime import cli_logger, hitl, image_stash, outbox, progress, steering, turn_info
@@ -372,14 +373,7 @@ async def _recheck_followups(agent: Any, cfg: dict, steer: Any, t0: float) -> No
         await asyncio.wait_for(agent.ainvoke({"messages": inp}, cfg), timeout=remaining)
 
 
-_WEB_CHANNEL_CONTEXT = (
-    "<channel_context>\n"
-    "本轮输出渠道为网页端：以下规则仅针对本轮网页输出，覆盖上文系统提示中关于纯文本、网址与文件名的格式限制。\n"
-    "- 本轮在网页端阅读，可以使用标准 Markdown（加粗、标题、列表、表格、代码围栏）和完整网址。\n"
-    "- 文件名可以写带后缀的完整名字；专家汇报里的 Markdown 无需去掉，数据和数字照旧原样保留。\n"
-    "- 仍然不要自己生成图片链接、Base64 或 Markdown 图片语法，图片由系统自动发送。\n"
-    "</channel_context>"
-)
+_WEB_CHANNEL_CONTEXT = prompts.WEB_CHANNEL_CONTEXT
 
 
 def _attach_channel_context(messages: list) -> list:

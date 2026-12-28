@@ -9,6 +9,7 @@ SkillsMiddleware 与 SandboxOutputsMiddleware（产物统一提取与多模态�
 import asyncio
 import logging
 import posixpath
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -64,19 +65,29 @@ class SandboxOutputsMiddleware(AgentMiddleware):
     长脚本 / Markdown 永远采不到），并且成品文件经 code_tools.publish_files 进文件发件箱；“已交付 / 没交付及原因”以
     [系统提示] 行追加在工具结果后面（没有图片时也追加）——模型必须在收尾前就看到这些，才能改名 / 压缩 / 打包后重来。"""
 
-    def __init__(self, sandbox_instance: Any):
+    def __init__(self, sandbox_instance: Any, *, deferred_delivery: bool = False):
         super().__init__()
         self.sandbox = sandbox_instance
+        self._deferred_delivery = deferred_delivery
 
-    @staticmethod
-    def _file_notice(outputs: Any, fail_notes: list[str]) -> list[str]:
+    def _file_notice(self, outputs: Any, fail_notes: list[str]) -> list[str]:
         """cloud 文件交付的 [系统提示] 行：先把采到的文件推进发件箱（受每轮上限约束），再汇总原因。"""
-        delivered, failed = code_tools.publish_files(outputs.files) if outputs.files else ([], [])
+        delivered, failed = (
+            code_tools.publish_files(outputs.files, deferred_delivery=self._deferred_delivery)
+            if outputs.files
+            else ([], [])
+        )
         lines: list[str] = []
         if delivered:
-            lines.append(
-                f"[系统提示] 已向用户交付文件：{'、'.join(delivered)}（同名文件每个版本只发一次；要重发已发过的文件，先 touch 一下它）"
-            )
+            if self._deferred_delivery:
+                lines.append(
+                    f"[系统提示] 已放进交付箱的文件：{'、'.join(delivered)}"
+                    "（任务结束随汇报发出；想立刻发出请调 share_now；同名文件每个版本只发一次，要重发未改动的文件先 touch 一下它）"
+                )
+            else:
+                lines.append(
+                    f"[系统提示] 已向用户交付文件：{'、'.join(delivered)}（同名文件每个版本只发一次；要重发已发过的文件，先 touch 一下它）"
+                )
         reasons = [*outputs.notes, *fail_notes, *failed]
         lines.extend(f"[系统提示] {reason}" for reason in reasons[:_MAX_NOTICE_REASONS])
         if len(reasons) > _MAX_NOTICE_REASONS:
@@ -102,14 +113,22 @@ class SandboxOutputsMiddleware(AgentMiddleware):
                 deliver = config.file_delivery_active()
                 files = getattr(outputs, "files", None) if deliver else None
                 if outputs.images or outputs.notes or outputs.other_files or files:
-                    sent_names, model_blocks, fail_notes = code_tools.publish_images(outputs.images, outputs.notes)
+                    sent_names, model_blocks, fail_notes = code_tools.publish_images(
+                        outputs.images, outputs.notes, deferred_delivery=self._deferred_delivery
+                    )
                     file_lines = self._file_notice(outputs, fail_notes) if deliver else []
                     if isinstance(result, ToolMessage) and (sent_names or model_blocks):
                         orig_text = result.content if isinstance(result.content, str) else ""
-                        notice = (
-                            f"\n[系统提示] 已向用户发送 {len(sent_names)} 张图片（{', '.join(sent_names)}）；"
-                            f"附带的是缩略预览，仅供你检查"
-                        )
+                        if self._deferred_delivery:
+                            notice = (
+                                f"\n[系统提示] 已将 {len(sent_names)} 张图片放进交付箱（{', '.join(sent_names)}）；"
+                                "附带的是缩略预览，仅供你检查（任务结束随汇报发送，想立刻发出请调 share_now）"
+                            )
+                        else:
+                            notice = (
+                                f"\n[系统提示] 已向用户发送 {len(sent_names)} 张图片（{', '.join(sent_names)}）；"
+                                f"附带的是缩略预览，仅供你检查"
+                            )
                         if file_lines:
                             notice += "\n" + "\n".join(file_lines)
                         new_content: list[dict[str, Any]] = [
@@ -280,11 +299,21 @@ class MemberCodeAgentBuild:
 
 
 def build_member_code_agent_runnable(
-    llm, system_prompt: str, checkpointer=None, max_tool_calls=None
+    llm,
+    system_prompt: str,
+    checkpointer=None,
+    max_tool_calls=None,
+    *,
+    extra_tools: Sequence[Any] = (),
+    post_budget_middleware: Sequence[Any] = (),
+    budget_exempt_tools: Collection[str] = (),
+    model_call_limit: int | None = None,
+    deferred_delivery: bool = False,
 ) -> MemberCodeAgentBuild:
     """member 的云端 CodeAgent：结构与 build_code_agent_runnable 一致，只改四处——
     ① 沙箱用 ModalRoutedSandbox（按请求上下文路由到这个用户这个会话自己的云端沙箱），不接受外部传入的后端；
     ② /skills/ 路由到只读的 skills_member/；③ 工具是云端版 execute_python_code；④ execute 的超时上限用 MODAL_EXEC_MAX_TIMEOUT_SECONDS。
+    可选关键字参数供后台 job 装配追加工具、预算后中间件、豁免工具、模型上限与交付箱措辞；默认行为与原来完全一致。
     绝不调用、也不引用 owner 那个构建函数与本机沙箱。"""
     if max_tool_calls is None:
         max_tool_calls = tool_limit_for(NAME)
@@ -298,20 +327,25 @@ def build_member_code_agent_runnable(
         },
         artifacts_root="/_artifacts",
     )
-    tools = code_tools.build_member_tools()
+    tools = [*code_tools.build_member_tools(deferred_delivery=deferred_delivery), *extra_tools]
     runnable = create_agent(
         model=llm,
         tools=tools,
         system_prompt=system_prompt,
         middleware=[
-            SandboxOutputsMiddleware(sb),
+            SandboxOutputsMiddleware(sb, deferred_delivery=deferred_delivery),
             SkillsMiddleware(backend=backend, sources=[SKILLS_ROUTE]),
             FilesystemMiddleware(
                 backend=backend,
                 tools=SANDBOX_FS_TOOLS,
                 max_execute_timeout=config.MODAL_EXEC_MAX_TIMEOUT_SECONDS,
             ),
-            *build_budget_middleware(max_tool_calls),
+            *build_budget_middleware(
+                max_tool_calls,
+                model_call_limit=model_call_limit,
+                exempt_tools=budget_exempt_tools,
+            ),
+            *post_budget_middleware,
             AnthropicPromptCachingMiddleware(unsupported_model_behavior="ignore"),
         ],
         checkpointer=checkpointer,

@@ -15,7 +15,7 @@ from langchain_core.tools import StructuredTool
 from app import config
 from app.infra import modal_sandbox
 from app.infra.sandbox_types import SandboxImage, SandboxUnavailable
-from app.runtime import outbox
+from app.runtime import job_context, outbox
 from app.utils.files import format_file_size, guess_mime, sanitize_filename
 from app.utils.images import encode_image_bytes
 
@@ -25,14 +25,18 @@ logger = logging.getLogger(__name__)
 def publish_images(
     images: list[SandboxImage],
     notes: list[str] | None = None,
+    *,
+    deferred_delivery: bool = False,
 ) -> tuple[list[str], list[dict[str, typing.Any]], list[str]]:
     """将产物图片推送到 outbox（用户高清版），并生成回传给模型的缩略图多模态 blocks。
 
-    返回: (已发送图片名列表, 模型缩略图 blocks, 失败 notes 列表)
+    deferred_delivery=True（后台 job）时按来源文件名只保留最新版，并调整失败提示文案。
+    返回: (已发送/已入箱图片名列表, 模型缩略图 blocks, 失败 notes 列表)
     """
     sent_image_names: list[str] = []
     model_blocks: list[dict[str, typing.Any]] = []
     fail_notes: list[str] = []
+    run = job_context.current() if deferred_delivery else None
 
     for img in images:
         user_b64 = encode_image_bytes(
@@ -47,13 +51,17 @@ def publish_images(
         )
 
         if user_b64:
-            outbox.push(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{user_b64}"},
-                }
-            )
+            item = {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{user_b64}"},
+            }
+            if run is not None:
+                outbox.replace(run.record_image(img.name, item))
+            else:
+                outbox.push(item)
             sent_image_names.append(img.name)
+        elif deferred_delivery:
+            fail_notes.append(f"图片 {img.name} 编码压缩失败，未能放进交付箱")
         else:
             fail_notes.append(f"图片 {img.name} 编码压缩失败，未发送给用户")
 
@@ -68,10 +76,10 @@ def publish_images(
     return sent_image_names, model_blocks, fail_notes
 
 
-def publish_files(files: list) -> tuple[list[str], list[str]]:
+def publish_files(files: list, *, deferred_delivery: bool = False) -> tuple[list[str], list[str]]:
     """把沙箱采集到的成品文件推进文件发件箱（用户版），先过本轮的数量与总量上限。
 
-    上限按“本轮”算：outbox 里已有的不同文件名数与总字节（同名替换不重复计）。超限的不推送，写进失败说明让模型改打 zip 或下一轮再发。
+    上限按“本轮”算：outbox 里已有的不同文件名数与总字节（同名替换不重复计）。超限的不推送，写进失败说明让模型改打 zip 或精简。
     返回: (已交付的“名称 (大小)”列表, 失败说明列表)。不记录文件内容。"""
     delivered: list[str] = []
     failed: list[str] = []
@@ -82,12 +90,26 @@ def publish_files(files: list) -> tuple[list[str], list[str]]:
         name = sanitize_filename(item.name)
         size = len(item.data)
         if name not in existing and len(existing) >= max_files:
-            failed.append(
-                f"{name}：本轮已交付 {len(existing)} 个文件，达到每轮上限 {max_files} 个，没有交付；请把它们打成一个 zip，或下一轮再发"
-            )
+            if deferred_delivery:
+                failed.append(
+                    f"{name}：本任务交付箱已放入 {len(existing)} 个文件，达到上限 {max_files} 个，没有放入；"
+                    "请把它们打成一个 zip，或精简后再放"
+                )
+            else:
+                failed.append(
+                    f"{name}：本轮已交付 {len(existing)} 个文件，达到每轮上限 {max_files} 个，没有交付；"
+                    "请把它们打成一个 zip，或下一轮再发"
+                )
             continue
         if sum(v for k, v in existing.items() if k != name) + size > max_total:
-            failed.append(f"{name}：本轮交付的文件合计会超过 {config.DELIVERY_MAX_TOTAL_MB} MB，没有交付；请压缩或拆分")
+            if deferred_delivery:
+                failed.append(
+                    f"{name}：本任务交付箱的文件合计会超过 {config.DELIVERY_MAX_TOTAL_MB} MB，没有放入；请压缩或拆分"
+                )
+            else:
+                failed.append(
+                    f"{name}：本轮交付的文件合计会超过 {config.DELIVERY_MAX_TOTAL_MB} MB，没有交付；请压缩或拆分"
+                )
             continue
         outbox.push_file({"name": name, "data": item.data, "mime": guess_mime(name)})
         existing[name] = size
@@ -95,7 +117,9 @@ def publish_files(files: list) -> tuple[list[str], list[str]]:
     return delivered, failed
 
 
-def _run_code(get_sandbox: typing.Callable[[], typing.Any], code: str) -> typing.Any:
+def _run_code(
+    get_sandbox: typing.Callable[[], typing.Any], code: str, *, deferred_delivery: bool = False
+) -> typing.Any:
     """执行代码并把结果格式化成文本 / 多模态列表。
 
     get_sandbox 在调用时才取沙箱（测试会在运行时替换它）；绝不向外抛异常。
@@ -127,26 +151,39 @@ def _run_code(get_sandbox: typing.Callable[[], typing.Any], code: str) -> typing
     all_notes = list(res.notes)
 
     # 处理图片与多模态
-    sent_image_names, model_image_blocks, fail_notes = publish_images(res.images, res.notes)
+    sent_image_names, model_image_blocks, fail_notes = publish_images(
+        res.images, res.notes, deferred_delivery=deferred_delivery
+    )
     all_notes.extend(fail_notes)
 
     # 成品文件（仅 cloud）：非 cloud 下 res.files 永远为空，下面的输出与改动前逐字相同
     deliver = config.file_delivery_active()
     delivered_files: list[str] = []
     if deliver and getattr(res, "files", None):
-        delivered_files, file_fail_notes = publish_files(res.files)
+        delivered_files, file_fail_notes = publish_files(res.files, deferred_delivery=deferred_delivery)
         all_notes.extend(file_fail_notes)
 
     if sent_image_names:
-        sections.append(f"已向用户发送 {len(sent_image_names)} 张图片（{', '.join(sent_image_names)}）")
+        if deferred_delivery:
+            sections.append(
+                f"已将 {len(sent_image_names)} 张图片放进交付箱（{', '.join(sent_image_names)}）；"
+                "任务结束随汇报发送，想立刻发出请调 share_now"
+            )
+        else:
+            sections.append(f"已向用户发送 {len(sent_image_names)} 张图片（{', '.join(sent_image_names)}）")
 
     if delivered_files:
-        sections.append(f"已向用户交付文件：{'、'.join(delivered_files)}")
+        if deferred_delivery:
+            sections.append(
+                f"已放进交付箱的文件：{'、'.join(delivered_files)}；任务结束随汇报发送，想立刻发出请调 share_now"
+            )
+        else:
+            sections.append(f"已向用户交付文件：{'、'.join(delivered_files)}")
 
     # 未导出的非图片产物（cloud 下只列没能交付的）
     if res.other_files:
         items = [f"{name} ({size} 字节)" for name, size in res.other_files]
-        label = "未能交付的文件" if deliver else "未导出的非图片产物"
+        label = ("未能放进交付箱的文件" if deferred_delivery else "未能交付的文件") if deliver else "未导出的非图片产物"
         sections.append(f"{label}: {', '.join(items)}")
 
     # /work 顶层现有文件
@@ -175,22 +212,30 @@ def _run_code(get_sandbox: typing.Callable[[], typing.Any], code: str) -> typing
         return summary_text
 
 
-def build_execute_python_code(get_sandbox: typing.Callable[[], typing.Any], *, description: str):
+def build_execute_python_code(
+    get_sandbox: typing.Callable[[], typing.Any], *, description: str, deferred_delivery: bool = False
+):
     """用给定的沙箱取用函数与工具描述造一个 execute_python_code 工具（参数签名仍是 code: str）。"""
 
     def _execute(code: str) -> typing.Any:
-        return _run_code(get_sandbox, code)
+        return _run_code(get_sandbox, code, deferred_delivery=deferred_delivery)
 
     return StructuredTool.from_function(func=_execute, name="execute_python_code", description=description)
 
 
-def member_execute_python_description() -> str:
+def member_execute_python_description(*, deferred_delivery: bool = False) -> str:
     """member 版 execute_python_code 的工具描述：结构与 owner 版一致，但全部是云端事实；数字与联网句子调用时才从 config 现算。"""
     idle_minutes = max(1, (config.MODAL_IDLE_TIMEOUT_SECONDS + 30) // 60)
     net = (
         "沙箱不能联网，不能下载数据，也不能 pip install，只能用预装的库。"
         if config.MODAL_BLOCK_NETWORK
         else "沙箱可以联网，缺少的库可以 pip install。"
+    )
+    outputs_desc = (
+        "   - /work/outputs/：专用产物导出目录。保存到这里的图片和成品文件会放进交付箱（同名图片只留最新版），"
+        "任务结束时随汇报发送；想立刻发出请调用 share_now。"
+        if deferred_delivery
+        else "   - /work/outputs/：专用产物导出目录。图片保存到 /work/outputs/ 即自动发送给用户，同一文件每个版本只发一次。"
     )
     return (
         "在云端沙箱中执行 Python 代码，用于数学计算、数据处理与图表生成。\n\n"
@@ -200,8 +245,8 @@ def member_execute_python_description() -> str:
         "2. 目录布局：\n"
         f"   - /work：沙箱会话工作目录（HOME 及当前工作路径），可读可写，同一会话内跨多次工具调用保留；沙箱闲置约 {idle_minutes} 分钟后会被回收，"
         "文件随之丢失。变量不跨调用保留，但保存在 /work 中的文件会保留供后续调用读取。\n"
-        "   - /work/outputs/：专用产物导出目录。图片保存到 /work/outputs/ 即自动发送给用户，同一文件每个版本只发一次。"
-        "若需绘图，代码必须用 savefig 将图片保存到 '/work/outputs/<英文名>.png'，禁止调用 plt.show()。\n"
+        + outputs_desc
+        + "若需绘图，代码必须用 savefig 将图片保存到 '/work/outputs/<英文名>.png'，禁止调用 plt.show()。\n"
         f"3. 限制：单次执行默认 {config.MODAL_EXEC_TIMEOUT_SECONDS} 秒、上限 {config.MODAL_EXEC_MAX_TIMEOUT_SECONDS} 秒，"
         f"内存上限约 {config.MODAL_MEMORY_MB_LIMIT / 1024:g} GiB。"
         f"单次最多导出 {config.SANDBOX_MAX_IMAGES} 张图片（单张 ≤ {config.SANDBOX_MAX_IMAGE_MB}MB，总像素 ≤ 40M）。"
@@ -209,11 +254,12 @@ def member_execute_python_description() -> str:
     )
 
 
-def build_member_tools() -> list:
+def build_member_tools(*, deferred_delivery: bool = False) -> list:
     """member 的 CodeAgent 的工具：只有云端版 execute_python_code（沙箱由 ModalRoutedSandbox 按请求上下文路由，调用时才取）。"""
     return [
         build_execute_python_code(
             lambda: modal_sandbox.get_routed_sandbox(),
-            description=member_execute_python_description(),
+            description=member_execute_python_description(deferred_delivery=deferred_delivery),
+            deferred_delivery=deferred_delivery,
         )
     ]

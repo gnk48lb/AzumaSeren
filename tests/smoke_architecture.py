@@ -233,6 +233,7 @@ def test_d_prompt_uniqueness_and_identity():
         CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED,
         CLOUD_MAIN_AGENT_PROMPT_SCHED,
         CLOUD_SCHEDULED_MAIN_AGENT_PROMPT,
+        JOB_CODE_PROMPT,
     )
     from app.memory.extractor import MEMORY_EXTRACTOR_PROMPT, MEMORY_RECONCILER_PROMPT
     from app.runtime.cli_logger import _identify_agent
@@ -248,6 +249,7 @@ def test_d_prompt_uniqueness_and_identity():
     assert ident(map_agent.PROMPT) == "MapAgent"
     assert ident(code_agent.MEMBER_PROMPT) == "CodeAgent", "云端 CodeAgent 提示词要能被 cli_logger 识别"
     assert ident(code_agent.CLOUD_CODE_PROMPT) == "CodeAgent"
+    assert ident(JOB_CODE_PROMPT) == "CodeAgent", "job CodeAgent 提示词要能被 cli_logger 识别"
     for _p in (
         CLOUD_MAIN_AGENT_PROMPT_CODE,
         CLOUD_MAIN_AGENT_PROMPT_SCHED,

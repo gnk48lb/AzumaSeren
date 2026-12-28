@@ -132,6 +132,7 @@ files = [
     "app/utils",
     "app/tools/amap",
     "app/tools/job_report_tools.py",
+    "app/agents/job_agent.py",
     "app/infra/job_store.py",
     "app/infra/sqlite_base.py",
 ]

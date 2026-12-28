@@ -14,12 +14,28 @@
 （tests/smoke_architecture.py 的轻量导入测试会检查）。
 """
 
+from collections.abc import Collection
+
 from langchain.agents.middleware import (
     ModelCallLimitMiddleware,
     ToolCallLimitMiddleware,
 )
+from langchain_core.messages import ToolCall
 
 from app import config
+
+
+class ExemptToolCallLimitMiddleware(ToolCallLimitMiddleware):
+    """允许豁免指定工具名的 ToolCallLimitMiddleware：豁免工具既不计入预算也不被拦截。"""
+
+    def __init__(self, *, exempt_tools: Collection[str], **kwargs):
+        super().__init__(**kwargs)
+        self._exempt_tools = frozenset(exempt_tools)
+
+    def _matches_tool_filter(self, tool_call: ToolCall) -> bool:
+        if tool_call.get("name") in self._exempt_tools:
+            return False
+        return super()._matches_tool_filter(tool_call)
 
 
 def tool_limit_for(name: str) -> int:
@@ -27,11 +43,29 @@ def tool_limit_for(name: str) -> int:
     return config.SUBAGENT_TOOL_LIMITS.get(name, config.SUBAGENT_TOOL_LIMIT_DEFAULT)
 
 
-def build_budget_middleware(max_tool_calls: int) -> list:
-    """返回 [软停止, 硬停止] 两个中间件（每次调用都返回新实例）。"""
+def build_budget_middleware(
+    max_tool_calls: int,
+    *,
+    model_call_limit: int | None = None,
+    exempt_tools: Collection[str] = (),
+) -> list:
+    """返回 [软停止, 硬停止] 两个中间件（每次调用都返回新实例）。
+
+    model_call_limit 默认为 max_tool_calls + 2；exempt_tools 非空时用子类跳过这些工具的计数与拦截。
+    """
     if isinstance(max_tool_calls, bool) or not isinstance(max_tool_calls, int) or max_tool_calls < 1:
         raise ValueError(f"max_tool_calls 必须是 >= 1 的整数，收到: {max_tool_calls!r}")
+    hard_limit = max_tool_calls + 2 if model_call_limit is None else model_call_limit
+    if isinstance(hard_limit, bool) or not isinstance(hard_limit, int) or hard_limit < 1:
+        raise ValueError(f"model_call_limit 必须是 >= 1 的整数，收到: {hard_limit!r}")
+    soft: ToolCallLimitMiddleware
+    if exempt_tools:
+        soft = ExemptToolCallLimitMiddleware(
+            exempt_tools=exempt_tools, run_limit=max_tool_calls, exit_behavior="continue"
+        )
+    else:
+        soft = ToolCallLimitMiddleware(run_limit=max_tool_calls, exit_behavior="continue")
     return [
-        ToolCallLimitMiddleware(run_limit=max_tool_calls, exit_behavior="continue"),
-        ModelCallLimitMiddleware(run_limit=max_tool_calls + 2, exit_behavior="end"),
+        soft,
+        ModelCallLimitMiddleware(run_limit=hard_limit, exit_behavior="end"),
     ]
