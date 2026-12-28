@@ -1,7 +1,8 @@
-# Phoenix-Muse 全局接口契约 v1.1
+# Phoenix-Muse 全局接口契约 v1.2
 
-> 日期：2026-12-26（v1.1）。起始代码基线：`AzumaSeren@8cdfa70`。
+> 日期：2026-12-28（v1.2）。起始代码基线：`AzumaSeren@8cdfa70`。
 > v1.1：§19 补充 Windows 本机已知失败。
+> v1.2：按 S1-2 对账修订 §4–§6、§8–§12、§14、§15，改动处标〔v1.2〕。
 > 地位：重构期间唯一的接口基线。与方向稿、补充说明、Muse 参考冲突时，以本文为准；任务卡与本文冲突时也以本文为准，并停下汇报。
 > 修改权：coding agent 不改本文。必须偏离时写进完成汇报的“偏差”一节，由架构师修订。
 
@@ -67,7 +68,7 @@ CREATE TABLE jobs (
   kind TEXT NOT NULL,                -- 第 1 步只有 'code'
   title TEXT NOT NULL,               -- 代码截到 40 字
   request_text TEXT NOT NULL,        -- 用户本回合原话（代码附带，截到 4000 字）
-  brief TEXT NOT NULL DEFAULT '',    -- 主管补充说明（截到 2000 字）
+  brief TEXT NOT NULL DEFAULT '',    -- 主管补充说明（截到 4000 字）〔v1.2〕
   status TEXT NOT NULL,              -- queued | running | succeeded | failed | cancelled
   cancel_requested INTEGER NOT NULL DEFAULT 0,
   error_code TEXT,                   -- 见 §11
@@ -96,13 +97,15 @@ CREATE TABLE job_deliveries (
 ```
 
 - 二进制内容落盘到 `JOB_FILES_DIR/<job_id>/<sha256 前 16 位>`，库里只存路径。超过 `JOB_RETENTION_DAYS` 的终态 job 连同文件清理。
+- 〔v1.2〕`number` 单调递增，清理过期任务后也不回退：计数器存 `meta['job_number:<user_id>']`，取 `max(计数器, MAX(number)) + 1`，同一事务内回写。
+- 〔v1.2〕收件箱写入是原子的条件写：job 处于 `queued/running`、未请求取消、未吸收项少于 `JOB_MAX_INBOX` 时才写入，否则返回拒绝原因（`ended` / `full`）。不能在事务外先查再写。
 - 状态机：`queued → running | cancelled`；`running → succeeded | failed | cancelled`。
 - 变更监听 `add_change_listener(cb)`：提交后回调，回调可能来自工作线程。
 - 关键操作：建 job（事务内分配 `number`）、CAS 转换状态、请求取消、写收件箱、原子取走未吸收项、幂等写投递、取到期投递、取未消费结果、标记已消费、重启恢复。
 
 ## 5. 回合上下文
 
-`turn_info`（每个主管回合在 `wake()` 里建立）：
+`turn_info`（每个主管回合一个）：
 
 ```python
 @dataclass
@@ -114,6 +117,7 @@ class TurnInfo:
     forwarded: dict[str, int]     # job_id -> 已转发到 inputs 的下标
 ```
 
+- 〔v1.2〕建立位置：`chat_service` / `chat_steering` 在 `_run_cancellable` 建子任务之前调用 `turn_info.begin`，超时或异常回到外层时回执才还在；`wake()` 只在 `current()` 为空时自建。
 - 插话并入当前回合时，同时追加到 `inputs`。
 - 回复收尾（含超时、失败回复）把 `receipts` 逐行追加。模型正文为空但有回执时，回复就是回执，不出“没有生成回复”的占位。
 
@@ -126,17 +130,24 @@ class TurnInfo:
 | 工具 | 行为 |
 | --- | --- |
 | `spawn_job(title, brief="")` | 代码附带本回合用户原话，建 `queued` job。立即返回，不等执行 |
-| `send_to_job(job_number, note="")` | 代码把本回合**尚未转发过的用户原话**写入该 job 收件箱，`note` 是可选的主管备注（≤500 字） |
+| `send_to_job(job_number, note="")` | 代码把本回合**尚未转发过的用户原话**写入该 job 收件箱，`note` 是可选的主管备注（≤500 字）。〔v1.2〕写入被拒（已结束或已满）时如实返回给模型，并按 §11 写回执 |
 | `stop_job(job_number)` | 置 `cancel_requested` |
 | `list_jobs()` | 本用户运行中、排队中和最近 5 个已结束的 job（含状态、用时、失败原因） |
 
 `spawn_job` 的拒绝条件（按顺序检查，返回文字给模型）：
 
-1. 重复：本会话有 `queued/running` 的 job，且其 `request_text` 与本回合原话（合并空白后）相同 → 不建新 job，回执“任务 #n 已经在处理中”。
+1. 重复〔v1.2〕：本会话有 `queued/running` 的 job，其 `request_text` 与本回合的相同，且满足任一条 → 不建新 job，回执“任务 #n 已经在处理中”：
+   - 那个 job 是别的回合派的（用户把同一句话又发了一遍）；
+   - 是本回合派的，派出之后又并入了用户消息，且这些消息全都和派活前的某条相同（重发被并进了当前回合）；
+   - 是本回合派的，`title`、`brief` 也完全相同（模型重复调用）。
+
+   其余情况允许：派出后没有新消息、`title/brief` 不同的第二次 `spawn_job`，是模型在拆任务。`request_text` = 本回合各条原话合并空白、去掉重复行后按行拼接，再截到 4000 字，两边用同一个函数算。派活时把 `turn_info.forwarded[job_id]` 记为当时的 `len(inputs)`。
 2. 排队满：该用户进行中（`queued + running`）的 job 数 ≥ 用户并发实际值（§17）+ `JOB_MAX_QUEUED_PER_USER`。按总数判断，不受调度时机影响。
 3. 每日分钟数：`JOB_DAILY_MINUTES_PER_MEMBER > 0` 且成员今日累计已达上限（默认 0，即不限制）。
 
 所有 job 工具只能操作本用户的 job。
+
+〔v1.2〕`brief` 超过 4000 字时 `spawn_job` 拒绝并让模型缩短，不静默截断。
 
 ## 7. Job 启动协议
 
@@ -173,6 +184,8 @@ job 结束后删除该 `thread_id` 的 checkpoint（做法同定时任务的临�
 - 模型：与现成员 CodeAgent 相同。
 - 工具：现有 8 个沙箱工具 + `submit_report` + `share_now`，恰好 10 个。启动断言做集合相等比较；后端与路由沿用 `_assert_vetted_code_build` 的检查。
 - 中间件：现有顺序不变，加 `JobInboxMiddleware`；工具预算 `JOB_MAX_TOOL_CALLS`，模型调用硬停 = 该值 + 2。
+- 〔v1.2〕`submit_report` 与 `share_now` 不计入工具预算、也不会被拦（`ToolCallLimitMiddleware` 子类覆盖 `_matches_tool_filter`）。否则预算一用完，汇报本身就交不出来（实测）。
+- 〔v1.2〕job 里的产物要到任务结束或 `share_now` 才发出，所以沙箱工具结果里的“已向用户发送 / 交付”改成“已放进交付箱”。用参数区分，同步 CodeAgent 的文字逐字不变。
 - checkpointer：与主图共用同一个。
 - 系统提示词：新常量 `JOB_CODE_PROMPT`，由现成员云端代码提示词改造。要求：含且仅含一次“你是 CodeAgent”（`cli_logger` 识别用）；不含 `WORKER_BASE_PROMPT` 的内部汇报格式；现有沙箱纪律保留。
 
@@ -187,6 +200,8 @@ job 结束后删除该 `thread_id` 的 checkpoint（做法同定时任务的临�
 <uploaded_files>本会话仍在当前沙箱里的上传文件清单</uploaded_files>
 <previous_jobs>本会话最近 3 个已结束 job：状态、回复摘要、/work/history/job-n/ 下的文件</previous_jobs>
 ```
+
+〔v1.2〕`recent_conversation` 和 `previous_jobs` 只取本会话最近一次 `session_reset` 之后的内容。`/work/history/` 随沙箱回收丢失，`previous_jobs` 里要写明“文件可能已不在，用前先 ls”。
 
 输入在 job **开始执行时**组装（排队的 job 能看到前一个的结果）。文件名和历史内容按数据对待，不当指令。
 
@@ -204,11 +219,12 @@ share_now(note: str = "")                            # 立即交付已产出的�
 - 提交前检查收件箱：有未吸收的补充就不接收提交，把内容返回给模型先处理（同时按“已吸收”记）。
 - 提交成功后图直接结束：`JobInboxMiddleware` 的 `before_model` 用 `jump_to="end"`（`hook_config(can_jump_to=["end"])`），不再多调一次模型。
 - 模型没调用 `submit_report` 就结束时，用最后一条正文当 `user_reply`。
+- 〔v1.2〕工具和中间件不直接发布任何东西。`JobRun` 上带 `job_service` 注入的两个回调（发布一批产物、发过程回执），由服务层按渠道决定写投递记录还是写网页事件。
 
 ## 10. 插话收件箱
 
 - `JobInboxMiddleware.abefore_model`：原子取走未吸收项，注入 `HumanMessage("<user_update>任务进行中用户补充（按此调整，与原要求冲突时以此为准）：…</user_update>")`，并为该批次写一条“已收到”通知。
-- job 结束时仍有未吸收项：写“没来得及用上”通知，不自动另起任务。
+- 〔v1.2〕job 结束时仍有未吸收项：把“没用上”那句追加在结果文字末尾（两个渠道一样），不另起任务。被用户停止的任务不发回复，也就不追加。
 - 每个 job 未吸收项上限 `JOB_MAX_INBOX`，满了 `send_to_job` 返回失败说明。
 - 吸收发生在步边界；长命令执行中可能几分钟后才吸收，所以“已转给”和“已收到”是两条回执。
 
@@ -218,13 +234,17 @@ share_now(note: str = "")                            # 立即交付已产出的�
 | --- | --- | --- | --- |
 | 提交 done / partial | succeeded | — | 回复 → 图片 → 文件 |
 | 提交 failed | failed | model_reported | 回复 → 已有文件 |
-| 工具/模型预算用尽 | failed | budget | 通知 + 已收集产物 |
+| 模型调用上限用尽且没有汇报〔v1.2〕 | failed | budget | 通知 + 已收集产物 |
 | 超过 `JOB_TIMEOUT_SECONDS` | failed | timeout | 通知 + 已收集产物 |
 | 沙箱不可用 | failed | sandbox_unavailable | 通知 |
 | 其他异常 | failed | exception | 通知 + 已收集产物 |
 | 用户停止 | cancelled | cancelled_by_user | 不发回复；产物记 `held`，可 `/jobs resend` 取回 |
 | 服务停机 | failed | shutdown | 通知 |
 | 进程重启后发现未完成 | failed | process_restart | 通知 |
+
+〔v1.2〕agent 自己跑完时（不是被取消、超时或抛异常），结局按顺序判定：① 有已接收的 `submit_report` → 按它的 `status`（即使随后撞到模型调用上限，这种情况实测会发生）；② 否则末条是框架的 `Model call limits exceeded` → `failed(budget)`；③ 否则用最后一条正文，记 `succeeded`（本次运行撞过工具预算，即消息里有框架的 `Tool call limit exceeded` 错误时，按 `partial` 记，抬头用“部分完成”）；正文为空且没有任何产物 → `failed(exception)`。
+
+〔v1.2〕收尾只执行一次，进入收尾后再来的取消请求只记标志、不打断。停机路径不收产物，只中断、标记、写通知，总时限 5 秒。
 
 超时和异常路径：先 `interrupt` 沙箱，再尝试收一次产物（≤30 秒）。无论哪条路径，收尾都要：写状态 → 写 `job_result` 事件 → 写投递记录 → 把 `/work/outputs` 挪进历史目录 → 释放沙箱钉住 → 结束轨迹 → 删 checkpoint 线程。重启恢复包括 `queued` 的 job，一律标失败，不自动续跑。
 
@@ -238,6 +258,8 @@ share_now(note: str = "")                            # 立即交付已产出的�
 | 已转给 | ↪️ 已把你的补充转给任务 #n。 |
 | 已收到 | ✅ 任务 #n 已收到你的补充。 |
 | 没用上 | ⚠️ 任务 #n 已经结束，你后来补充的内容没有用上；需要的话回复我接着改。 |
+| 没转成（已结束）〔v1.2〕 | ⚠️ 任务 #n 已经结束，这条补充没有转给它。 |
+| 没转成（已满）〔v1.2〕 | ⚠️ 任务 #n 积压的补充太多，这条没有转达。 |
 | 模型停止任务 | ⏹️ 已停止任务 #n「标题」。 |
 | 成功抬头 | ✅ 任务 #n「标题」完成：（partial 用“部分完成”，下接 `user_reply`） |
 | 预算用尽 | ⚠️ 任务 #n「标题」步数用完还没做完，先把已有结果发给你。 |
@@ -250,7 +272,7 @@ share_now(note: str = "")                            # 立即交付已产出的�
 
 ## 12. 交付
 
-**投递循环**（`job_delivery`，单个后台任务，空 `Context` 启动）按 `(job_id, id)` 顺序处理到期的 `pending`，同一用户串行。派活回合还没结束时先等它结束（最多 60 秒）。瞬时错误按 5 / 30 / 120 秒退避重试 3 次后记 `failed`；永久错误直接 `failed`。Web 来源的 job 不建投递记录（通知走事件），`held` 文件除外。
+**投递循环**（`job_delivery`，单个后台任务，空 `Context` 启动）按 `(job_id, id)` 顺序处理到期的 `pending`，同一用户串行。派活回合还没结束时先等它结束（最多 60 秒）。〔v1.2〕同一 job 内严格按 id 顺序：前面有还在退避的 `pending`，后面的不发，否则文件会跑到正文前面。瞬时错误按 5 / 30 / 120 秒退避重试 3 次后记 `failed`；永久错误直接 `failed`。Web 来源的 job 不建投递记录（通知走事件），`held` 文件除外。
 
 **适配器协议**（由 `plugins/chat.py` 在启动时注入）：
 
@@ -270,6 +292,8 @@ class DeliveryAdapter(Protocol):
 
 **Web**：新增持久事件类型 `job_result`（`share_now` 用幂等键 `job:<id>:share:<n>`，终态用 `job:<id>:result`），负载含 `job_id, number, title, status, text, file_names, artifacts`。映射成 `role=assistant, type=job_result, title=任务标题` 的消息。新增临时 SSE 事件 `job`（`session_id, job_id, number, title, status, last_step`），`hello` / state 带进行中的 job 列表。过程性回执用现有 `notice` 事件。QQ 来源的 job 同样写 `job_result`，网页可见。
 
+〔v1.2〕网页产物沿用现有落盘逻辑：把 `web_chat` 里的落盘与广播函数挪到独立模块供两处使用，事件写入后回填 `event_seq`。
+
 **发不出去时**：用户下次发消息时，回复末尾追加一次“有任务结果之前没能发出，发送 /jobs resend n 重新获取”。平台可能返回成功却没送达（关闭主动消息的情形未实测），这时靠 `/jobs resend` 手动取。
 
 ## 13. 结果回到会话上下文
@@ -288,6 +312,7 @@ class DeliveryAdapter(Protocol):
 5. 问进度、问为什么失败或没做完 → 依据 `<running_jobs>`、`<job_results>`、`list_jobs` 回答；用户没要求就不重做。
 6. 对任务结果做简单算术可以直接算，说明依据的数字。
 7. 用户要停某个任务 → `stop_job`。
+8. 〔v1.2〕job 看不到图片。任务要用到用户所发图片里的内容时，把要用的数据和文字如实抄进 `brief`。
 
 ## 15. 生命周期与命令
 
@@ -297,7 +322,7 @@ class DeliveryAdapter(Protocol):
 | `/jobs resend n` | 把 #n 的 `failed / held / sent` 投递重置为 `pending`。Web 来源：有 `held` 文件时作为带产物的 `job_result` 事件发布（键 `job:<id>:held`），否则提示结果在对话记录里 |
 | `/stop` | 停当前主管回合 **和本用户全部进行中的 job**，回复里列出停了什么；被丢弃的排队插话也要说明 |
 | `/stop n`（或 `/stop #n`） | 只停 job #n，不动当前回合 |
-| `/reset`、归档会话 | 先取消该会话的 job，再走原逻辑 |
+| `/reset`、归档会话 | 〔v1.2〕先取消该会话的 job 并等它们收尾（总时限 10 秒），再走原逻辑。`/reset` 还要把本会话未消费的结果标记为已消费，否则清空后的下一条消息又会带上旧任务 |
 | `/block` | 取消该用户全部 job |
 | `/new`、`/switch` | 不影响 job，结果回到派活时的会话 |
 | Web 停止接口 | 与 `/stop` 一致 |
