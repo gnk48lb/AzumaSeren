@@ -91,6 +91,8 @@ def _normalize_channel(channel: str | None) -> str:
         return "web"
     if c == "scheduled":
         return "scheduled"
+    if c == "job":
+        return "job"
     return "chat"
 
 
@@ -575,7 +577,14 @@ def _resolve_trace() -> _TurnTrace | None:
     return None
 
 
-def start_turn(user_text: str, *, image_count: int = 0, channel: str = "chat") -> None:
+def start_turn(
+    user_text: str,
+    *,
+    image_count: int = 0,
+    channel: str = "chat",
+    parent_turn: str = "",
+    job_number: int | None = None,
+) -> None:
     """记录回合开始事件并激活本回合的轨迹上下文。任何异常都只 WARNING 一次。"""
     if not _trace_enabled():
         return
@@ -594,19 +603,22 @@ def start_turn(user_text: str, *, image_count: int = 0, channel: str = "chat") -
             _active_traces[turn] = trace
         _current_trace.set(trace)
         max_chars = _field_max_chars()
-        trace.write(
-            {
-                "event": "turn_start",
-                "turn": turn,
-                "sid": sid,
-                "uid": uid,
-                "channel": norm_channel,
-                "deploy_mode": str(getattr(config, "DEPLOY_MODE", "")),
-                "git": redact.git_short_sha() or "",
-                "user_text": _sanitize_str(str(user_text or ""), max_chars),
-                "image_count": int(image_count or 0),
-            }
-        )
+        record: dict[str, Any] = {
+            "event": "turn_start",
+            "turn": turn,
+            "sid": sid,
+            "uid": uid,
+            "channel": norm_channel,
+            "deploy_mode": str(getattr(config, "DEPLOY_MODE", "")),
+            "git": redact.git_short_sha() or "",
+            "user_text": _sanitize_str(str(user_text or ""), max_chars),
+            "image_count": int(image_count or 0),
+        }
+        if parent_turn:
+            record["parent_turn"] = str(parent_turn)
+        if job_number is not None:
+            record["job_number"] = int(job_number)
+        trace.write(record)
     except Exception as e:
         _warn_once(e)
 

@@ -490,10 +490,32 @@ def test_end_turn_is_idempotent_and_memory_extractor_attributed(trace_env):
     (trace_file,) = _read_traces(trace_env)
     events = _load_events(trace_file)
     assert events[0]["channel"] == "scheduled"
+    assert "parent_turn" not in events[0] and "job_number" not in events[0]
     assert [e for e in events if e["event"] == "llm_end"][0]["agent"] == "MemoryExtractor"
     turn_ends = [e for e in events if e["event"] == "turn_end"]
     assert len(turn_ends) == 1
     assert turn_ends[0]["outcome"] == "ok" and turn_ends[0]["reply_text"] == "done"
+
+
+def test_job_channel_and_parent_turn_metadata(trace_env):
+    with logctx.log_scope(session_id="sid-job-1", user_id="u12345678", turn="job_abcdef012345"):
+        trace_recorder.start_turn(
+            "<job>任务 #3：汇总报表</job>",
+            channel="job",
+            parent_turn="p00112",
+            job_number=3,
+        )
+        trace_recorder.end_turn(reply_text="完成", outcome="ok", elapsed=0.5)
+
+    (trace_file,) = _read_traces(trace_env)
+    assert trace_file.name.endswith("-job_abcdef012345.jsonl")
+    events = _load_events(trace_file)
+    assert events[0]["event"] == "turn_start"
+    assert events[0]["channel"] == "job"
+    assert events[0]["turn"] == "job_abcdef012345"
+    assert events[0]["parent_turn"] == "p00112"
+    assert events[0]["job_number"] == 3
+    assert events[-1]["event"] == "turn_end" and events[-1]["outcome"] == "ok"
 
 
 def test_tool_end_classifies_error_and_nonzero_exit(trace_env):

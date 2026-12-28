@@ -35,6 +35,7 @@ EVENT_FILE_UPLOADED = (
 EVENT_SCHEDULED_PUSH = (
     "scheduled_push"  # 系统按定时任务主动推给用户的内容：同样不是入站事件，给回溯与“接着聊刚才那条提醒”用
 )
+EVENT_JOB_RESULT = "job_result"  # 后台 job 的阶段性分享与终态结果：非入站事件（不触发 wake），给网页历史与会话回溯用
 
 _SCHEMA_VERSION = 3
 # v1 的单一指针键；v2 起每个用户一个键：f"{_ACTIVE_KEY}:{user_id}"
