@@ -44,10 +44,11 @@ DELIVERY_STATUSES = ("pending", "sent", "failed", "held")
 
 TITLE_MAX_CHARS = 40
 REQUEST_TEXT_MAX_CHARS = 4000
-BRIEF_MAX_CHARS = 2000
+BRIEF_MAX_CHARS = 4000
 ERROR_DETAIL_MAX_CHARS = 500
 
 _JOB_ID_RE = re.compile(r"job_[0-9a-f]{12}")
+_JOB_NUMBER_META_PREFIX = "job_number:"
 _RESTART_ERROR_DETAIL = "服务重启，任务被中断"
 
 _SCHEMA = """
@@ -170,6 +171,18 @@ class InboxItem:
     text: str
     created_at: float
     absorbed_at: float | None
+
+
+@dataclass(frozen=True)
+class InboxAddResult:
+    """收件箱原子条件写结果：ok 为真时 item 非空且 reason 为 None；失败时 reason 为 'ended' 或 'full'。"""
+
+    item: InboxItem | None
+    reason: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.item is not None
 
 
 @dataclass(frozen=True)
@@ -423,8 +436,21 @@ class JobStore(SqliteStore):
         ts = time.time() if now is None else float(now)
 
         with self._tx() as c:
-            number = int(
-                c.execute("SELECT COALESCE(MAX(number), 0) + 1 FROM jobs WHERE user_id = ?", (user_id,)).fetchone()[0]
+            meta_key = f"{_JOB_NUMBER_META_PREFIX}{user_id}"
+            meta_row = c.execute("SELECT value FROM meta WHERE key = ?", (meta_key,)).fetchone()
+            counter = 0
+            if meta_row is not None and meta_row["value"] is not None:
+                try:
+                    counter = max(0, int(meta_row["value"]))
+                except (TypeError, ValueError):
+                    counter = 0
+            max_existing = int(
+                c.execute("SELECT COALESCE(MAX(number), 0) FROM jobs WHERE user_id = ?", (user_id,)).fetchone()[0]
+            )
+            number = max(counter, max_existing) + 1
+            c.execute(
+                "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (meta_key, str(number)),
             )
             job_id = "job_" + uuid.uuid4().hex[:12]
             c.execute(
@@ -542,20 +568,18 @@ class JobStore(SqliteStore):
 
     # ── 状态机与进度 ──────────────────────────────────────────
 
-    def transition_status(
-        self,
+    @staticmethod
+    def _transition_locked(
+        c: sqlite3.Connection,
         job_id: str,
         to_status: str,
+        sources: tuple[str, ...],
         *,
-        from_statuses: str | tuple[str, ...] | None = None,
         error_code: str | None = None,
         error_detail: str | None = None,
         report_json: str | None = None,
-        now: float | None = None,
+        ts: float,
     ) -> Job | None:
-        """按状态机做 CAS 转换：非法 (from, to) 直接抛 InvalidTransitionError；前置状态不匹配返回 None。"""
-        sources = _normalize_sources(to_status, from_statuses)
-        ts = time.time() if now is None else float(now)
         assignments = ["status = ?"]
         params: list[object] = [to_status]
         if to_status == "running":
@@ -578,16 +602,97 @@ class JobStore(SqliteStore):
         params.append(job_id)
         params.extend(sources)
 
+        updated = c.execute(
+            f"UPDATE jobs SET {', '.join(assignments)} WHERE id = ? AND status IN ({placeholders})",
+            params,
+        ).rowcount
+        if not updated:
+            return None
+        return _job_from_row(c.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())
+
+    @staticmethod
+    def _drain_inbox_locked(c: sqlite3.Connection, job_id: str, ts: float) -> list[InboxItem]:
+        rows = c.execute(
+            "SELECT * FROM job_inbox WHERE job_id = ? AND absorbed_at IS NULL ORDER BY id",
+            (job_id,),
+        ).fetchall()
+        if not rows:
+            return []
+        ids = [int(r["id"]) for r in rows]
+        placeholders = ",".join("?" for _ in ids)
+        c.execute(
+            f"UPDATE job_inbox SET absorbed_at = ? WHERE id IN ({placeholders}) AND absorbed_at IS NULL",
+            [ts, *ids],
+        )
+        updated_rows = c.execute(
+            f"SELECT * FROM job_inbox WHERE id IN ({placeholders}) ORDER BY id",
+            ids,
+        ).fetchall()
+        return [_inbox_from_row(r) for r in updated_rows]
+
+    def transition_status(
+        self,
+        job_id: str,
+        to_status: str,
+        *,
+        from_statuses: str | tuple[str, ...] | None = None,
+        error_code: str | None = None,
+        error_detail: str | None = None,
+        report_json: str | None = None,
+        now: float | None = None,
+    ) -> Job | None:
+        """按状态机做 CAS 转换：非法 (from, to) 直接抛 InvalidTransitionError；前置状态不匹配返回 None。"""
+        sources = _normalize_sources(to_status, from_statuses)
+        ts = time.time() if now is None else float(now)
         with self._tx() as c:
-            updated = c.execute(
-                f"UPDATE jobs SET {', '.join(assignments)} WHERE id = ? AND status IN ({placeholders})",
-                params,
-            ).rowcount
-            if not updated:
+            job = self._transition_locked(
+                c,
+                job_id,
+                to_status,
+                sources,
+                error_code=error_code,
+                error_detail=error_detail,
+                report_json=report_json,
+                ts=ts,
+            )
+            if job is None:
                 return None
-            job = _job_from_row(c.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone())
         self._notify()
         return job
+
+    def finish_job(
+        self,
+        job_id: str,
+        to_status: str,
+        *,
+        from_statuses: str | tuple[str, ...] | None = "running",
+        error_code: str | None = None,
+        error_detail: str | None = None,
+        report_json: str | None = None,
+        now: float | None = None,
+    ) -> tuple[Job | None, list[InboxItem]]:
+        """同一事务内把 job CAS 转成终态并原子取走全部未吸收的收件箱项。
+        目标状态必须是终态；前置状态不匹配时返回 (None, []) 且不碰收件箱。"""
+        if to_status not in TERMINAL_STATUSES:
+            raise ValueError(f"finish_job 目标状态必须是终态，收到: {to_status!r}")
+        sources = _normalize_sources(to_status, from_statuses)
+        ts = time.time() if now is None else float(now)
+        with self._tx() as c:
+            job = self._transition_locked(
+                c,
+                job_id,
+                to_status,
+                sources,
+                error_code=error_code,
+                error_detail=error_detail,
+                report_json=report_json,
+                ts=ts,
+            )
+            if job is None:
+                return None, []
+            leftovers = self._drain_inbox_locked(c, job_id, ts)
+        self._notify()
+        return job, leftovers
 
     def update_progress(
         self,
@@ -632,16 +737,36 @@ class JobStore(SqliteStore):
 
     # ── 收件箱 ────────────────────────────────────────────────
 
-    def add_inbox_item(self, job_id: str, text: str, *, now: float | None = None) -> InboxItem:
+    def add_inbox_item(
+        self, job_id: str, text: str, *, max_items: int | None = None, now: float | None = None
+    ) -> InboxAddResult:
+        """在 BEGIN IMMEDIATE 事务内原子条件写入收件箱。
+        仅当 job 处于 queued/running、未请求取消、未吸收项少于上限时写入；
+        否则返回 InboxAddResult(None, 'ended' | 'full')。"""
         ts = time.time() if now is None else float(now)
+        limit = config.JOB_MAX_INBOX if max_items is None else max(1, int(max_items))
         with self._tx() as c:
+            row = c.execute(
+                "SELECT status, cancel_requested FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None or str(row["status"]) not in ACTIVE_STATUSES or int(row["cancel_requested"]) != 0:
+                return InboxAddResult(item=None, reason="ended")
+            pending = int(
+                c.execute(
+                    "SELECT COUNT(*) FROM job_inbox WHERE job_id = ? AND absorbed_at IS NULL",
+                    (job_id,),
+                ).fetchone()[0]
+            )
+            if pending >= limit:
+                return InboxAddResult(item=None, reason="full")
             cur = c.execute(
                 "INSERT INTO job_inbox(job_id, text, created_at) VALUES (?,?,?)",
                 (job_id, str(text), ts),
             )
             item = _inbox_from_row(c.execute("SELECT * FROM job_inbox WHERE id = ?", (cur.lastrowid,)).fetchone())
         self._notify()
-        return item
+        return InboxAddResult(item=item, reason=None)
 
     def count_unabsorbed_inbox(self, job_id: str) -> int:
         with self._lock:
@@ -655,23 +780,7 @@ class JobStore(SqliteStore):
         """在单个 BEGIN IMMEDIATE 事务内原子取出并标记未吸收项，每条最多被取走一次。"""
         ts = time.time() if now is None else float(now)
         with self._tx() as c:
-            rows = c.execute(
-                "SELECT * FROM job_inbox WHERE job_id = ? AND absorbed_at IS NULL ORDER BY id",
-                (job_id,),
-            ).fetchall()
-            if not rows:
-                return []
-            ids = [int(r["id"]) for r in rows]
-            placeholders = ",".join("?" for _ in ids)
-            c.execute(
-                f"UPDATE job_inbox SET absorbed_at = ? WHERE id IN ({placeholders}) AND absorbed_at IS NULL",
-                [ts, *ids],
-            )
-            updated_rows = c.execute(
-                f"SELECT * FROM job_inbox WHERE id IN ({placeholders}) ORDER BY id",
-                ids,
-            ).fetchall()
-        return [_inbox_from_row(r) for r in updated_rows]
+            return self._drain_inbox_locked(c, job_id, ts)
 
     # ── 投递记录 ──────────────────────────────────────────────
 

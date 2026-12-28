@@ -59,8 +59,14 @@ def test_schema_version_and_truncation(store: JobStore):
     assert job.number == 1 and job.status == "queued" and job.is_active and not job.is_terminal
     assert len(job.title) == 40
     assert len(job.request_text) == 4000
-    assert len(job.brief) == 2000
+    assert len(job.brief) == 3000
     assert job.target_id == "OPENID1234" and job.parent_turn == "abc123" and job.spawn_seq == 7
+
+
+def test_brief_max_chars_is_4000(store: JobStore):
+    assert job_store.BRIEF_MAX_CHARS == 4000
+    job = _create(store, brief="补" * 4500, now=101.0)
+    assert len(job.brief) == 4000
 
 
 def test_future_schema_version_rejected(tmp_path):
@@ -262,6 +268,124 @@ def test_purge_expired_deletes_only_old_terminal_jobs_and_files(store: JobStore)
     assert store.get_job(fresh_done.id) is not None and d_fresh.blob_path and os.path.exists(d_fresh.blob_path)
     assert store.get_job(old_queued.id) is not None
     assert store.get_job(old_running.id) is not None and d_run.blob_path and os.path.exists(d_run.blob_path)
+
+
+def test_job_number_monotonic_after_purge(store: JobStore):
+    """清理过期任务后编号不得回退到 #1。"""
+    now = 30 * 86400.0
+    j1 = _create(store, title="一", now=1.0)
+    j2 = _create(store, title="二", now=2.0)
+    assert (j1.number, j2.number) == (1, 2)
+    store.transition_status(j1.id, "running", now=3.0)
+    store.transition_status(j1.id, "succeeded", now=4.0)
+    store.transition_status(j2.id, "running", now=5.0)
+    store.transition_status(j2.id, "succeeded", now=6.0)
+    assert store.purge_expired(now=now, retention_days=14) == 2
+    j3 = _create(store, title="三", now=now)
+    assert j3.number == 3
+    other = _create(store, user_id=U2, title="异用户", now=now)
+    assert other.number == 1
+
+
+def test_add_inbox_item_conditional_guards(store: JobStore, monkeypatch):
+    """已结束、已请求取消、不存在或积压已满时，原子条件写必须拒绝。"""
+    monkeypatch.setattr(config, "JOB_MAX_INBOX", 2)
+
+    missing = store.add_inbox_item("job_000000000000", "无此任务", now=1.0)
+    assert not missing.ok and missing.item is None and missing.reason == "ended"
+
+    j_ok = _create(store, title="正常", now=2.0)
+    r1 = store.add_inbox_item(j_ok.id, "补充1", now=3.0)
+    r2 = store.add_inbox_item(j_ok.id, "补充2", now=4.0)
+    r3 = store.add_inbox_item(j_ok.id, "补充3", now=5.0)
+    assert r1.ok and r1.item is not None and r1.reason is None
+    assert r2.ok and r2.item is not None and r2.reason is None
+    assert not r3.ok and r3.item is None and r3.reason == "full"
+    assert store.count_unabsorbed_inbox(j_ok.id) == 2
+
+    # 消费后恢复可写
+    drained = store.drain_inbox(j_ok.id, now=6.0)
+    assert [it.text for it in drained] == ["补充1", "补充2"]
+    r4 = store.add_inbox_item(j_ok.id, "补充4", now=7.0)
+    assert r4.ok and r4.item is not None
+
+    # 已请求取消 -> ended
+    store.request_cancel(j_ok.id)
+    r_cancel_req = store.add_inbox_item(j_ok.id, "取消中补充", now=8.0)
+    assert not r_cancel_req.ok and r_cancel_req.reason == "ended"
+
+    # 终态 -> ended
+    j_done = _create(store, title="已完成", now=9.0)
+    store.transition_status(j_done.id, "running", now=10.0)
+    store.transition_status(j_done.id, "succeeded", now=11.0)
+    r_done = store.add_inbox_item(j_done.id, "结束后补充", now=12.0)
+    assert not r_done.ok and r_done.reason == "ended"
+    assert store.count_unabsorbed_inbox(j_done.id) == 0
+
+
+def test_finish_job_atomic_with_inbox(store: JobStore):
+    """finish_job 在同一事务内转终态并取走未吸收项；重复调用返回 (None, [])。"""
+    job = _create(store, title="原子收尾", now=1.0)
+    store.transition_status(job.id, "running", from_statuses="queued", now=2.0)
+    assert store.add_inbox_item(job.id, "未读补充1", now=3.0).ok
+    assert store.add_inbox_item(job.id, "未读补充2", now=4.0).ok
+
+    finished, leftovers = store.finish_job(
+        job.id,
+        "succeeded",
+        from_statuses="running",
+        report_json='{"status":"done"}',
+        now=10.0,
+    )
+    assert finished is not None and finished.status == "succeeded" and finished.finished_at == 10.0
+    assert [it.text for it in leftovers] == ["未读补充1", "未读补充2"]
+    assert all(it.absorbed_at == 10.0 for it in leftovers)
+    assert store.count_unabsorbed_inbox(job.id) == 0
+
+    # 再调一次返回 (None, [])，且此后写收件箱被拒
+    again, again_items = store.finish_job(job.id, "failed", error_code="exception", now=11.0)
+    assert again is None and again_items == []
+    assert store.add_inbox_item(job.id, "晚到", now=12.0).reason == "ended"
+
+
+def test_inbox_concurrent_add_and_finish_no_silent_loss(store: JobStore):
+    """并发写入与 finish_job 交错时，每条补充要么进入 leftovers，要么被拒绝。"""
+    job = _create(store, title="并发交错", now=1.0)
+    store.transition_status(job.id, "running", now=2.0)
+    total = 20
+    barrier = threading.Barrier(total + 1)
+    accepted: list[str] = []
+    rejected: list[str] = []
+    lock = threading.Lock()
+    finished_leftovers: list[str] = []
+
+    def writer(i: int):
+        text = f"msg-{i}"
+        barrier.wait()
+        res = store.add_inbox_item(job.id, text, max_items=100, now=10.0 + i)
+        with lock:
+            if res.ok:
+                accepted.append(text)
+            else:
+                assert res.reason == "ended"
+                rejected.append(text)
+
+    def finisher():
+        barrier.wait()
+        done, items = store.finish_job(job.id, "succeeded", from_statuses="running", now=50.0)
+        assert done is not None
+        finished_leftovers.extend(it.text for it in items)
+
+    with ThreadPoolExecutor(max_workers=total + 1) as pool:
+        futs = [pool.submit(writer, i) for i in range(total)]
+        futs.append(pool.submit(finisher))
+        for f in futs:
+            f.result()
+
+    # 所有被接受写入的补充，最终都必须出现在 leftovers 中（无静默丢失）
+    assert sorted(accepted) == sorted(finished_leftovers)
+    assert len(accepted) + len(rejected) == total
+    assert store.count_unabsorbed_inbox(job.id) == 0
 
 
 def test_unconsumed_results_and_user_listing(store: JobStore):
