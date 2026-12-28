@@ -1,8 +1,9 @@
-# Phoenix-Muse 全局接口契约 v1.2
+# Phoenix-Muse 全局接口契约 v1.3
 
-> 日期：2026-12-28（v1.2）。起始代码基线：`AzumaSeren@8cdfa70`。
+> 日期：2026-12-28（v1.3）。起始代码基线：`AzumaSeren@8cdfa70`。
 > v1.1：§19 补充 Windows 本机已知失败。
 > v1.2：按 S1-2 对账修订 §4–§6、§8–§12、§14、§15，改动处标〔v1.2〕。
+> v1.3：按 S1-3 计划评审修订 §4、§8、§10–§13，改动处标〔v1.3〕。
 > 地位：重构期间唯一的接口基线。与方向稿、补充说明、Muse 参考冲突时，以本文为准；任务卡与本文冲突时也以本文为准，并停下汇报。
 > 修改权：coding agent 不改本文。必须偏离时写进完成汇报的“偏差”一节，由架构师修订。
 
@@ -99,6 +100,7 @@ CREATE TABLE job_deliveries (
 - 二进制内容落盘到 `JOB_FILES_DIR/<job_id>/<sha256 前 16 位>`，库里只存路径。超过 `JOB_RETENTION_DAYS` 的终态 job 连同文件清理。
 - 〔v1.2〕`number` 单调递增，清理过期任务后也不回退：计数器存 `meta['job_number:<user_id>']`，取 `max(计数器, MAX(number)) + 1`，同一事务内回写。
 - 〔v1.2〕收件箱写入是原子的条件写：job 处于 `queued/running`、未请求取消、未吸收项少于 `JOB_MAX_INBOX` 时才写入，否则返回拒绝原因（`ended` / `full`）。不能在事务外先查再写。
+- 〔v1.3〕job 进入终态与取走未吸收项在同一事务里完成（`finish_job`）。分两步做，夹在中间写入的补充既进不了结果也不会被拒。
 - 状态机：`queued → running | cancelled`；`running → succeeded | failed | cancelled`。
 - 变更监听 `add_change_listener(cb)`：提交后回调，回调可能来自工作线程。
 - 关键操作：建 job（事务内分配 `number`）、CAS 转换状态、请求取消、写收件箱、原子取走未吸收项、幂等写投递、取到期投递、取未消费结果、标记已消费、重启恢复。
@@ -183,11 +185,14 @@ job 结束后删除该 `thread_id` 的 checkpoint（做法同定时任务的临�
 
 - 模型：与现成员 CodeAgent 相同。
 - 工具：现有 8 个沙箱工具 + `submit_report` + `share_now`，恰好 10 个。启动断言做集合相等比较；后端与路由沿用 `_assert_vetted_code_build` 的检查。
-- 中间件：现有顺序不变，加 `JobInboxMiddleware`；工具预算 `JOB_MAX_TOOL_CALLS`，模型调用硬停 = 该值 + 2。
+- 中间件：现有顺序不变，`JobInboxMiddleware` 放在两个预算中间件之后〔v1.3〕；工具预算 `JOB_MAX_TOOL_CALLS`，模型调用硬停 = 该值 + 8〔v1.3〕。
+  - `before_model` 按列表顺序执行。放在预算前面，撞到模型上限时补充会被取走却没发给模型。
+  - `share_now` 和被退回的 `submit_report` 不占工具预算，但占模型调用次数，原来的 +2 不够。
 - 〔v1.2〕`submit_report` 与 `share_now` 不计入工具预算、也不会被拦（`ToolCallLimitMiddleware` 子类覆盖 `_matches_tool_filter`）。否则预算一用完，汇报本身就交不出来（实测）。
 - 〔v1.2〕job 里的产物要到任务结束或 `share_now` 才发出，所以沙箱工具结果里的“已向用户发送 / 交付”改成“已放进交付箱”。用参数区分，同步 CodeAgent 的文字逐字不变。
+- 〔v1.3〕job 里的图片按来源文件名只交付最新版（和文件的同名覆盖一致）；同步 CodeAgent 不变。
 - checkpointer：与主图共用同一个。
-- 系统提示词：新常量 `JOB_CODE_PROMPT`，由现成员云端代码提示词改造。要求：含且仅含一次“你是 CodeAgent”（`cli_logger` 识别用）；不含 `WORKER_BASE_PROMPT` 的内部汇报格式；现有沙箱纪律保留。
+- 系统提示词：新常量 `JOB_CODE_PROMPT`，由现成员云端代码提示词改造。要求：含且仅含一次“你是 CodeAgent”（`cli_logger` 识别用）；不含 `WORKER_BASE_PROMPT` 的内部汇报格式；现有沙箱纪律保留。〔v1.3〕写明任务中不能向用户提问：信息不足按最合理的理解做并在回复里说明假设，实在做不了就以 `failed` 汇报缺什么。
 
 任务输入是一条 `HumanMessage`，只放非空块：
 
@@ -223,7 +228,7 @@ share_now(note: str = "")                            # 立即交付已产出的�
 
 ## 10. 插话收件箱
 
-- `JobInboxMiddleware.abefore_model`：原子取走未吸收项，注入 `HumanMessage("<user_update>任务进行中用户补充（按此调整，与原要求冲突时以此为准）：…</user_update>")`，并为该批次写一条“已收到”通知。
+- `JobInboxMiddleware.abefore_model`：原子取走未吸收项，注入 `HumanMessage("<user_update>任务进行中用户补充（按此调整，与原要求冲突时以此为准）：…</user_update>")`，并为该批次写一条“已收到”通知。〔v1.3〕chat 渠道写投递记录（`notice:inbox_received:<n>`），Web 渠道由 S1-4 接事件。
 - 〔v1.2〕job 结束时仍有未吸收项：把“没用上”那句追加在结果文字末尾（两个渠道一样），不另起任务。被用户停止的任务不发回复，也就不追加。
 - 每个 job 未吸收项上限 `JOB_MAX_INBOX`，满了 `send_to_job` 返回失败说明。
 - 吸收发生在步边界；长命令执行中可能几分钟后才吸收，所以“已转给”和“已收到”是两条回执。
@@ -246,6 +251,14 @@ share_now(note: str = "")                            # 立即交付已产出的�
 
 〔v1.2〕收尾只执行一次，进入收尾后再来的取消请求只记标志、不打断。停机路径不收产物，只中断、标记、写通知，总时限 5 秒。
 
+〔v1.3〕收尾细则：
+
+- 结果文字由代码拼：抬头 + `user_reply`（+“未核实：…”）（+“没用上”）；失败类用下表文案。
+- 收尾各步单独兜异常，任何一步失败都不能挡住释放钉住和腾出并发名额。名额到轮转、释放做完才算空出。
+- `cancel_job` 线程安全（S1-6 的工具可能在线程里调）：“是否已进入收尾”的判断和 `cancel()` 一起在事件循环线程上做。停机也一样，正在收尾的 job 只等不打断。
+- 停机路径也不做轮转，残留产物由下一个 job 开始前的轮转挪走；`queued` 的 job 不处理，留给重启恢复。
+- 被停止的任务（含排队中被停的）也写 `job_result` 事件，`text` 为空。
+
 超时和异常路径：先 `interrupt` 沙箱，再尝试收一次产物（≤30 秒）。无论哪条路径，收尾都要：写状态 → 写 `job_result` 事件 → 写投递记录 → 把 `/work/outputs` 挪进历史目录 → 释放沙箱钉住 → 结束轨迹 → 删 checkpoint 线程。重启恢复包括 `queued` 的 job，一律标失败，不自动续跑。
 
 ### 回执文案
@@ -265,8 +278,10 @@ share_now(note: str = "")                            # 立即交付已产出的�
 | 预算用尽 | ⚠️ 任务 #n「标题」步数用完还没做完，先把已有结果发给你。 |
 | 超时 | ⚠️ 任务 #n「标题」超时已停止，先把已有结果发给你。 |
 | 出错 | ❌ 任务 #n「标题」执行出错，没有完成。 |
+| 模型报告失败〔v1.3〕 | ❌ 任务 #n「标题」没有完成：（下接 `user_reply`） |
+| 沙箱不可用〔v1.3〕 | ❌ 任务 #n「标题」没有完成：代码沙箱暂时不可用，请稍后再试。 |
 | 重启 | ⚠️ 服务重启，任务 #n「标题」被中断，需要的话请重新发一次。 |
-| 停机 | ⚠️ 服务正在停机，任务 #n「标题」被中断。 |
+| 停机〔v1.3〕 | 与“重启”同一句（这条通知实际要到重启后才发得出去） |
 
 由命令发起的取消（`/stop`、`/reset`、归档、拉黑）只在命令回复里列出，不另发通知。
 
@@ -294,11 +309,13 @@ class DeliveryAdapter(Protocol):
 
 〔v1.2〕网页产物沿用现有落盘逻辑：把 `web_chat` 里的落盘与广播函数挪到独立模块供两处使用，事件写入后回填 `event_seq`。
 
-**发不出去时**：用户下次发消息时，回复末尾追加一次“有任务结果之前没能发出，发送 /jobs resend n 重新获取”。平台可能返回成功却没送达（关闭主动消息的情形未实测），这时靠 `/jobs resend` 手动取。
+〔v1.3〕`text` 和 `artifacts` 都为空的 `job_result`（被停止的任务）不渲染成回复气泡。
+
+**发不出去时**：用户下次发消息时，回复末尾追加一次“有任务结果之前没能发出，发送 /jobs resend n 重新获取”。平台可能返回成功却没送达（关闭主动消息的情形未实测），这时靠 `/jobs resend` 手动取。〔v1.3〕过程回执（`notice:inbox_received:*`）发不出去不提醒。
 
 ## 13. 结果回到会话上下文
 
-- **惰性注入**：下一条用户消息进来时，把本会话 `context_consumed_at IS NULL` 的终态 job 拼成 `<job_results>` 块，放进该 `HumanMessage`（做法同 `<scheduled_push_context>`）。内容：编号、标题、状态、`user_reply`、`key_points`、文件名，并注明“已经发给用户”。回合成功收尾后标记已消费。不用事件日志边界推断，只用这个游标。
+- **惰性注入**：下一条用户消息进来时，把本会话 `context_consumed_at IS NULL` 的终态 job 拼成 `<job_results>` 块，放进该 `HumanMessage`（做法同 `<scheduled_push_context>`）。内容：编号、标题、状态、`user_reply`、`key_points`、文件名，并注明“已经发给用户”〔v1.3：被停止的任务改注“用户已停止，没有发送结果”〕。回合成功收尾后标记已消费。不用事件日志边界推断，只用这个游标。
 - **运行中清单**：`RunningJobsMiddleware` 在每次模型调用时，把 `<running_jobs>`（编号、状态、标题、已用时、最近步骤）拼到请求副本里最后一条 `HumanMessage` 上，**不写进 state**。只能用 `wrap_model_call` 类钩子；`before_* / after_*` 会新增图节点，挤占主图 60 步上限。
 - `trace_view` 剥离上下文标签的正则加上 `job_results`、`running_jobs`。
 - 会话导出与历史检索包含 `job_result` 事件。
