@@ -207,6 +207,7 @@ async def wake(session_id: str, *, turn_start: float | None = None, raw_id: str 
     progress_ch = progress_token = None
     turn_ok = False
     reminded_failed_delivery = False
+    reminded_failed_job_ids: list[str] = []
     try:
         if _steering_active():
             # 运行中插话：中间件与发前复查靠它拉取这一轮运行期间到达的补充；游标由它精确推进（见最外层 finally）
@@ -239,8 +240,9 @@ async def wake(session_id: str, *, turn_start: float | None = None, raw_id: str 
                         if not reminded_failed_delivery:
                             reminded_failed_delivery = True
                             try:
-                                failed_jobs = job_store.get_job_store().claim_unreminded_failed_jobs(user_id)
-                                for _jid, number in failed_jobs:
+                                failed_jobs = job_store.get_job_store().list_unreminded_failed_jobs(user_id)
+                                for jid, number in failed_jobs:
+                                    reminded_failed_job_ids.append(jid)
                                     turn_info.add_receipt(
                                         f"⚠️ 有任务结果之前没能发出，发送 /jobs resend {number} 重新获取。"
                                     )
@@ -249,7 +251,15 @@ async def wake(session_id: str, *, turn_start: float | None = None, raw_id: str 
                         ev_text = str(ev.payload.get("text", "")).strip() if isinstance(ev.payload, dict) else ""
                         if ev_text:
                             info.inputs.append(ev_text)
-                        reply = await _run_user_message(session_id, user_id, ev, agent, cfg, started)
+                        reply = await _run_user_message(
+                            session_id,
+                            user_id,
+                            ev,
+                            agent,
+                            cfg,
+                            started,
+                            reminded_failed_job_ids=reminded_failed_job_ids,
+                        )
                     elif ev.type == "approval":
                         reply = await _run_approval(session_id, user_id, ev, agent, cfg, started)
             finally:
@@ -321,7 +331,14 @@ def _steer_enrich(session_id: str, user_id: str):
 
 
 async def _run_user_message(
-    session_id: str, user_id: str, ev: Any, agent: Any, cfg: dict, turn_start: float
+    session_id: str,
+    user_id: str,
+    ev: Any,
+    agent: Any,
+    cfg: dict,
+    turn_start: float,
+    *,
+    reminded_failed_job_ids: Sequence[str] = (),
 ) -> ChatReply:
     payload = ev.payload
     text = str(payload.get("text", ""))
@@ -374,6 +391,7 @@ async def _run_user_message(
         turn_start,
         memory_text,
         injected_job_ids=injected_job_ids,
+        reminded_failed_job_ids=reminded_failed_job_ids,
     )
 
 
@@ -541,13 +559,38 @@ def _strip_job_tag(text: str) -> str:
     return str(text or "").replace("</job_results>", "＜/job_results＞").replace("<job_results>", "＜job_results＞")
 
 
+def _delivery_status_note(job: job_store.Job, deliveries: Sequence[job_store.JobDelivery] | None) -> str:
+    """按契约 §13〔v1.4〕计算结果送达说明（过程回执不算）。"""
+    if job.status == "cancelled":
+        return "用户已停止，没有发送结果"
+    if job.channel == "web":
+        return "已显示在网页对话里"
+    if deliveries is None:
+        return "投递状态未知"
+    relevant = [d for d in deliveries if not d.dedupe_key.startswith("notice:inbox_received:")]
+    if not relevant:
+        return "尚未发送"
+    if any(d.status == "failed" for d in relevant):
+        return f"有内容没发出，可发 /jobs resend {job.number}"
+    if any(d.status == "pending" for d in relevant):
+        return "还在发送"
+    if all(d.status == "sent" for d in relevant):
+        return "已发给用户"
+    return "尚未发送"
+
+
 def _format_job_results_context(store: job_store.JobStore, jobs: Sequence[job_store.Job]) -> str:
-    """按契约 §13〔v1.3〕把未消费的终态 job 拼成 <job_results> 背景块。"""
+    """按契约 §13〔v1.4〕把未消费的终态 job 拼成 <job_results> 背景块。"""
     entries: list[str] = []
     for job in jobs:
+        deliveries: list[job_store.JobDelivery] | None
+        try:
+            deliveries = store.get_deliveries(job.id)
+        except Exception:
+            deliveries = None
         status_label = f"{job.status}({job.error_code})" if job.error_code else job.status
         title = _strip_job_tag(job.title)
-        note = "用户已停止，没有发送结果" if job.status == "cancelled" else "已经发给用户"
+        note = _delivery_status_note(job, deliveries)
         lines = [f"- 任务 #{job.number}「{title}」（状态：{status_label}；{note}）"]
         user_reply = ""
         key_points: list[str] = []
@@ -572,13 +615,10 @@ def _format_job_results_context(store: job_store.JobStore, jobs: Sequence[job_st
             lines.append(f"  原因：{_strip_job_tag(job.error_detail)}")
         if key_points:
             lines.append("  要点：" + "；".join(_strip_job_tag(kp) for kp in key_points))
-        try:
-            deliveries = store.get_deliveries(job.id)
+        if deliveries:
             file_names = [d.filename for d in deliveries if d.kind == "file" and d.filename]
             if file_names:
                 lines.append("  文件：" + "、".join(_strip_job_tag(n) for n in file_names))
-        except Exception:
-            pass
         entries.append("\n".join(lines))
     return (
         "<job_results>\n"
@@ -661,6 +701,22 @@ async def _run_memory_extract(memory_text: str, user_id: str) -> None:
         await extractor.extract_and_store_memory(memory_text, user_id=user_id)
 
 
+async def _mark_job_round_done(
+    injected_job_ids: Sequence[str],
+    reminded_failed_job_ids: Sequence[str],
+) -> None:
+    if injected_job_ids:
+        try:
+            await asyncio.to_thread(job_store.get_job_store().mark_results_consumed, injected_job_ids)
+        except Exception as cons_err:
+            logger.warning(f"⚠️ [job] 标记任务结果已消费失败（非致命）: {type(cons_err).__name__}")
+    if reminded_failed_job_ids:
+        try:
+            await asyncio.to_thread(job_store.get_job_store().mark_failed_jobs_reminded, reminded_failed_job_ids)
+        except Exception as rem_err:
+            logger.warning(f"⚠️ [job] 标记失败投递已提醒失败（非致命）: {type(rem_err).__name__}")
+
+
 async def _finalize_round(
     session_id: str,
     user_id: str,
@@ -670,6 +726,7 @@ async def _finalize_round(
     memory_text: str | None,
     *,
     injected_job_ids: Sequence[str] = (),
+    reminded_failed_job_ids: Sequence[str] = (),
 ) -> ChatReply:
     """回合收尾：镜像事件日志、检查中断状态、提取最终回复、收集发件箱图片并调度后台记忆提取。"""
     store = session_store.get_store()
@@ -690,6 +747,7 @@ async def _finalize_round(
         # 挂起态（原话 + 已产生的图片）落库，重启后用户回复 Y/N 仍能恢复；不做任何 checkpoint 清理
         store.save_turn_state(session_id, memory_text, pending_images)
         store.emit_event(session_id, "approval_request", {"text": warning})
+        await _mark_job_round_done(injected_job_ids, reminded_failed_job_ids)
         cli_logger.log_hitl_status("SUSPEND", warning)
         cli_logger.log_turn_end(warning, len(pending_images), True, time.perf_counter() - turn_start)
         return ChatReply(
@@ -739,11 +797,7 @@ async def _finalize_round(
                 await artifact_sink.bind_seq(ids, emitted_seq)
         except Exception as bind_err:
             logger.warning(f"⚠️ [web_artifacts] 回填事件序号失败（非致命）: {type(bind_err).__name__}")
-    if injected_job_ids:
-        try:
-            await asyncio.to_thread(job_store.get_job_store().mark_results_consumed, injected_job_ids)
-        except Exception as cons_err:
-            logger.warning(f"⚠️ [job] 标记任务结果已消费失败（非致命）: {type(cons_err).__name__}")
+    await _mark_job_round_done(injected_job_ids, reminded_failed_job_ids)
     store.clear_turn_state(session_id)
 
     try:

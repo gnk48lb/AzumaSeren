@@ -4,9 +4,10 @@
 - 投递循环以 contextvars.Context() 空上下文启动，按 (job_id, id) 顺序串行处理到期 pending；
 - 同一 job 内严格按 id 顺序：前面有仍在退避的 pending 时，后面的图片/文件不抢先；
 - 瞬时错误按 5 / 30 / 120 秒退避重试 3 次后记 failed；永久错误直接 failed；
-- 派活回合尚未结束时先等待其结束（最多 60 秒）；
+- 派活回合尚未结束时跳过该 job（从首次发现起最多等 60 秒，不阻塞其他 job），有推迟项时短间隔复查；
+- dedupe / too_long / url_rejected 文字按定时任务规则改写一次后立即重发，图片和文件直接记 failed；
 - 文字传给适配器前经 defang_file_names 处理本 job 的文件名；
-- Web 产物发布复用 web_artifacts，事件幂等写入后回填 event_seq 并广播 artifact。
+- Web 产物发布复用 web_artifacts，事件幂等写入后回填 event_seq（不再广播临时 artifact 事件）。
 """
 
 import asyncio
@@ -20,11 +21,14 @@ from typing import Any, Literal, Protocol, cast
 from app import config
 from app.infra import job_store, session_store
 from app.services import scheduler_service, web_artifacts, web_hub
+from app.utils import schedule_time
 from app.utils.files import defang_file_names
+from app.utils.text import URL_REGEX
 
 logger = logging.getLogger(__name__)
 
 _RETRY_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 30.0, 120.0)
+_REWRITE_ERROR_KINDS = frozenset({"dedupe", "too_long", "url_rejected"})
 _PARENT_TURN_WAIT_SECONDS = 60.0
 _PARENT_TURN_POLL_SECONDS = 0.05
 _IDLE_POLL_SECONDS = 30.0
@@ -114,8 +118,9 @@ def _persist_and_emit_job_result_event(
     persist_web_artifacts: bool = True,
     loop: asyncio.AbstractEventLoop | None = None,
 ) -> int | None:
-    """幂等写入 job_result 事件；开启 Web 且有产物时先落盘写 descriptors，再回填 event_seq 并广播 artifact。
+    """幂等写入 job_result 事件；开启 Web 且有产物时先落盘写 descriptors，再回填 event_seq。
 
+    不广播临时 artifact 事件：job_result 消息本身已携带产物描述符，回合外广播 artifact 会让网页常驻保存提示。
     重复写入同一 event_key 时直接返回 None，不产生重复事件或孤立产物。
     """
     if sessions.has_event_key(job.session_id, event_key):
@@ -153,14 +158,6 @@ def _persist_and_emit_job_result_event(
                 web_artifacts.bind_artifact_event_seq(ids, emitted_seq)
             except Exception as e:
                 logger.warning(f"[job_delivery] 回填 job 产物 event_seq 失败 job={job.id}: {type(e).__name__}")
-
-        def _broadcast_artifacts() -> None:
-            try:
-                web_artifacts.emit_and_describe_artifacts(job.user_id, job.session_id, saved_items)
-            except Exception as e:
-                logger.warning(f"[job_delivery] 广播 job artifact SSE 失败 job={job.id}: {type(e).__name__}")
-
-        _dispatch_on_loop(loop if loop is not None else _service._loop, _broadcast_artifacts)
     return emitted_seq
 
 
@@ -278,6 +275,8 @@ class JobDeliveryService:
         self._is_turn_active: Callable[[str], bool] = _default_is_turn_active
         self._parent_wait_seconds: float = _PARENT_TURN_WAIT_SECONDS
         self._waited_parent_turns: set[str] = set()
+        self._parent_wait_deadlines: dict[str, float] = {}
+        self._has_deferred = False
 
     def start(
         self,
@@ -300,6 +299,8 @@ class JobDeliveryService:
         self._is_turn_active = is_turn_active if is_turn_active is not None else _default_is_turn_active
         self._parent_wait_seconds = max(0.0, float(parent_wait_seconds))
         self._waited_parent_turns.clear()
+        self._parent_wait_deadlines.clear()
+        self._has_deferred = False
 
         store = job_store.get_job_store()
         store.add_change_listener(self.notify)
@@ -327,6 +328,8 @@ class JobDeliveryService:
         self._wake = None
         self._loop = None
         self._waited_parent_turns.clear()
+        self._parent_wait_deadlines.clear()
+        self._has_deferred = False
 
     def notify(self) -> None:
         loop = self._loop
@@ -371,81 +374,136 @@ class JobDeliveryService:
         try:
             due_at = job_store.get_job_store().next_due_delivery_at()
         except Exception:
-            return _IDLE_POLL_SECONDS
+            return _PARENT_TURN_POLL_SECONDS if self._has_deferred else _IDLE_POLL_SECONDS
         if due_at is None:
-            return _IDLE_POLL_SECONDS
-        return min(_IDLE_POLL_SECONDS, max(0.05, due_at - self._clock()))
+            return _PARENT_TURN_POLL_SECONDS if self._has_deferred else _IDLE_POLL_SECONDS
+        delay = min(_IDLE_POLL_SECONDS, max(0.05, due_at - self._clock()))
+        if self._has_deferred:
+            return min(delay, _PARENT_TURN_POLL_SECONDS)
+        return delay
+
+    def _should_defer_parent_turn(self, parent_turn: str) -> bool:
+        """派活回合仍在进行且未超过 60 秒等待上限时返回 True（不原地睡，仅跳过该 job）。"""
+        if not parent_turn or parent_turn in self._waited_parent_turns:
+            return False
+        if not self._is_turn_active(parent_turn):
+            self._parent_wait_deadlines.pop(parent_turn, None)
+            return False
+        if self._parent_wait_seconds <= 0:
+            self._parent_wait_deadlines.pop(parent_turn, None)
+            self._waited_parent_turns.add(parent_turn)
+            return False
+        now = self._clock()
+        deadline = self._parent_wait_deadlines.get(parent_turn)
+        if deadline is None:
+            deadline = now + self._parent_wait_seconds
+            self._parent_wait_deadlines[parent_turn] = deadline
+        if now < deadline:
+            return True
+        self._parent_wait_deadlines.pop(parent_turn, None)
+        self._waited_parent_turns.add(parent_turn)
+        logger.warning(f"[job_delivery] 等待派活回合结束超时 turn={parent_turn[:8]}，继续投递")
+        return False
 
     async def drain_due_once(self) -> bool:
-        """处理一轮到期投递（每 job 每次只取队头一条，避免同 job 后项越过退避中的前项）。"""
+        """处理一轮到期投递（每 job 每次只取队头一条；派活回合进行中的 job 本轮跳过，不阻塞别的 job）。"""
         adapter = self._adapter
         if adapter is None or self._stopping:
+            self._has_deferred = False
             return False
         store = job_store.get_job_store()
         due = store.list_due_deliveries(now=self._clock(), limit=_BATCH_LIMIT)
         if not due:
+            self._has_deferred = False
             return False
         seen_jobs: set[str] = set()
         did_work = False
+        deferred = False
         for item in due:
             if self._stopping:
                 break
             if item.job_id in seen_jobs:
                 continue
             seen_jobs.add(item.job_id)
-            did_work = True
-            await self._deliver_one(store, adapter, item)
+            sent = await self._deliver_one(store, adapter, item)
+            if sent is None:
+                deferred = True
+            else:
+                did_work = True
+        self._has_deferred = deferred
         return did_work
 
-    async def _wait_parent_turn(self, parent_turn: str) -> None:
-        if not parent_turn or parent_turn in self._waited_parent_turns:
-            return
-        if not self._is_turn_active(parent_turn):
-            return
-        deadline = self._clock() + self._parent_wait_seconds
-        while not self._stopping and self._is_turn_active(parent_turn):
-            remaining = deadline - self._clock()
-            if remaining <= 0:
-                logger.warning(f"[job_delivery] 等待派活回合结束超时 turn={parent_turn[:8]}，继续投递")
-                break
-            await self._sleep(min(_PARENT_TURN_POLL_SECONDS, remaining))
-        self._waited_parent_turns.add(parent_turn)
+    def _rewrite_text_for_error(self, text: str, kind: str) -> str:
+        if kind == "dedupe":
+            return f"{text}\n[{schedule_time.fmt_local(self._clock())}]"
+        if kind == "too_long":
+            return text[: max(100, len(text) // 2)] + scheduler_service._TRUNCATED_SUFFIX
+        return URL_REGEX.sub("（链接已省略）", text)
 
     async def _deliver_one(
         self,
         store: job_store.JobStore,
         adapter: DeliveryAdapter,
         item: job_store.JobDelivery,
-    ) -> None:
+    ) -> bool | None:
+        """投递单条记录。返回 True 表示已尝试处理（无论成败），返回 None 表示因派活回合未结束而本轮跳过。"""
         job = store.get_job(item.job_id)
         if job is None:
             store.update_delivery_status(item.id, status="failed", attempts=item.attempts + 1, error="job not found")
-            return
+            return True
         if job.channel != "chat" or not job.target_id:
             store.update_delivery_status(item.id, status="failed", attempts=item.attempts + 1, error="invalid target")
-            return
+            return True
 
-        await self._wait_parent_turn(job.parent_turn)
+        if self._should_defer_parent_turn(job.parent_turn):
+            return None
         if self._stopping:
-            return
+            return False
+
+        if item.kind == "text":
+            raw_text = item.text or ""
+            if not raw_text:
+                store.update_delivery_status(item.id, status="sent", attempts=item.attempts + 1, sent_at=self._clock())
+                return True
+            file_names = [d.filename for d in store.get_deliveries(job.id) if d.kind == "file" and d.filename]
+            sent_text = defang_file_names(raw_text, file_names)
+            attempts = item.attempts
+            adjusted: set[str] = set()
+            while True:
+                attempts += 1
+                try:
+                    await adapter.push_text(job.target_id, sent_text)
+                except asyncio.CancelledError:
+                    raise
+                except scheduler_service.PushError as e:
+                    if e.kind in _REWRITE_ERROR_KINDS:
+                        if e.kind in adjusted:
+                            self._handle_failure(store, job, item, kind=e.kind, error=str(e), attempts=attempts)
+                            return True
+                        adjusted.add(e.kind)
+                        sent_text = self._rewrite_text_for_error(sent_text, e.kind)
+                        logger.warning(
+                            f"[job_delivery] 投递文字遇 {e.kind}，改写后立即重发 job={job.id} key={item.dedupe_key}"
+                        )
+                        continue
+                    self._handle_failure(store, job, item, kind=e.kind, error=str(e), attempts=attempts)
+                    return True
+                except Exception as e:
+                    self._handle_failure(
+                        store, job, item, kind="transient", error=f"{type(e).__name__}: {e}", attempts=attempts
+                    )
+                    return True
+                store.update_delivery_status(item.id, status="sent", attempts=attempts, sent_at=self._clock())
+                logger.info(f"[job_delivery] 投递成功 job={job.id} key={item.dedupe_key} kind={item.kind}")
+                return True
 
         try:
-            if item.kind == "text":
-                raw_text = item.text or ""
-                if not raw_text:
-                    store.update_delivery_status(
-                        item.id, status="sent", attempts=item.attempts + 1, sent_at=self._clock()
-                    )
-                    return
-                file_names = [d.filename for d in store.get_deliveries(job.id) if d.kind == "file" and d.filename]
-                safe_text = defang_file_names(raw_text, file_names)
-                await adapter.push_text(job.target_id, safe_text)
-            elif item.kind == "image":
+            if item.kind == "image":
                 if not item.blob_path:
                     store.update_delivery_status(
                         item.id, status="failed", attempts=item.attempts + 1, error="missing blob_path"
                     )
-                    return
+                    return True
                 try:
                     data = store.read_blob(item.blob_path)
                 except (OSError, ValueError) as e:
@@ -455,14 +513,14 @@ class JobDeliveryService:
                         attempts=item.attempts + 1,
                         error=f"blob unreadable: {type(e).__name__}",
                     )
-                    return
+                    return True
                 await adapter.push_image(job.target_id, data)
             elif item.kind == "file":
                 if not item.blob_path:
                     store.update_delivery_status(
                         item.id, status="failed", attempts=item.attempts + 1, error="missing blob_path"
                     )
-                    return
+                    return True
                 try:
                     data = store.read_blob(item.blob_path)
                 except (OSError, ValueError) as e:
@@ -472,7 +530,7 @@ class JobDeliveryService:
                         attempts=item.attempts + 1,
                         error=f"blob unreadable: {type(e).__name__}",
                     )
-                    return
+                    return True
                 await adapter.push_file(
                     job.target_id,
                     item.filename or "file",
@@ -483,18 +541,19 @@ class JobDeliveryService:
                 store.update_delivery_status(
                     item.id, status="failed", attempts=item.attempts + 1, error=f"unknown kind: {item.kind}"
                 )
-                return
+                return True
         except asyncio.CancelledError:
             raise
         except scheduler_service.PushError as e:
             self._handle_failure(store, job, item, kind=e.kind, error=str(e))
-            return
+            return True
         except Exception as e:
             self._handle_failure(store, job, item, kind="transient", error=f"{type(e).__name__}: {e}")
-            return
+            return True
 
         store.update_delivery_status(item.id, status="sent", attempts=item.attempts + 1, sent_at=self._clock())
         logger.info(f"[job_delivery] 投递成功 job={job.id} key={item.dedupe_key} kind={item.kind}")
+        return True
 
     def _handle_failure(
         self,
@@ -504,28 +563,33 @@ class JobDeliveryService:
         *,
         kind: str,
         error: str,
+        attempts: int | None = None,
     ) -> None:
-        attempts = item.attempts + 1
-        if kind == "permanent":
-            store.update_delivery_status(item.id, status="failed", attempts=attempts, error=error)
-            logger.warning(f"[job_delivery] 投递永久失败 job={job.id} key={item.dedupe_key} err={error}")
+        total_attempts = (item.attempts + 1) if attempts is None else attempts
+        if kind == "permanent" or kind in _REWRITE_ERROR_KINDS:
+            store.update_delivery_status(item.id, status="failed", attempts=total_attempts, error=error)
+            logger.warning(
+                f"[job_delivery] 投递不可重试失败 job={job.id} key={item.dedupe_key} kind={kind} err={error}"
+            )
             return
-        if attempts <= len(_RETRY_BACKOFF_SECONDS):
-            delay = _RETRY_BACKOFF_SECONDS[attempts - 1]
+        if total_attempts <= len(_RETRY_BACKOFF_SECONDS):
+            delay = _RETRY_BACKOFF_SECONDS[total_attempts - 1]
             store.update_delivery_status(
                 item.id,
                 status="pending",
-                attempts=attempts,
+                attempts=total_attempts,
                 next_attempt_at=self._clock() + delay,
                 error=error,
             )
             logger.warning(
                 f"[job_delivery] 投递瞬时失败将重试 job={job.id} key={item.dedupe_key} "
-                f"attempts={attempts} delay={delay}s"
+                f"attempts={total_attempts} delay={delay}s"
             )
             return
-        store.update_delivery_status(item.id, status="failed", attempts=attempts, error=error)
-        logger.warning(f"[job_delivery] 投递重试耗尽记失败 job={job.id} key={item.dedupe_key} attempts={attempts}")
+        store.update_delivery_status(item.id, status="failed", attempts=total_attempts, error=error)
+        logger.warning(
+            f"[job_delivery] 投递重试耗尽记失败 job={job.id} key={item.dedupe_key} attempts={total_attempts}"
+        )
 
 
 _service = JobDeliveryService()

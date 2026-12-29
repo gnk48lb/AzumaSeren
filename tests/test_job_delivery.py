@@ -298,12 +298,14 @@ async def test_backoff_blocks_following_image_and_file_in_same_job(env):
     assert [c[0] for c in adapter.calls] == ["text", "text", "image", "file"]
 
 
-async def test_delivery_waits_for_parent_turn_up_to_cap(env):
-    """派活回合未结束时投递循环等待，结束后立即投递；超时后放行且不阻塞。"""
+async def test_delivery_defers_parent_turn_without_blocking_other_jobs(env):
+    """两个任务：一个的派活回合进行中，另一个的结果立即发出；前者回合结束或超时（用注入时钟计 60 秒）后才发出。"""
     jstore, sstore = env["jstore"], env["sstore"]
     sid = sstore.create_session("s", user_id=U1).id
-    job = _make_job(jstore, sid, title="等父回合", parent_turn="pturn-1")
-    jstore.enqueue_delivery(job_id=job.id, dedupe_key="report", kind="text", text="done", next_attempt_at=0.0)
+    j_wait = _make_job(jstore, sid, title="等父回合", parent_turn="pturn-1")
+    j_free = _make_job(jstore, sid, title="立即发出", parent_turn="pturn-2")
+    jstore.enqueue_delivery(job_id=j_wait.id, dedupe_key="report", kind="text", text="wait-msg", next_attempt_at=0.0)
+    jstore.enqueue_delivery(job_id=j_free.id, dedupe_key="report", kind="text", text="free-msg", next_attempt_at=0.0)
 
     clock = _FakeClock(start=1000.0)
     adapter = _FakeAdapter()
@@ -312,12 +314,116 @@ async def test_delivery_waits_for_parent_turn_up_to_cap(env):
     svc._clock = clock
     svc._sleep = clock.sleep
     svc._stopping = False
-    svc._parent_wait_seconds = 0.2
-    svc._is_turn_active = lambda tid: tid == "pturn-1" and clock.now < 1000.1
+    svc._parent_wait_seconds = 60.0
+    svc._is_turn_active = lambda tid: tid == "pturn-1"
 
+    # 第 1 轮：j_wait 被跳过，j_free 立即发出，且投递循环没有原地 sleep
     assert await svc.drain_due_once() is True
-    assert clock.now >= 1000.1
-    assert len(adapter.calls) == 1
+    assert clock.sleeps == []
+    assert adapter.calls == [("text", (OID1, "free-msg"))]
+    assert svc._next_wait_seconds() == job_delivery._PARENT_TURN_POLL_SECONDS
+
+    # 第 2 轮（只剩 j_wait 且回合仍在跑）：返回 False 不空转，仍短间隔复查
+    clock.now = 1059.0
+    assert await svc.drain_due_once() is False
+    assert adapter.calls == [("text", (OID1, "free-msg"))]
+    assert svc._next_wait_seconds() == job_delivery._PARENT_TURN_POLL_SECONDS
+
+    # 到达 60 秒上限：j_wait 放行发出
+    clock.now = 1060.0
+    assert await svc.drain_due_once() is True
+    assert adapter.calls == [("text", (OID1, "free-msg")), ("text", (OID1, "wait-msg"))]
+    assert svc._has_deferred is False
+
+    # 另一个任务回合提前结束时也立即发出（不等 60 秒）
+    j_early = _make_job(jstore, sid, title="提前结束", parent_turn="pturn-3")
+    jstore.enqueue_delivery(job_id=j_early.id, dedupe_key="report", kind="text", text="early-msg", next_attempt_at=0.0)
+    active = {"pturn-3": True}
+    svc._is_turn_active = lambda tid: active.get(tid, False)
+    assert await svc.drain_due_once() is False
+    active["pturn-3"] = False
+    assert await svc.drain_due_once() is True
+    assert adapter.calls[-1] == ("text", (OID1, "early-msg"))
+
+
+async def test_rewrite_errors_dedupe_too_long_url_rejected(env):
+    """dedupe / too_long / url_rejected：文字改写一次后立即重发（仍失败记 failed）；图片和文件直接记 failed。"""
+    jstore, sstore = env["jstore"], env["sstore"]
+    sid = sstore.create_session("s", user_id=U1).id
+
+    j_dedupe_ok = _make_job(jstore, sid, title="dedupe-ok")
+    j_dedupe_fail = _make_job(jstore, sid, title="dedupe-fail")
+    j_long_ok = _make_job(jstore, sid, title="long-ok")
+    j_url_ok = _make_job(jstore, sid, title="url-ok")
+    j_img_fail = _make_job(jstore, sid, title="img-fail")
+    j_file_fail = _make_job(jstore, sid, title="file-fail")
+
+    jstore.enqueue_delivery(job_id=j_dedupe_ok.id, dedupe_key="report", kind="text", text="相同内容")
+    jstore.enqueue_delivery(job_id=j_dedupe_fail.id, dedupe_key="report", kind="text", text="总是重复")
+    long_body = "甲" * 400
+    jstore.enqueue_delivery(job_id=j_long_ok.id, dedupe_key="report", kind="text", text=long_body)
+    jstore.enqueue_delivery(job_id=j_url_ok.id, dedupe_key="report", kind="text", text="查看 https://example.com/a")
+    jstore.enqueue_delivery(
+        job_id=j_img_fail.id, dedupe_key="image:1", kind="image", data=_png_bytes(), mime="image/png"
+    )
+    jstore.enqueue_delivery(job_id=j_file_fail.id, dedupe_key="file:a.txt:1", kind="file", data=b"hi", filename="a.txt")
+
+    sent_texts: list[str] = []
+    seen_once: set[str] = set()
+
+    async def handler(kind, _openid, *args):
+        if kind == "text":
+            txt = args[0]
+            sent_texts.append(txt)
+            if txt == "相同内容":
+                raise scheduler_service.PushError("dedupe", 40054005, "dup")
+            if "总是重复" in txt:
+                raise scheduler_service.PushError("dedupe", 40054005, "dup again")
+            if len(txt) == 400:
+                raise scheduler_service.PushError("too_long", 40054007, "too long")
+            if "https://example.com/a" in txt:
+                raise scheduler_service.PushError("url_rejected", 40054010, "bad url")
+            return
+        if kind == "image":
+            seen_once.add("image")
+            raise scheduler_service.PushError("dedupe", 40054005, "img dup")
+        if kind == "file":
+            seen_once.add("file")
+            raise scheduler_service.PushError("url_rejected", 40054010, "file url")
+
+    clock = _FakeClock(start=1700000000.0)
+    adapter = _FakeAdapter(handler=handler)
+    svc = job_delivery.get_delivery_service()
+    svc._adapter = adapter
+    svc._clock = clock
+    svc._sleep = clock.sleep
+    svc._stopping = False
+    svc._is_turn_active = lambda _t: False
+
+    while await svc.drain_due_once():
+        pass
+
+    assert jstore.get_deliveries(j_dedupe_ok.id)[0].status == "sent"
+    assert jstore.get_deliveries(j_dedupe_ok.id)[0].attempts == 2
+    assert any(re.search(r"相同内容\n\[\d{2}-\d{2} \d{2}:\d{2}\]", t) for t in sent_texts)
+
+    assert jstore.get_deliveries(j_dedupe_fail.id)[0].status == "failed"
+    assert jstore.get_deliveries(j_dedupe_fail.id)[0].attempts == 2
+
+    assert jstore.get_deliveries(j_long_ok.id)[0].status == "sent"
+    assert jstore.get_deliveries(j_long_ok.id)[0].attempts == 2
+    assert any(t == long_body[:200] + scheduler_service._TRUNCATED_SUFFIX for t in sent_texts)
+
+    assert jstore.get_deliveries(j_url_ok.id)[0].status == "sent"
+    assert jstore.get_deliveries(j_url_ok.id)[0].attempts == 2
+    assert "查看 （链接已省略）" in sent_texts
+
+    # 图片和文件遇到三类错误直接 failed，不重试
+    d_img = jstore.get_deliveries(j_img_fail.id)[0]
+    d_file = jstore.get_deliveries(j_file_fail.id)[0]
+    assert d_img.status == "failed" and d_img.attempts == 1
+    assert d_file.status == "failed" and d_file.attempts == 1
+    assert seen_once == {"image", "file"}
 
 
 def _load_chat_plugin():
@@ -528,7 +634,7 @@ async def test_web_job_result_history_sse_artifacts_dedupe_and_cancelled_not_ren
             item = sub.queue.get_nowait()
             if item is not None:
                 received_events.append(item.event)
-        assert "artifact" in received_events
+        assert "artifact" not in received_events
         assert "job" in received_events
         assert "notice" in received_events
     finally:
@@ -657,18 +763,23 @@ async def test_context_reinjection_once_retries_on_failure_and_preserves_midturn
         assert "任务甲" in seen_prompts[0] and "总额 100" in seen_prompts[0]
         assert "用户已停止，没有发送结果" in seen_prompts[0]
         assert jstore.get_job(j1.id).context_consumed_at is None
-        # 第 1 轮失败后提醒已被 claim（turn_info.receipts 在 _failure_reply 时也会追加）
-        assert all(d.reminded_at is not None for d in jstore.get_deliveries(j_fail.id))
+        # 第 1 轮失败后提醒不得提前写 reminded_at（下回合仍要提醒）
+        assert all(d.reminded_at is None for d in jstore.get_deliveries(j_fail.id))
         assert jstore.get_deliveries(j_inbox_fail.id)[0].reminded_at is None
 
         # 第 2 轮：成功，且回合途中新完成 j2 -> 只标记 j1 和 j_cancel，不吞掉 j2
-        # 再造一条新的失败投递，断言在回复末尾出现一次，下一轮不再出现
+        # 再造一条新的失败投递，断言上一轮未提醒的 j_fail 与新失败的 j_fail2 都会提醒且只提醒一次
         j_fail2 = _make_job(jstore, sid, title="投递失败任务2")
         jstore.enqueue_delivery(job_id=j_fail2.id, dedupe_key="report", kind="text", text="z", status="failed")
         state["spawn_during_turn"] = True
         sstore.emit_event(sid, "user_message", {"text": "第二句"})
         reply2 = await chat_round.wake(sid)
-        assert reply2 is not None and f"/jobs resend {j_fail2.number}" in reply2.text
+        assert reply2 is not None
+        assert f"/jobs resend {j_fail.number}" in reply2.text
+        assert f"/jobs resend {j_fail2.number}" in reply2.text
+        assert all(d.reminded_at is not None for d in jstore.get_deliveries(j_fail.id))
+        assert all(d.reminded_at is not None for d in jstore.get_deliveries(j_fail2.id))
+        assert jstore.get_deliveries(j_inbox_fail.id)[0].reminded_at is None
         assert "任务甲" in seen_prompts[1]
         assert jstore.get_job(j1.id).context_consumed_at is not None
         assert jstore.get_job(j_cancel.id).context_consumed_at is not None
@@ -688,6 +799,103 @@ async def test_context_reinjection_once_retries_on_failure_and_preserves_midturn
     finally:
         chat_state._agents.clear()
         chat_state._agents.update(orig_agents)
+
+
+def test_job_results_context_delivery_notes(env):
+    """<job_results> 送达说明按契约 §13〔v1.4〕从投递记录计算（过程回执不算）。"""
+    jstore, sstore = env["jstore"], env["sstore"]
+    sid = sstore.create_session("notes", user_id=U1).id
+
+    j_sent = _make_job(jstore, sid, title="已发")
+    jstore.transition_status(j_sent.id, "running")
+    jstore.finish_job(j_sent.id, "succeeded")
+    jstore.enqueue_delivery(job_id=j_sent.id, dedupe_key="report", kind="text", text="ok", status="sent")
+    jstore.enqueue_delivery(
+        job_id=j_sent.id, dedupe_key="notice:inbox_received:1", kind="text", text="r", status="failed"
+    )
+
+    j_pending = _make_job(jstore, sid, title="发送中")
+    jstore.transition_status(j_pending.id, "running")
+    jstore.finish_job(j_pending.id, "succeeded")
+    jstore.enqueue_delivery(job_id=j_pending.id, dedupe_key="report", kind="text", text="ok", status="pending")
+
+    j_failed = _make_job(jstore, sid, title="有失败")
+    jstore.transition_status(j_failed.id, "running")
+    jstore.finish_job(j_failed.id, "succeeded")
+    jstore.enqueue_delivery(job_id=j_failed.id, dedupe_key="report", kind="text", text="ok", status="sent")
+    jstore.enqueue_delivery(
+        job_id=j_failed.id, dedupe_key="file:a.csv:1", kind="file", data=b"1", filename="a.csv", status="failed"
+    )
+
+    j_web = _make_job(jstore, sid, channel="web", title="网页", target_id="")
+    jstore.transition_status(j_web.id, "running")
+    jstore.finish_job(j_web.id, "succeeded")
+
+    j_cancel = _make_job(jstore, sid, title="已停止")
+    jstore.transition_status(j_cancel.id, "running")
+    jstore.finish_job(j_cancel.id, "cancelled", error_code="cancelled_by_user")
+
+    j_none = _make_job(jstore, sid, title="无记录")
+    jstore.transition_status(j_none.id, "running")
+    jstore.finish_job(j_none.id, "succeeded")
+
+    block = chat_round._format_job_results_context(jstore, jstore.list_unconsumed_results(sid))
+    assert "已经发给用户" not in block
+    assert f"#{j_sent.number}「已发」（状态：succeeded；已发给用户）" in block
+    assert f"#{j_pending.number}「发送中」（状态：succeeded；还在发送）" in block
+    assert (
+        f"#{j_failed.number}「有失败」（状态：succeeded；有内容没发出，可发 /jobs resend {j_failed.number}）" in block
+    )
+    assert f"#{j_web.number}「网页」（状态：succeeded；已显示在网页对话里）" in block
+    assert f"#{j_cancel.number}「已停止」（状态：cancelled(cancelled_by_user)；用户已停止，没有发送结果）" in block
+    assert f"#{j_none.number}「无记录」（状态：succeeded；尚未发送）" in block
+
+
+async def test_finalize_round_awaiting_approval_marks_consumed_and_reminded(env, monkeypatch):
+    """挂起等授权的回合收尾也要标记 context_consumed_at 与 reminded_at。"""
+    import time as _time
+
+    from app.runtime import hitl, outbox
+
+    jstore, sstore = env["jstore"], env["sstore"]
+    sid = sstore.create_session("hitl", user_id=U1).id
+    j_done = _make_job(jstore, sid, title="待消费")
+    jstore.transition_status(j_done.id, "running")
+    jstore.finish_job(j_done.id, "succeeded")
+    j_fail = _make_job(jstore, sid, title="待提醒")
+    jstore.enqueue_delivery(job_id=j_fail.id, dedupe_key="report", kind="text", text="x", status="failed")
+
+    monkeypatch.setattr(chat_round.session_log, "mirror_messages", lambda *a, **k: 0)
+    monkeypatch.setattr(chat_round.cli_logger, "log_hitl_status", lambda *a, **k: None)
+    monkeypatch.setattr(chat_round.cli_logger, "log_turn_end", lambda *a, **k: None)
+    monkeypatch.setattr(hitl, "has_pending_interrupts", lambda _st: True)
+    monkeypatch.setattr(hitl, "format_hitl_warning", lambda _st: "需要授权")
+
+    class _Agent:
+        async def aget_state(self, _cfg):
+            return types.SimpleNamespace(values={"messages": []}, tasks=())
+
+    _info, tok = turn_info.begin(turn_id="t-hitl", channel="chat")
+    try:
+        turn_info.add_receipt(f"⚠️ 有任务结果之前没能发出，发送 /jobs resend {j_fail.number} 重新获取。")
+        outbox.begin()
+        reply = await chat_round._finalize_round(
+            sid,
+            U1,
+            _Agent(),
+            {},
+            _time.perf_counter(),
+            None,
+            injected_job_ids=[j_done.id],
+            reminded_failed_job_ids=[j_fail.id],
+        )
+    finally:
+        turn_info.end(tok)
+
+    assert reply.awaiting_approval is True
+    assert f"/jobs resend {j_fail.number}" in reply.text
+    assert jstore.get_job(j_done.id).context_consumed_at is not None
+    assert all(d.reminded_at is not None for d in jstore.get_deliveries(j_fail.id))
 
 
 def test_session_log_session_tools_and_trace_view_support_job_result(env):

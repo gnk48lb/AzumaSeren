@@ -612,6 +612,7 @@ class JobService:
     def turn_finished(self, turn_id: str) -> None:
         if turn_id:
             self._active_turns.discard(str(turn_id))
+            job_delivery.notify()
 
     def is_turn_active(self, turn_id: str) -> bool:
         return str(turn_id) in self._active_turns

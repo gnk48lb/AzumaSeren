@@ -885,6 +885,37 @@ class JobStore(SqliteStore):
             ).fetchone()
         return _opt_float(row[0]) if row is not None else None
 
+    def list_unreminded_failed_jobs(self, user_id: str) -> list[tuple[str, int]]:
+        """只读列出该用户尚未提醒的失败投递任务（排除过程回执 notice:inbox_received:*），
+        返回去重且按编号升序排列的 (job_id, number) 列表。"""
+        validate_user_id(user_id)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT d.job_id, j.number FROM job_deliveries d"
+                " JOIN jobs j ON j.id = d.job_id"
+                " WHERE j.user_id = ? AND d.status = 'failed' AND d.reminded_at IS NULL"
+                " AND d.dedupe_key NOT LIKE 'notice:inbox_received:%'"
+                " ORDER BY j.number, d.job_id",
+                (user_id,),
+            ).fetchall()
+        return [(str(r["job_id"]), int(r["number"])) for r in rows]
+
+    def mark_failed_jobs_reminded(self, job_ids: Sequence[str], *, now: float | None = None) -> int:
+        """在回复（含等授权提示）生成后，把指定任务的失败投递标记为已提醒（排除过程回执）。"""
+        ids = list(dict.fromkeys(job_ids))
+        if not ids:
+            return 0
+        ts = time.time() if now is None else float(now)
+        placeholders = ",".join("?" for _ in ids)
+        with self._tx() as c:
+            updated = c.execute(
+                f"UPDATE job_deliveries SET reminded_at = ?"
+                f" WHERE job_id IN ({placeholders}) AND status = 'failed' AND reminded_at IS NULL"
+                f" AND dedupe_key NOT LIKE 'notice:inbox_received:%'",
+                [ts, *ids],
+            ).rowcount
+        return int(updated)
+
     def claim_unreminded_failed_jobs(
         self,
         user_id: str,
