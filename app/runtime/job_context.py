@@ -21,6 +21,7 @@ REPORT_UNVERIFIED_MAX_CHARS = 200
 
 PublishArtifactsFn = Callable[[str, list[dict[str, Any]], list[dict[str, Any]]], tuple[bool, int]]
 EmitNoticeFn = Callable[[str, str], None]
+OnProgressFn = Callable[[str], None]
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,10 @@ def _noop_notice(_code: str, _text: str) -> None:
     return None
 
 
+def _noop_progress(_last_step: str) -> None:
+    return None
+
+
 @dataclass
 class JobRun:
     """单个后台 job 的进程内运行槽位（多线程共享安全）。
@@ -67,6 +72,7 @@ class JobRun:
     title: str = ""
     publish_artifacts: PublishArtifactsFn = _noop_publish
     emit_notice: EmitNoticeFn = _noop_notice
+    on_progress: OnProgressFn = _noop_progress
 
     publish_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)

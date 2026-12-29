@@ -5,10 +5,12 @@ import logging
 import time
 
 from app import config
-from app.infra import modal_sandbox, session_store
+from app.infra import job_store, modal_sandbox, session_store
 from app.runtime import hitl, image_stash
 from app.services import (
     chat_state,
+    job_commands,
+    job_service,
     session_log,
     web_auth,
 )
@@ -38,8 +40,11 @@ _SLASH_COMMANDS = {
     "/block",
     "/unblock",
     "/tasks",
+    "/jobs",
     "/web",
 }
+
+_ARCHIVE_JOB_WAIT_SECONDS = 10.0
 
 
 _ADMIN_COMMANDS = {"/users", "/label", "/block", "/unblock"}
@@ -167,10 +172,14 @@ async def _target_or_active(store, uid: str, arg: str):
     return target, None
 
 
-async def _cleanup_session_resources(sid: str, identity: Identity) -> None:
+async def _cleanup_session_resources(
+    sid: str,
+    identity: Identity,
+) -> list[tuple[job_store.Job, job_service.CancelResult]]:
     """归档之后释放这个会话的重资源。尽力而为、永不抛：每一步独立 try/except，失败只打印一行警告，不改变归档结果。
 
     - 该会话在进程内存里的用户图片（image_stash）；
+    - 先取消该会话的后台 job 并等其收尾（总时限 10 秒），再重置沙箱；
     - checkpoint 线程（连带挂起的 HITL 中断）；turn_state 已由 archive_session 在同一个事务里清掉，这里不再重复；
     - desktop 下的 owner：只清该会话的宿主机 inbox；
     - 其余（member，以及 cloud 下的 owner）：终止这个 (用户, 会话) 的云端沙箱；
@@ -178,6 +187,14 @@ async def _cleanup_session_resources(sid: str, identity: Identity) -> None:
     """
     uid = identity.user_id
     image_stash.clear_session(sid)  # 进程内存里的用户图片：同步、不会失败
+    cancelled_jobs: list[tuple[job_store.Job, job_service.CancelResult]] = []
+    try:
+        cancelled_jobs = job_service.cancel_session_jobs(uid, sid)
+        finished = await job_service.wait_session_jobs(uid, sid, timeout=_ARCHIVE_JOB_WAIT_SECONDS)
+        if not finished:
+            logger.warning(f"⚠️ 警告：归档等待会话任务收尾超时 (非致命) sid={sid[:8]}")
+    except Exception as e:
+        logger.warning(f"⚠️ 警告：取消会话后台任务失败 (非致命): {type(e).__name__}")
     if chat_state._checkpointer is not None:
         try:
             await chat_state._checkpointer.adelete_thread(sid)
@@ -187,6 +204,7 @@ async def _cleanup_session_resources(sid: str, identity: Identity) -> None:
         await asyncio.to_thread(modal_sandbox.reset_session, uid, sid)
     except Exception as e:
         logger.warning(f"⚠️ 警告：云端沙箱重置失败 (非致命): {e}", exc_info=True)
+    return cancelled_jobs
 
 
 async def _cmd_archive(arg: str, turn_start: float, identity: Identity) -> ChatReply:
@@ -217,7 +235,7 @@ async def _cmd_archive(arg: str, turn_start: float, identity: Identity) -> ChatR
     ok = await asyncio.to_thread(store.archive_session, target.id, user_id=uid)
     if not ok:  # 竞态：刚解析到它，转眼就被归档 / 删除了
         return _command_reply(f"没有找到会话「{arg or target.short_id}」，用 /sessions 查看列表。", turn_start)
-    await _cleanup_session_resources(target.id, identity)
+    cancelled_jobs = await _cleanup_session_resources(target.id, identity)
 
     msg = f"已归档会话 {target.short_id}「{target.title or '（无标题）'}」（{target.turns}轮）。"
     hitl_text = ""
@@ -244,6 +262,8 @@ async def _cmd_archive(arg: str, turn_start: float, identity: Identity) -> ChatR
     msg += "归档后在聊天里无法再查看或恢复。"
     if not identity.is_owner:
         msg += "记录不会被彻底删除，需要彻底删除请联系管理员。"
+    if cancelled_jobs:
+        msg += "\n" + "\n".join(job_commands.format_cancel_results(cancelled_jobs))
     return _command_reply(msg + hitl_text, turn_start, awaiting=bool(hitl_text))
 
 

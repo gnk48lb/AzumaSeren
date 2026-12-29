@@ -46,6 +46,7 @@ class _TurnHandle:
     cancel_sent_at: float = 0.0
     source: str = "chat"  # chat：用户的一轮对话；scheduled：无人值守的定时任务（没有宿主机命令 / 沙箱要终止）
     steer: Any = None  # wake 里开启运行中插话时的 steering.SteerSession；/stop 靠它判断哪些补充还没被并入
+    discarded_followups: int = 0  # /stop 时丢弃的未并入排队插话条数
 
 
 def _command_reply(text: str, turn_start: float, awaiting: bool = False, files: list | None = None) -> ChatReply:

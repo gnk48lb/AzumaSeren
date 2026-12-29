@@ -40,13 +40,16 @@ from typing import Any, Literal
 
 from app import config
 from app.agents import orchestrator
-from app.infra import checkpointer, modal_sandbox, models, schedule_store, session_store
+from app.infra import checkpointer, job_store, modal_sandbox, models, schedule_store, session_store
 from app.memory import injector  # noqa: F401  re-export：测试经 chat_service.injector 打补丁
 from app.runtime import cli_logger, hitl, image_stash, progress, trace_recorder, turn_info
 from app.services import (
     chat_commands,
     chat_state,
     file_staging,
+    job_commands,
+    job_delivery,
+    job_service,
     session_log,
     startup,
     task_commands,
@@ -141,6 +144,7 @@ from app.utils.logctx import current_turn, log_scope, new_turn_id
 logger = logging.getLogger(__name__)
 
 _ADMIN_ONLY_TEXT = "该命令仅管理员可用"
+_RESET_JOB_WAIT_SECONDS = 10.0
 
 
 def bind_progress_sink(sink):
@@ -193,19 +197,49 @@ def is_member_code_enabled() -> bool:
     return bool(chat_state._member_code_enabled)
 
 
-async def stop_turn(uid: str, *, session_id: str | None = None) -> Literal["idle", "stopped", "timeout"]:
-    """中止指定用户当前运行中的回合；传入 session_id 时仅当正在运行的回合匹配该会话才中止。"""
+def _discarded_followups_note(count: int) -> str:
+    return f"另有 {count} 条排队的补充消息没有生效。" if count > 0 else ""
+
+
+async def stop_turn_detail(
+    uid: str, *, session_id: str | None = None
+) -> tuple[Literal["idle", "stopped", "timeout"], str]:
+    """中止指定用户当前匹配会话的回合，并取消本用户全部进行中的后台任务（与 /stop 语义一致）。
+    返回 (status, summary_text)；无 job 受影响且无丢弃插话时 summary_text 为空串。"""
+    job_results: list[tuple[job_store.Job, job_service.CancelResult]] = []
+    try:
+        job_results = job_service.cancel_user_jobs(uid)
+    except Exception as e:
+        logger.warning(f"⚠️ [stop_turn] 取消后台任务失败 (非致命): {type(e).__name__}")
+
     handle = _current_turns.get(uid)
-    if handle is None or handle.task.done():
-        return "idle"
-    if session_id is not None and handle.session_id != session_id:
-        return "idle"
-    status, _killed = await _stop_current_turn(uid)
-    if status == "stopped":
-        return "stopped"
-    if status == "timeout":
-        return "timeout"
-    return "idle"
+    turn_matches = (
+        handle is not None and not handle.task.done() and (session_id is None or handle.session_id == session_id)
+    )
+    turn_status = "idle"
+    discarded = 0
+    if turn_matches and handle is not None:
+        turn_status, _killed = await _stop_current_turn(uid)
+        discarded = handle.discarded_followups
+
+    summary_parts: list[str] = []
+    if discarded > 0:
+        summary_parts.append(_discarded_followups_note(discarded))
+    if job_results:
+        summary_parts.extend(job_commands.format_cancel_results(job_results))
+    summary = "\n".join(summary_parts)
+
+    if turn_status == "timeout":
+        return "timeout", summary
+    if turn_status == "stopped" or any(st in ("cancelled", "finalizing") for _j, st in job_results):
+        return "stopped", summary
+    return "idle", summary
+
+
+async def stop_turn(uid: str, *, session_id: str | None = None) -> Literal["idle", "stopped", "timeout"]:
+    """中止指定用户当前运行中的回合及全部进行中的后台任务；传入 session_id 时仅当正在运行的回合匹配该会话才中止该回合。"""
+    status, _summary = await stop_turn_detail(uid, session_id=session_id)
+    return status
 
 
 async def new_session(uid: str, title: str = "") -> session_store.SessionInfo:
@@ -346,7 +380,17 @@ async def init_service() -> None:
     code_label = "云端 CodeAgent（owner 与 member 共用）"
     if chat_state._member_code_enabled:
         logger.info(f"☁️ [chat_service] {code_label}：已启用（Modal）")
+        try:
+            from app.agents import job_agent
+
+            job_build = job_agent.build_job_agent_runnable(llm=models.worker_llm, checkpointer=saver)
+            job_service.configure(job_build.runnable, checkpointer=saver)
+            logger.info("🛠️ [chat_service] 后台 job agent：已装配")
+        except Exception as e:
+            job_service.configure(None, checkpointer=None)
+            logger.exception(f"[ERROR] 后台 job agent 装配失败，已降级: {e}")
     else:
+        job_service.configure(None, checkpointer=None)
         try:
             reason = modal_sandbox.member_code_status()[1]  # 静态判断：不联网、不抛，只用于打印
         except Exception:
@@ -369,6 +413,16 @@ async def shutdown_service() -> None:
         await _stop_all_turns()
     except Exception as e:
         logger.warning(f"⚠️ 警告：关闭前中止当前任务失败 (非致命): {e}", exc_info=True)
+    # 先停后台 job 与投递循环（必须在沙箱池关闭之前，停机路径要中断沙箱内命令并写通知）
+    try:
+        await job_service.shutdown()
+    except Exception as e:
+        logger.warning(f"⚠️ 警告：后台 job 服务关闭失败 (非致命): {e}", exc_info=True)
+    try:
+        await job_delivery.shutdown()
+    except Exception as e:
+        logger.warning(f"⚠️ 警告：job 投递服务关闭失败 (非致命): {e}", exc_info=True)
+    job_service.configure(None, checkpointer=None)
     # 云端沙箱按时计费：放在后面的 MCP / 浏览器 / Milvus 关闭之前，它们万一抛异常也不能把它漏掉（atexit 兜底只管正常退出）
     try:
         await asyncio.to_thread(modal_sandbox.shutdown_pool)
@@ -406,6 +460,8 @@ async def _handle_command(cmd: str, arg: str, turn_start: float, identity: Ident
         return _cmd_whoami(turn_start, identity)
     if cmd == "/tasks":  # 不是管理员命令：member 管自己的，owner 另可管所有人的
         return _command_reply(task_commands.handle(arg, identity), turn_start)
+    if cmd == "/jobs":  # 明确分支，避免落入末尾默认的 /reset
+        return _command_reply(job_commands.handle(arg, identity), turn_start)
     if cmd == "/web":  # 明确分支，避免落入末尾默认的 /reset
         return chat_commands._cmd_web(arg, turn_start, identity)
     if cmd == "/users":
@@ -420,11 +476,18 @@ async def _handle_command(cmd: str, arg: str, turn_start: float, identity: Ident
 
 
 async def _cmd_reset(turn_start: float, identity: Identity) -> ChatReply:
-    """只清上下文：删 checkpoint 线程 + 挂起态 + 重置沙箱；不删事件日志，日志里追加 session_reset。
-    desktop 下的 owner 重置本机 Docker 沙箱并清该会话的宿主机 inbox；其余（member，以及 cloud 下的 owner）只终止当前会话的那一个云端沙箱。"""
+    """只清上下文：先取消本会话后台任务并等其收尾（10s），再删 checkpoint 线程 + 挂起态 + 重置沙箱 + 标记结果已消费。"""
     uid = identity.user_id
     store = session_store.get_store()
     sid = store.get_active_session_id(user_id=uid)
+    cancelled_jobs: list[tuple[job_store.Job, job_service.CancelResult]] = []
+    try:
+        cancelled_jobs = job_service.cancel_session_jobs(uid, sid)
+        finished = await job_service.wait_session_jobs(uid, sid, timeout=_RESET_JOB_WAIT_SECONDS)
+        if not finished:
+            logger.warning(f"⚠️ [/reset] 等待会话任务收尾超时 sid={sid[:8]}")
+    except Exception as e:
+        logger.warning(f"⚠️ [/reset] 取消会话后台任务失败 (非致命): {type(e).__name__}")
     image_stash.clear_session(sid)  # 上下文清空后，原来的图片也不再可见
     if chat_state._checkpointer is not None:
         await chat_state._checkpointer.adelete_thread(sid)
@@ -436,7 +499,14 @@ async def _cmd_reset(turn_start: float, identity: Identity) -> ChatReply:
         await asyncio.to_thread(modal_sandbox.reset_session, uid, sid)
     except Exception as e:
         logger.warning(f"⚠️ 警告：云端沙箱重置失败 (非致命): {e}", exc_info=True)
-    return _command_reply("对话上下文已清空，会话记录仍保留。已开始新的对话。", turn_start)
+    try:
+        await asyncio.to_thread(job_store.get_job_store().mark_session_results_consumed, sid)
+    except Exception as e:
+        logger.warning(f"⚠️ [/reset] 标记任务结果已消费失败 (非致命): {type(e).__name__}")
+    msg = "对话上下文已清空，会话记录仍保留。已开始新的对话。"
+    if cancelled_jobs:
+        msg += "\n" + "\n".join(job_commands.format_cancel_results(cancelled_jobs))
+    return _command_reply(msg, turn_start)
 
 
 async def _cmd_block(arg: str, turn_start: float, *, blocked: bool) -> ChatReply:
@@ -472,6 +542,12 @@ async def _cmd_block(arg: str, turn_start: float, *, blocked: bool) -> ChatReply
     )  # 顺手中止它正在跑的轮（member 不会触发任何宿主机终止原语）
     if status != "idle":
         msg += "并中止了它正在运行的任务。"
+    try:
+        cancelled_jobs = job_service.cancel_user_jobs(user.user_id)
+        if cancelled_jobs:
+            msg += "\n" + "\n".join(job_commands.format_cancel_results(cancelled_jobs))
+    except Exception as e:
+        logger.warning(f"⚠️ 警告：取消被封禁用户的后台任务失败 (非致命): {type(e).__name__}")
     recycled = 0
     try:
         recycled = await asyncio.to_thread(modal_sandbox.reset_user, user.user_id)  # 回收它的全部云端沙箱
@@ -510,7 +586,7 @@ async def _stop_current_turn(user_id: str) -> tuple[str, int]:
         handle.cancel_sent_at = now
         # 必须在 cancel 之前，且中间不得有 await：被取消的那一轮释放锁时，站在锁外等的补充会比 /stop 之后的代码先醒，
         # 标记放在中止完成之后的话，补充拿到锁时看不到它，会在 /stop 之后又开一轮
-        _abandon_queued_followups(handle)
+        handle.discarded_followups += _abandon_queued_followups(handle)
         handle.task.cancel()
     if handle.source != "scheduled":
         # 只中断该用户当前会话的云端命令（起守护线程，立即返回）
@@ -530,18 +606,57 @@ async def _stop_all_turns() -> None:
         await asyncio.gather(*(_stop_current_turn(uid) for uid in uids), return_exceptions=True)
 
 
-async def _cmd_stop(identity: Identity, turn_start: float) -> ChatReply:
-    """/stop：在用户锁之外运行，只中止发送者自己的那一轮；不写 assistant_message、不提取记忆、不清 checkpoint。"""
+async def _cmd_stop(identity: Identity, turn_start: float, arg: str = "") -> ChatReply:
+    """/stop [编号]：在用户锁之外运行，只中止发送者自己的回合 / 后台任务；不写 assistant_message、不提取记忆、不清 checkpoint。"""
     uid = identity.user_id
+    raw_arg = (arg or "").strip()
+    if raw_arg:
+        num = job_commands.parse_job_number(raw_arg)
+        if num is None:
+            return _command_reply(
+                "用法：/stop 停止当前回合和全部后台任务，或 /stop <编号>（如 /stop #3）只停止指定任务。",
+                turn_start,
+            )
+        try:
+            job = job_store.get_job_store().get_job_by_number(uid, num)
+        except Exception as e:
+            logger.warning(f"⚠️ [/stop] 查询后台任务失败 (非致命): {type(e).__name__}")
+            return _command_reply("查询后台任务失败，请稍后再试。", turn_start)
+        if job is None:
+            return _command_reply(f"没有找到任务 #{num}。", turn_start)
+        if job.is_terminal:
+            return _command_reply(
+                f"任务 #{job.number}「{job.title}」已经结束（{job_commands.status_label(job.status)}），无法停止。",
+                turn_start,
+            )
+        try:
+            result = job_service.cancel_job_status(job.id)
+        except Exception as e:
+            logger.warning(f"⚠️ [/stop] 取消后台任务失败 (非致命): {type(e).__name__}")
+            return _command_reply("停止后台任务失败，请稍后再试。", turn_start)
+        return _command_reply("\n".join(job_commands.format_cancel_results([(job, result)])), turn_start)
+
+    job_results: list[tuple[job_store.Job, job_service.CancelResult]] = []
+    try:
+        job_results = job_service.cancel_user_jobs(uid)
+    except Exception as e:
+        logger.warning(f"⚠️ [/stop] 取消后台任务失败 (非致命): {type(e).__name__}")
+    job_lines = job_commands.format_cancel_results(job_results)
+    job_tail = ("\n" + "\n".join(job_lines)) if job_lines else ""
+
     handle = _current_turns.get(uid)
     status, killed = await _stop_current_turn(uid)
+    discarded_note = _discarded_followups_note(handle.discarded_followups if handle is not None else 0)
     if handle is not None and handle.source == "scheduled" and status != "idle":
         # 正在跑的是无人值守的定时任务：取消、等待收尾即可，没有会话镜像，也没有待授权的操作要检查
         if status == "timeout":
             return _command_reply(
-                "已发送中止指令，但定时任务还在收尾，请稍后再发消息；仍无响应可再发一次 /stop。", turn_start
+                "已发送中止指令，但定时任务还在收尾，请稍后再发消息；仍无响应可再发一次 /stop。"
+                + discarded_note
+                + job_tail,
+                turn_start,
             )
-        return _command_reply("已中止正在运行的定时任务。", turn_start)
+        return _command_reply("已中止正在运行的定时任务。" + discarded_note + job_tail, turn_start)
     store = session_store.get_store()
     sid = handle.session_id if handle is not None else store.get_active_session_id(user_id=uid)
 
@@ -557,6 +672,14 @@ async def _cmd_stop(identity: Identity, turn_start: float) -> ChatReply:
         return state if hitl.has_pending_interrupts(state) else None
 
     if status == "idle":
+        if job_lines:
+            msg = "\n".join(job_lines)
+            pending = await _pending_state()
+            if pending is not None:
+                return _command_reply(
+                    msg + "\n有待授权的操作，回复 Y 允许 / N 拒绝，或 /reset 清空会话。", turn_start, awaiting=True
+                )
+            return _command_reply(msg, turn_start)
         msg = "当前没有正在运行的任务。"
         pending = await _pending_state()
         if pending is not None:
@@ -566,7 +689,10 @@ async def _cmd_stop(identity: Identity, turn_start: float) -> ChatReply:
         return _command_reply(msg, turn_start)
 
     if status == "timeout":
-        return _command_reply("已发送中止指令，但任务还在收尾，请稍后再发消息；仍无响应可再发一次 /stop。", turn_start)
+        return _command_reply(
+            "已发送中止指令，但任务还在收尾，请稍后再发消息；仍无响应可再发一次 /stop。" + discarded_note + job_tail,
+            turn_start,
+        )
 
     # 让日志留下中止前已落盘的进度（非致命）
     try:
@@ -578,7 +704,9 @@ async def _cmd_stop(identity: Identity, turn_start: float) -> ChatReply:
     msg = "已中止当前任务。"
     if killed:
         msg += f"已终止 {killed} 个正在运行的宿主机命令。"
-    msg += "已经执行完的操作（点击、已写入的文件、已运行完的命令）不会回滚。"
+    if discarded_note:
+        msg += discarded_note
+    msg += "已经执行完的操作（点击、已写入的文件、已运行完的命令）不会回滚。" + job_tail
     pending = await _pending_state()
     if pending is not None:
         # 授权恢复阶段被中止后图里仍有待处理的中断：回复必须与实际状态一致
@@ -697,7 +825,7 @@ async def _process_unblocked(text: str, image_url: str | Sequence[str] | None, i
         stop_start = time.perf_counter()
         channel = "web" if chat_state._turn_source.get() == "web" else "chat"
         cli_logger.log_turn_start(text, None, channel=channel)  # 附带的图片忽略
-        return await _cmd_stop(identity, stop_start)
+        return await _cmd_stop(identity, stop_start, arg=parsed[1])
 
     lock = _user_lock(uid)
 

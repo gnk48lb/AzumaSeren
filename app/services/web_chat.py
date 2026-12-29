@@ -680,8 +680,10 @@ async def activate_session(uid: str, session_id: str) -> ActivateSessionResponse
 
 
 async def stop_session_turn(uid: str, session_id: str) -> StopResponse:
-    """仅当 running.session_id == session_id 时才中止回合，否则返回 idle。"""
-    status = await chat_service.stop_turn(uid, session_id=session_id)
+    """与 /stop 语义一致：仅当 running.session_id == session_id 时才中止回合，并取消本用户全部进行中的后台任务。"""
+    status, summary = await chat_service.stop_turn_detail(uid, session_id=session_id)
+    if summary:
+        web_hub.get_hub().emit_notice(uid, session_id, summary)
     return StopResponse(status=status)
 
 

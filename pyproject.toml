@@ -133,6 +133,7 @@ files = [
     "app/tools/amap",
     "app/tools/job_report_tools.py",
     "app/agents/job_agent.py",
+    "app/services/job_commands.py",
     "app/services/job_service.py",
     "app/services/job_delivery.py",
     "app/infra/job_store.py",

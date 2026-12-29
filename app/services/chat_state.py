@@ -170,9 +170,10 @@ async def _run_cancellable(
             del _current_turns[user_id]
 
 
-def _abandon_queued_followups(handle: _TurnHandle) -> None:
+def _abandon_queued_followups(handle: _TurnHandle) -> int:
     """/stop、忙时 /reset、/block、关服都会走到这里：把这一轮还没并入的补充丢掉（写 turn_abandoned 并推进游标），
     站在锁外等的补充拿到锁后看到 processed_seq >= 自己的 seq，就会静默退出，不会在中止之后又开一轮。同步函数，中间不得有 await。
+    返回本次丢弃的排队插话条数。
 
     consumed_seq 之内的事件（本轮自己和已并入的）不算被放弃，它们由 wake 的失败分支记 turn_failed。
     handle.steer 还是 None 有两种情况：desktop / 没开 steering 的轮（什么都不做）；或者 steering 生效但 wake 还没开始
@@ -180,18 +181,20 @@ def _abandon_queued_followups(handle: _TurnHandle) -> None:
     """
     steer = handle.steer
     if steer is None and not (handle.source in ("chat", "web") and _steering_active()):
-        return
+        return 0
     floor = steer.consumed_seq if steer is not None else 0
     try:
         store = session_store.get_store()
         queued = [ev for ev in store.get_pending_events(handle.session_id) if ev.seq > floor]
         if not queued:
-            return
+            return 0
         for ev in queued:
             store.emit_event(handle.session_id, "turn_abandoned", {"reason": "user_stop", "event_seq": ev.seq})
         store.mark_processed(handle.session_id)
+        return len(queued)
     except Exception as e:  # 写库失败不能挡住后面的 cancel：/stop 必须照常中止这一轮
         logger.warning(f"⚠️ [/stop] 丢弃排队补充失败 (非致命): {type(e).__name__}")
+        return 0
 
 
 async def recover_orphans() -> int:

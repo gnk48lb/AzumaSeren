@@ -117,7 +117,19 @@ def test_no_private_imports_and_process_message_signature():
 
 
 def test_is_slash_command_matches_registered_commands():
-    for cmd in ("/new", "/new 标题", "/switch 1", "/stop", "/reset", "/archive abc", "/export", "/web off", "/tasks"):
+    for cmd in (
+        "/new",
+        "/new 标题",
+        "/switch 1",
+        "/stop",
+        "/reset",
+        "/archive abc",
+        "/export",
+        "/web off",
+        "/tasks",
+        "/jobs",
+        "/jobs resend 1",
+    ):
         assert chat_commands.is_slash_command(cmd) is True, cmd
     for text in ("你好", "/etc/passwd", "/tmp/a.txt", "/unknown cmd", ""):
         assert chat_commands.is_slash_command(text) is False, text

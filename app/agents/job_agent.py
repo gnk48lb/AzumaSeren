@@ -53,11 +53,12 @@ def _format_user_update(texts: list[str]) -> str:
     return f"<user_update>任务进行中用户补充（按此调整，与原要求冲突时以此为准）：\n{body}\n</user_update>"
 
 
-def _update_progress_safe(job_id: str, tool_name: str, count: int) -> None:
+def _update_progress_safe(run: job_context.JobRun, tool_name: str, count: int) -> None:
     try:
-        job_store.get_job_store().update_progress(job_id, last_step=tool_name, tool_calls=count)
+        if job_store.get_job_store().update_progress(run.job_id, last_step=tool_name, tool_calls=count):
+            run.on_progress(tool_name)
     except Exception as e:
-        logger.debug(f"[job_agent] 更新任务进度失败 job={job_id}: {type(e).__name__}")
+        logger.debug(f"[job_agent] 更新任务进度失败 job={run.job_id}: {type(e).__name__}")
 
 
 def _notify_inbox_received(run: job_context.JobRun) -> None:
@@ -111,7 +112,7 @@ class JobInboxMiddleware(AgentMiddleware):
             tool_call = getattr(request, "tool_call", {}) or {}
             tool_name = str(tool_call.get("name") or "")
             count = run.record_tool_call()
-            _update_progress_safe(run.job_id, tool_name, count)
+            _update_progress_safe(run, tool_name, count)
         return handler(request)
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
@@ -120,7 +121,7 @@ class JobInboxMiddleware(AgentMiddleware):
             tool_call = getattr(request, "tool_call", {}) or {}
             tool_name = str(tool_call.get("name") or "")
             count = run.record_tool_call()
-            await asyncio.to_thread(_update_progress_safe, run.job_id, tool_name, count)
+            await asyncio.to_thread(_update_progress_safe, run, tool_name, count)
         return await handler(request)
 
 

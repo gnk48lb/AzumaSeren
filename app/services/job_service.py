@@ -18,7 +18,7 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -575,6 +575,9 @@ def _get_sessions() -> session_store.SessionStore | None:
         return None
 
 
+CancelResult = Literal["cancelled", "finalizing", "not_active"]
+
+
 @dataclass
 class _JobHandle:
     task: asyncio.Task[None]
@@ -636,7 +639,11 @@ class JobService:
         except RuntimeError:
             pass
 
-    def _recover_and_purge(self, store: job_store.JobStore) -> None:
+    def recover_and_purge(self) -> int:
+        """显式执行重启恢复与过期清理（幂等；供启动钩子在 start(recover=False) 之前调用）。"""
+        return self._recover_and_purge(job_store.get_job_store())
+
+    def _recover_and_purge(self, store: job_store.JobStore) -> int:
         sessions = _get_sessions()
         try:
             recovered = store.recover_unfinished()
@@ -671,9 +678,10 @@ class JobService:
             store.purge_expired()
         except Exception as e:
             logger.warning(f"[job_service] 清理过期任务失败: {type(e).__name__}")
+        return len(recovered)
 
-    def start(self) -> None:
-        """绑定事件循环、先做重启恢复与清理，再挂监听并启动调度循环。"""
+    def start(self, *, recover: bool = True) -> None:
+        """绑定事件循环、按需先做重启恢复与清理，再挂监听并启动调度循环。"""
         loop = asyncio.get_running_loop()
         if self._sched_task is not None and not self._sched_task.done():
             return
@@ -681,7 +689,8 @@ class JobService:
         self._wake = asyncio.Event()
         self._stopping = False
         store = job_store.get_job_store()
-        self._recover_and_purge(store)
+        if recover:
+            self._recover_and_purge(store)
         store.add_change_listener(self.notify)
         self._listener_store = store
         if self._agent is not None:
@@ -692,27 +701,35 @@ class JobService:
             )
             self._wake.set()
 
-    def _cancel_running_on_loop(self, job_id: str, *, shutdown: bool = False) -> bool:
+    def _cancel_running_on_loop_status(self, job_id: str, *, shutdown: bool = False) -> CancelResult:
         """必须在事件循环线程上调用：原子检查 finalizing 并执行 cancel + interrupt_session_nowait。"""
         handle = self._handles.get(job_id)
         if handle is None:
-            return False
+            current = job_store.get_job_store().get_job(job_id)
+            if current is not None and current.is_terminal:
+                return "not_active"
+            return "cancelled"
         if shutdown:
             handle.run.mark_shutdown()
         if handle.run.finalizing:
-            return False
+            return "finalizing"
         if not handle.started:
             handle.cancel_pending = True
-            return True
+            return "cancelled"
         handle.task.cancel()
         modal_sandbox.interrupt_session_nowait(handle.job.user_id, handle.job.session_id)
-        return True
+        return "cancelled"
 
-    def cancel_job(self, job_id: str, *, error_code: str = "cancelled_by_user") -> bool:
-        """线程安全地取消指定 job：排队中直接转 cancelled 并写空 text 的 job_result；
-        运行中先置 cancel_requested，再在事件循环线程上检查 finalizing 后 cancel + interrupt。"""
+    def _cancel_running_on_loop(self, job_id: str, *, shutdown: bool = False) -> bool:
+        return self._cancel_running_on_loop_status(job_id, shutdown=shutdown) == "cancelled"
+
+    def cancel_job_status(self, job_id: str, *, error_code: str = "cancelled_by_user") -> CancelResult:
+        """取消指定 job 并区分结果：cancelled / finalizing（收尾中，结果照发）/ not_active。
+
+        在事件循环线程上调用时同步原子返回精确状态；从工作线程调用时通过 call_soon_threadsafe 投递（非阻塞，
+        若无法同步得知收尾状态则回退为 'cancelled'，由命令层优先在事件循环线程调用以获精确状态）。
+        """
         store = job_store.get_job_store()
-        # 若仍在 queued，直接原子转终态并写 job_result 事件（评审结论 4）
         queued_done, _leftovers = store.finish_job(
             job_id,
             "cancelled",
@@ -732,15 +749,15 @@ class JobService:
             )
             job_delivery.emit_job_sse(queued_done, loop=self._loop)
             self.notify()
-            return True
+            return "cancelled"
 
         flagged = store.request_cancel(job_id)
         if flagged is None:
-            return False
+            return "not_active"
 
         loop = self._loop
         if loop is None:
-            return True
+            return "cancelled"
         try:
             running_loop: asyncio.AbstractEventLoop | None = None
             try:
@@ -748,12 +765,63 @@ class JobService:
             except RuntimeError:
                 running_loop = None
             if running_loop is loop:
-                self._cancel_running_on_loop(job_id)
-            else:
-                loop.call_soon_threadsafe(self._cancel_running_on_loop, job_id)
+                return self._cancel_running_on_loop_status(job_id)
+            loop.call_soon_threadsafe(self._cancel_running_on_loop_status, job_id)
         except RuntimeError:
             pass
-        return True
+        return "cancelled"
+
+    def cancel_job(self, job_id: str, *, error_code: str = "cancelled_by_user") -> bool:
+        """线程安全地取消指定 job（收尾中返回 False，保留布尔返回值以兼容旧调用方）。"""
+        return self.cancel_job_status(job_id, error_code=error_code) == "cancelled"
+
+    def _cancel_jobs_list(
+        self,
+        jobs: Sequence[job_store.Job],
+        *,
+        error_code: str = "cancelled_by_user",
+    ) -> list[tuple[job_store.Job, CancelResult]]:
+        # 先停 queued 再停 running，避免刚取消 running 时排队项抢先开跑
+        ordered = sorted(jobs, key=lambda j: (0 if j.status == "queued" else 1, j.created_at, j.id))
+        return [(job, self.cancel_job_status(job.id, error_code=error_code)) for job in ordered]
+
+    def cancel_session_jobs(
+        self,
+        user_id: str,
+        session_id: str,
+        *,
+        error_code: str = "cancelled_by_user",
+    ) -> list[tuple[job_store.Job, CancelResult]]:
+        """取消指定 (user_id, session_id) 的全部排队中与运行中任务。"""
+        store = job_store.get_job_store()
+        jobs = [
+            j for j in store.list_session_jobs(session_id, statuses=job_store.ACTIVE_STATUSES) if j.user_id == user_id
+        ]
+        return self._cancel_jobs_list(jobs, error_code=error_code)
+
+    def cancel_user_jobs(
+        self,
+        user_id: str,
+        *,
+        error_code: str = "cancelled_by_user",
+    ) -> list[tuple[job_store.Job, CancelResult]]:
+        """取消指定用户的全部排队中与运行中任务。"""
+        store = job_store.get_job_store()
+        jobs = store.list_active_jobs(user_id=user_id)
+        return self._cancel_jobs_list(jobs, error_code=error_code)
+
+    async def wait_session_jobs(self, user_id: str, session_id: str, *, timeout: float = 10.0) -> bool:
+        """等待指定 (user_id, session_id) 当前正在运行/收尾的任务全部结束（不额外取消）。
+        返回 True 表示全部收尾完毕，False 表示等待超时。"""
+        tasks = [
+            handle.task
+            for handle in list(self._handles.values())
+            if handle.job.user_id == user_id and handle.job.session_id == session_id and not handle.task.done()
+        ]
+        if not tasks:
+            return True
+        _done, pending = await asyncio.wait(tasks, timeout=max(0.0, timeout))
+        return not pending
 
     async def shutdown(self, *, timeout: float = _STOP_WAIT_SECONDS) -> None:
         """停机：在沙箱池关闭之前调用。不处理 queued、跳过轮转、不打断已进入收尾的 job。"""
@@ -918,6 +986,14 @@ class JobService:
             else:
                 job_delivery.emit_web_notice(job.user_id, job.session_id, text, loop=self._loop)
 
+        def on_progress(_last_step: str) -> None:
+            try:
+                updated = store.get_job(job.id)
+                if updated is not None and updated.status == "running":
+                    job_delivery.emit_job_sse(updated, loop=self._loop)
+            except Exception as e:
+                logger.debug(f"[job_service] 广播任务进度 SSE 失败 job={job.id}: {type(e).__name__}")
+
         run = job_context.JobRun(
             job_id=job.id,
             number=job.number,
@@ -928,6 +1004,7 @@ class JobService:
             title=job.title,
             publish_artifacts=publish_artifacts,
             emit_notice=emit_notice,
+            on_progress=on_progress,
         )
         run_holder.append(run)
         return run
@@ -1221,8 +1298,12 @@ def configure(agent: Any, *, checkpointer: Any = None) -> None:
     _service.configure(agent, checkpointer=checkpointer)
 
 
-def start() -> None:
-    _service.start()
+def recover_and_purge() -> int:
+    return _service.recover_and_purge()
+
+
+def start(*, recover: bool = True) -> None:
+    _service.start(recover=recover)
 
 
 async def shutdown() -> None:
@@ -1233,8 +1314,33 @@ def notify() -> None:
     _service.notify()
 
 
+def cancel_job_status(job_id: str, *, error_code: str = "cancelled_by_user") -> CancelResult:
+    return _service.cancel_job_status(job_id, error_code=error_code)
+
+
 def cancel_job(job_id: str, *, error_code: str = "cancelled_by_user") -> bool:
     return _service.cancel_job(job_id, error_code=error_code)
+
+
+def cancel_session_jobs(
+    user_id: str,
+    session_id: str,
+    *,
+    error_code: str = "cancelled_by_user",
+) -> list[tuple[job_store.Job, CancelResult]]:
+    return _service.cancel_session_jobs(user_id, session_id, error_code=error_code)
+
+
+def cancel_user_jobs(
+    user_id: str,
+    *,
+    error_code: str = "cancelled_by_user",
+) -> list[tuple[job_store.Job, CancelResult]]:
+    return _service.cancel_user_jobs(user_id, error_code=error_code)
+
+
+async def wait_session_jobs(user_id: str, session_id: str, *, timeout: float = 10.0) -> bool:
+    return await _service.wait_session_jobs(user_id, session_id, timeout=timeout)
 
 
 def turn_started(turn_id: str) -> None:

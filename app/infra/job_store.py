@@ -1045,6 +1045,17 @@ class JobStore(SqliteStore):
             ).rowcount
         return int(updated)
 
+    def mark_session_results_consumed(self, session_id: str, *, now: float | None = None) -> int:
+        """把指定会话全部未消费的终态 job 标记为已消费（/reset 用）。"""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as c:
+            updated = c.execute(
+                "UPDATE jobs SET context_consumed_at = ? WHERE session_id = ?"
+                " AND context_consumed_at IS NULL AND status IN ('succeeded', 'failed', 'cancelled')",
+                (ts, session_id),
+            ).rowcount
+        return int(updated)
+
     # ── 重启恢复与保留期清理 ──────────────────────────────────
 
     def recover_unfinished(self, now: float | None = None) -> list[Job]:

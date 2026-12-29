@@ -18,7 +18,7 @@ from nonebot.exception import FinishedException
 from nonebot.matcher import Matcher
 
 from app import config
-from app.services import chat_service, scheduler_service
+from app.services import chat_service, job_delivery, job_service, scheduler_service
 from app.utils.files import defang_file_names, incoming_files_from_attachments
 from app.utils.identity import resolve_platform_user
 from app.utils.logctx import log_scope, new_turn_id
@@ -460,6 +460,19 @@ async def init_system():
         await chat_service.init_service()
     except Exception as e:
         logger.exception(f"[ERROR] chat_service 初始化失败: {e}")
+    if chat_service.is_initialized():
+        try:
+            job_service.recover_and_purge()
+        except Exception as e:
+            logger.exception(f"[ERROR] 后台任务重启恢复失败: {e}")
+        try:
+            job_service.start(recover=False)
+        except Exception as e:
+            logger.exception(f"[ERROR] 后台任务调度器启动失败: {e}")
+        try:
+            job_delivery.start(QQDeliveryAdapter())
+        except Exception as e:
+            logger.exception(f"[ERROR] 后台任务投递服务启动失败: {e}")
     # 定时任务调度器必须在 init_service 成功之后启动（NoneBot 的 startup 钩子按注册顺序串行）
     if chat_service.is_initialized() and config.SCHEDULER_ENABLED:
         try:
