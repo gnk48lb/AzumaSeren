@@ -213,13 +213,23 @@ def test_delivery_idempotent_and_blob_storage(store: JobStore):
     assert f1.size == len(payload)
     assert store.read_blob(f1.blob_path) == payload
 
+    # 同一 job 内按 id 顺序：d1 仍为 pending 时，f1 不能抢先返回（契约 §12〔v1.2〕）
     due = store.list_due_deliveries(now=60.0)
-    assert [d.id for d in due] == [d1.id, f1.id]
+    assert [d.id for d in due] == [d1.id]
+    # d1 发出后，f1 才进入到期队列
+    store.update_delivery_status(d1.id, status="sent", attempts=1, sent_at=60.0)
+    due2 = store.list_due_deliveries(now=60.0)
+    assert [d.id for d in due2] == [f1.id]
     updated = store.update_delivery_status(f1.id, status="failed", attempts=3, error="push failed")
     assert updated is not None and updated.status == "failed" and updated.attempts == 3
     assert store.requeue_deliveries(job.id, statuses=("failed",), now=200.0) == 1
     requeued = [d for d in store.get_deliveries(job.id) if d.id == f1.id][0]
-    assert requeued.status == "pending" and requeued.attempts == 0 and requeued.next_attempt_at == 200.0
+    assert (
+        requeued.status == "pending"
+        and requeued.attempts == 0
+        and requeued.next_attempt_at == 200.0
+        and requeued.reminded_at is None
+    )
 
 
 def test_recover_unfinished_marks_queued_and_running_failed(store: JobStore):

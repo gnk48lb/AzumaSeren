@@ -156,9 +156,16 @@ def format_session_line(
 # ── /export：把事件日志渲染成精简 Markdown ─────────────────────
 
 # 导出只取“对话主线”：工具调用 / 专家汇报 / 授权问答都不导出。file_uploaded 只留文件名与大小（payload 里的 path 是宿主机或沙箱路径，绝不能出现在导出里）
-EXPORT_EVENT_TYPES = ("user_message", "assistant_message", "file_uploaded", "scheduled_push", "session_reset")
+EXPORT_EVENT_TYPES = (
+    "user_message",
+    "assistant_message",
+    "file_uploaded",
+    "scheduled_push",
+    "job_result",
+    "session_reset",
+)
 _EXPORT_PAGE_SIZE = 500
-_CONTENT_TYPES = ("user_message", "assistant_message", "scheduled_push")  # 至少有一条才值得导出
+_CONTENT_TYPES = ("user_message", "assistant_message", "scheduled_push", "job_result")  # 至少有一条才值得导出
 _FENCE = "```"
 _TITLE_IN_FILENAME_MAX = 16
 
@@ -240,6 +247,22 @@ def render_session_markdown(info, events, *, exported_at: float | None = None, t
             if title:
                 body = f"**{title}**" + ("\n\n" + body if body else "")
             parts += ["", f"## 定时推送 · {when}", "", body]
+        elif ev.type == "job_result":
+            num = p.get("number")
+            title = _one_line(p.get("title", ""))
+            status = _one_line(p.get("status", ""))
+            body = _md_body(p.get("text", ""))
+            raw_files = p.get("file_names")
+            if isinstance(raw_files, list) and raw_files:
+                names = "、".join(_one_line(n) for n in raw_files if _one_line(n))
+                if names:
+                    body = (body + "\n" if body else "") + f"[附件：{names}]"
+            if not body and status == "cancelled":
+                body = "（用户已停止，没有发送结果）"
+            heading = f"任务 #{num}「{title}」" if num is not None else f"任务「{title}」"
+            if status:
+                heading += f"（{status}）"
+            parts += ["", f"## {heading} · {when}", "", body]
         elif ev.type == "file_uploaded":
             # 只输出 name 与 size：path 等其他字段一律不进导出
             parts += ["", f"> [上传文件] {_one_line(p.get('name', ''))}（{format_file_size(p.get('size', 0))}）"]

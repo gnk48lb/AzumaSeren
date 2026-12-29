@@ -29,7 +29,7 @@ _RELATIVE = re.compile(r"^(\d+)([smhd])$")
 _DATE_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TRACE_FILE = re.compile(r"^(?P<hms>\d{6})-(?P<turn>[^.]+)\.jsonl$")
 _INJECT_TAG_RE = re.compile(
-    r"<(?P<tag>previous_turn_status|channel_context|scheduled_push_context|uploaded_files|long_term_memory)>"
+    r"<(?P<tag>previous_turn_status|channel_context|scheduled_push_context|job_results|running_jobs|uploaded_files|long_term_memory)>"
     r"[\s\S]*?</(?P=tag)>"
 )
 _OUTCOME_LABELS = {

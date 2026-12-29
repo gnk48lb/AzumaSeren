@@ -14,6 +14,7 @@ from app.services.web_contract import (
     ActiveSessionEvent,
     ArtifactEvent,
     AuthRevokedEvent,
+    JobEvent,
     Message,
     NoticeEvent,
     ProgressEvent,
@@ -159,6 +160,27 @@ class WebHub:
             size=size,
         ).model_dump(mode="json")
         self.broadcast_session(user_id, session_id, HubEvent(event="artifact", data=payload))
+
+    def emit_job(
+        self,
+        user_id: str,
+        session_id: str,
+        *,
+        job_id: str,
+        number: int,
+        title: str,
+        status: Literal["queued", "running", "succeeded", "failed", "cancelled"],
+        last_step: str = "",
+    ) -> None:
+        payload = JobEvent(
+            session_id=session_id,
+            job_id=job_id,
+            number=number,
+            title=title,
+            status=status,
+            last_step=last_step,
+        ).model_dump(mode="json")
+        self.broadcast_session(user_id, session_id, HubEvent(event="job", data=payload))
 
     def emit_message(self, user_id: str, session_id: str, message: Message) -> None:
         payload = message.model_dump(mode="json")

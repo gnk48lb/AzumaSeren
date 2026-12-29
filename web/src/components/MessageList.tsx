@@ -1,11 +1,11 @@
-import { AlertCircle, ArrowDown, Bell, Loader2, ShieldAlert, X } from "lucide-react";
+import { AlertCircle, ArrowDown, Bell, Briefcase, Loader2, ShieldAlert, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { MessageParts } from "@/components/MessageParts";
 import { Button } from "@/components/ui/button";
-import type { PendingMessage } from "@/lib/chatState";
+import { isRenderableMessage, type PendingMessage } from "@/lib/chatState";
 import { formatMessageTime } from "@/lib/utils";
-import type { Message, NoticeEvent } from "@/types/api";
+import type { Message, NoticeEvent, RunningJob } from "@/types/api";
 
 interface PreviewPayload {
   src: string;
@@ -21,6 +21,7 @@ interface MessageListProps {
   loading: boolean;
   loadingMore: boolean;
   progressText: string | null;
+  runningJobs?: RunningJob[];
   notices: NoticeEvent[];
   onDismissNotice: (index: number) => void;
   onLoadMore: () => Promise<void>;
@@ -35,6 +36,7 @@ export function MessageList({
   loading,
   loadingMore,
   progressText,
+  runningJobs = [],
   notices,
   onDismissNotice,
   onLoadMore,
@@ -132,7 +134,7 @@ export function MessageList({
               <p className="text-sm text-muted-foreground">支持 Markdown、图片发送、文件下载与跨端 QQ 同步。</p>
             </div>
           ) : (
-            messages.map((msg) => {
+            messages.filter(isRenderableMessage).map((msg) => {
               if (msg.role === "system") {
                 const isFailure = msg.type === "turn_failed";
                 const isApproval = msg.type === "approval_request";
@@ -166,19 +168,27 @@ export function MessageList({
               }
 
               const isScheduled = msg.type === "scheduled_push";
+              const isJobResult = msg.type === "job_result";
               return (
                 <article key={msg.seq} className="flex flex-col items-start gap-1">
                   <div
                     className={
                       isScheduled
                         ? "w-full max-w-[94%] rounded-2xl border border-sky-200 bg-sky-50/50 px-4 py-3 text-zinc-900 sm:max-w-[88%]"
-                        : "w-full max-w-[96%] text-zinc-900 sm:max-w-[92%]"
+                        : isJobResult
+                          ? "w-full max-w-[94%] rounded-2xl border border-emerald-200 bg-emerald-50/40 px-4 py-3 text-zinc-900 sm:max-w-[88%]"
+                          : "w-full max-w-[96%] text-zinc-900 sm:max-w-[92%]"
                     }
                   >
                     {isScheduled ? (
                       <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-sky-700">
                         <Bell className="h-3.5 w-3.5 shrink-0" />
                         <span>{msg.title || "定时提醒"}</span>
+                      </div>
+                    ) : isJobResult ? (
+                      <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+                        <Briefcase className="h-3.5 w-3.5 shrink-0" />
+                        <span>{msg.title || "后台任务"}</span>
                       </div>
                     ) : null}
                     <MessageParts parts={msg.parts} isUser={false} onPreviewImage={onPreviewImage} />
@@ -227,6 +237,24 @@ export function MessageList({
               </article>
             );
           })}
+
+          {runningJobs.length > 0 ? (
+            <div
+              role="status"
+              className="flex flex-wrap items-center gap-2 self-start rounded-xl border bg-muted/60 px-3.5 py-2 text-xs text-muted-foreground"
+            >
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              <span>
+                {runningJobs
+                  .map((job) => {
+                    const state = job.status === "queued" ? "排队中" : "运行中";
+                    const step = job.last_step ? `（${job.last_step}）` : "";
+                    return `#${job.number} ${job.title} · ${state}${step}`;
+                  })
+                  .join("；")}
+              </span>
+            </div>
+          ) : null}
 
           {progressText ? (
             <div className="flex items-center gap-2 self-start rounded-xl border bg-muted/60 px-3.5 py-2 text-xs text-muted-foreground">

@@ -27,6 +27,7 @@ from app.agents import prompts
 from app.infra import job_store, modal_sandbox, session_store
 from app.infra.sandbox_types import SandboxUnavailable
 from app.runtime import cli_logger, job_context, outbox, trace_recorder
+from app.services import job_delivery
 from app.tools import code_tools, job_report_tools
 from app.utils import logctx, redact
 from app.utils.context import RequestContext, reset_request_context, set_request_context
@@ -183,22 +184,21 @@ def _publish_batch(
         valid_files.append((name, digest, bytes(data), mime))
 
     file_names = [name for name, _digest, _data, _mime in valid_files]
+    web_images = [item for item in images if _decode_image_item(item) is not None]
+    web_files = [{"name": name, "data": data, "mime": mime} for name, _digest, data, mime in valid_files]
 
     if sessions is not None:
         try:
-            sessions.emit_event(
-                job.session_id,
-                session_store.EVENT_JOB_RESULT,
-                {
-                    "job_id": job.id,
-                    "number": job.number,
-                    "title": job.title,
-                    "status": event_status,
-                    "text": text,
-                    "file_names": file_names,
-                    "artifacts": [],
-                },
-                key=event_key,
+            job_delivery.publish_job_result_event(
+                sessions=sessions,
+                job=job,
+                event_key=event_key,
+                event_status=event_status,
+                text=text,
+                file_names=file_names,
+                web_images=web_images,
+                web_files=web_files,
+                persist_web_artifacts=(delivery_status != "held"),
             )
         except Exception as e:
             logger.warning(f"[job_service] 写入 job_result 事件失败 job={job.id}: {type(e).__name__}")
@@ -661,6 +661,7 @@ class JobService:
                     text=text,
                     text_dedupe_key="notice:process_restart",
                 )
+                job_delivery.emit_job_sse(job, loop=self._loop)
             except Exception as e:
                 logger.warning(f"[job_service] 写入恢复通知失败 job={job.id}: {type(e).__name__}")
         if recovered:
@@ -728,6 +729,7 @@ class JobService:
                 text_dedupe_key=None,
                 delivery_status="held",
             )
+            job_delivery.emit_job_sse(queued_done, loop=self._loop)
             self.notify()
             return True
 
@@ -849,8 +851,10 @@ class JobService:
                         text="",
                         delivery_status="held",
                     )
+                    job_delivery.emit_job_sse(done, loop=self._loop)
                 continue
 
+            job_delivery.emit_job_sse(claimed, loop=self._loop)
             run = self._make_job_run(store, claimed)
             task = asyncio.create_task(
                 self._run_job(claimed, run),
@@ -910,6 +914,8 @@ class JobService:
                     )
                 except Exception as e:
                     logger.warning(f"[job_service] 写入过程回执投递记录失败 job={job.id}: {type(e).__name__}")
+            else:
+                job_delivery.emit_web_notice(job.user_id, job.session_id, text, loop=self._loop)
 
         run = job_context.JobRun(
             job_id=job.id,
@@ -1161,6 +1167,8 @@ class JobService:
                         )
                 except Exception as e:
                     logger.error(f"[job_service] 发布结果失败 job={job.id}: {type(e).__name__}", exc_info=True)
+
+                job_delivery.emit_job_sse(finished_job, loop=self._loop)
 
                 if not is_shutdown and not cancel_before_start:
                     await self._rotate_safe(job, f"job-{job.number}")

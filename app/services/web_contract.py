@@ -17,6 +17,7 @@ DisplayEventType = Literal[
     "user_message",
     "assistant_message",
     "scheduled_push",
+    "job_result",
     "turn_failed",
     "session_reset",
     "file_uploaded",
@@ -28,6 +29,7 @@ DISPLAY_EVENT_TYPES: tuple[DisplayEventType, ...] = (
     "user_message",
     "assistant_message",
     "scheduled_push",
+    "job_result",
     "turn_failed",
     "session_reset",
     "file_uploaded",
@@ -105,6 +107,7 @@ SseEventName = Literal[
     "turn_start",
     "progress",
     "artifact",
+    "job",
     "turn_end",
     "notice",
     "active_session",
@@ -114,13 +117,14 @@ SseEventName = Literal[
     "trace",
 ]
 
-# 含持久事件 "message"、9 个 v1 临时事件及 2 个 v2 预留事件（"delta" / "trace"）
+# 含持久事件 "message"、10 个临时事件（含 "job"）及 2 个 v2 预留事件（"delta" / "trace"）
 SSE_EVENT_NAMES: tuple[SseEventName, ...] = (
     "hello",
     "message",
     "turn_start",
     "progress",
     "artifact",
+    "job",
     "turn_end",
     "notice",
     "active_session",
@@ -158,11 +162,23 @@ class RunningTurn(_ContractModel):
     source: TurnSource
 
 
+class RunningJob(_ContractModel):
+    """进行中的后台任务摘要（脱敏：不含 user_id / target_id / request_text / brief）。"""
+
+    session_id: str = Field(min_length=1)
+    job_id: str = Field(min_length=1)
+    number: int = Field(ge=1)
+    title: str
+    status: Literal["queued", "running"]
+    last_step: str = ""
+
+
 class WebStateResponse(_ContractModel):
     """GET /api/state 响应体（cloud 无 HITL，不含 awaiting_approval）。"""
 
     active_session_id: str | None
     running: RunningTurn | None
+    running_jobs: list[RunningJob] = Field(default_factory=list)
 
 
 # ── 错误响应模型 ─────────────────────────────────────────────
@@ -327,6 +343,7 @@ class HelloEvent(_ContractModel):
     latest_seq: int = Field(ge=0)
     active_session_id: str | None
     running: RunningTurn | None
+    running_jobs: list[RunningJob] = Field(default_factory=list)
 
 
 class TurnStartEvent(_ContractModel):
@@ -361,6 +378,17 @@ class ArtifactEvent(_ContractModel):
     name: str = Field(min_length=1)
     mime: str | None = None
     size: int = Field(ge=0)
+
+
+class JobEvent(_ContractModel):
+    """临时 SSE 事件 job（后台任务状态推进或步骤更新）。"""
+
+    session_id: str = Field(min_length=1)
+    job_id: str = Field(min_length=1)
+    number: int = Field(ge=1)
+    title: str
+    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    last_step: str = ""
 
 
 class ActiveSessionEvent(_ContractModel):
@@ -399,6 +427,7 @@ CONTRACT_MODELS: tuple[type[BaseModel], ...] = (
     SessionChangedErrorResponse,
     BusyErrorResponse,
     RunningTurn,
+    RunningJob,
     WebStateResponse,
     SessionSummary,
     SessionListResponse,
@@ -422,6 +451,7 @@ CONTRACT_MODELS: tuple[type[BaseModel], ...] = (
     ProgressEvent,
     NoticeEvent,
     ArtifactEvent,
+    JobEvent,
     ActiveSessionEvent,
     SessionGoneEvent,
     AuthRevokedEvent,

@@ -1,4 +1,4 @@
-import type { ArtifactEvent, Message, SessionSummary } from "@/types/api";
+import type { ArtifactEvent, JobEvent, Message, RunningJob, SessionSummary } from "@/types/api";
 
 export interface PendingMessage {
   client_msg_id: string;
@@ -204,4 +204,29 @@ export function splitIncomingFiles<T extends { name: string; type: string }>(
     }
   }
   return { images, otherFiles };
+}
+
+/** 合并临时 SSE job 事件到进行中任务列表（终态移除，queued/running 更新或插入）。 */
+export function applyJobEvent(jobs: RunningJob[], event: JobEvent): RunningJob[] {
+  const rest = jobs.filter((item) => item.job_id !== event.job_id);
+  if (event.status !== "queued" && event.status !== "running") {
+    return rest;
+  }
+  const updated: RunningJob = {
+    session_id: event.session_id,
+    job_id: event.job_id,
+    number: event.number,
+    title: event.title,
+    status: event.status,
+    last_step: event.last_step,
+  };
+  return [...rest, updated].sort((a, b) => a.number - b.number);
+}
+
+/** 被停止且无文字/产物的 job_result（parts 为空）不渲染成回复气泡。 */
+export function isRenderableMessage(msg: Message): boolean {
+  if (msg.type === "job_result" && msg.parts.length === 0) {
+    return false;
+  }
+  return true;
 }

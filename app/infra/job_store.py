@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS job_deliveries (
     error TEXT,
     created_at REAL NOT NULL,
     sent_at REAL,
+    reminded_at REAL,
     UNIQUE(job_id, dedupe_key)
 );
 CREATE INDEX IF NOT EXISTS idx_job_deliveries_due ON job_deliveries(status, next_attempt_at, job_id, id);
@@ -202,6 +203,7 @@ class JobDelivery:
     error: str | None
     created_at: float
     sent_at: float | None
+    reminded_at: float | None = None
 
 
 def _opt_str(value: object) -> str | None:
@@ -272,6 +274,7 @@ def _delivery_from_row(row: sqlite3.Row) -> JobDelivery:
         error=_opt_str(row["error"]),
         created_at=float(row["created_at"]),
         sent_at=_opt_float(row["sent_at"]),
+        reminded_at=_opt_float(row["reminded_at"]),
     )
 
 
@@ -854,14 +857,64 @@ class JobStore(SqliteStore):
         return delivery, inserted
 
     def list_due_deliveries(self, now: float | None = None, *, limit: int = 50) -> list[JobDelivery]:
+        """返回到期且未被同 job 更早 pending 项阻塞的投递记录（契约 §12〔v1.2〕）。"""
         ts = time.time() if now is None else float(now)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM job_deliveries WHERE status = 'pending' AND next_attempt_at <= ?"
-                " ORDER BY job_id, id LIMIT ?",
+                "SELECT d.* FROM job_deliveries d"
+                " WHERE d.status = 'pending' AND d.next_attempt_at <= ?"
+                " AND NOT EXISTS ("
+                "   SELECT 1 FROM job_deliveries prev"
+                "   WHERE prev.job_id = d.job_id AND prev.status = 'pending' AND prev.id < d.id"
+                " )"
+                " ORDER BY d.job_id, d.id LIMIT ?",
                 (ts, int(limit)),
             ).fetchall()
         return [_delivery_from_row(r) for r in rows]
+
+    def next_due_delivery_at(self) -> float | None:
+        """返回下一个未被同 job 更早 pending 项阻塞的待投递时间（用于投递循环精确休眠）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MIN(d.next_attempt_at) FROM job_deliveries d"
+                " WHERE d.status = 'pending'"
+                " AND NOT EXISTS ("
+                "   SELECT 1 FROM job_deliveries prev"
+                "   WHERE prev.job_id = d.job_id AND prev.status = 'pending' AND prev.id < d.id"
+                " )"
+            ).fetchone()
+        return _opt_float(row[0]) if row is not None else None
+
+    def claim_unreminded_failed_jobs(
+        self,
+        user_id: str,
+        *,
+        now: float | None = None,
+    ) -> list[tuple[str, int]]:
+        """原子标记该用户所有尚未提醒的失败投递（排除过程回执 notice:inbox_received:*），
+        返回去重且按编号升序排列的 (job_id, number) 列表。"""
+        validate_user_id(user_id)
+        ts = time.time() if now is None else float(now)
+        with self._tx() as c:
+            rows = c.execute(
+                "SELECT DISTINCT d.job_id, j.number FROM job_deliveries d"
+                " JOIN jobs j ON j.id = d.job_id"
+                " WHERE j.user_id = ? AND d.status = 'failed' AND d.reminded_at IS NULL"
+                " AND d.dedupe_key NOT LIKE 'notice:inbox_received:%'"
+                " ORDER BY j.number, d.job_id",
+                (user_id,),
+            ).fetchall()
+            if not rows:
+                return []
+            job_ids = [str(r["job_id"]) for r in rows]
+            placeholders = ",".join("?" for _ in job_ids)
+            c.execute(
+                f"UPDATE job_deliveries SET reminded_at = ?"
+                f" WHERE job_id IN ({placeholders}) AND status = 'failed' AND reminded_at IS NULL"
+                f" AND dedupe_key NOT LIKE 'notice:inbox_received:%'",
+                [ts, *job_ids],
+            )
+            return [(str(r["job_id"]), int(r["number"])) for r in rows]
 
     def get_deliveries(self, job_id: str) -> list[JobDelivery]:
         with self._lock:
@@ -926,7 +979,8 @@ class JobStore(SqliteStore):
         placeholders = ",".join("?" for _ in statuses)
         with self._tx() as c:
             updated = c.execute(
-                f"UPDATE job_deliveries SET status = 'pending', attempts = 0, next_attempt_at = ?, error = NULL"
+                f"UPDATE job_deliveries SET status = 'pending', attempts = 0, next_attempt_at = ?,"
+                f" error = NULL, reminded_at = NULL"
                 f" WHERE job_id = ? AND status IN ({placeholders})",
                 [ts, job_id, *statuses],
             ).rowcount

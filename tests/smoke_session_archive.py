@@ -769,19 +769,20 @@ def test_b6_collect_export_events_pages():
             "file_uploaded",
             "expert_report",
             "scheduled_push",
+            "job_result",
             "approval",
             "session_reset",
             "turn_failed",
         )
         expected = []
-        for i in range(1300):
+        for i in range(1320):
             kind = kinds[i % len(kinds)]
             seq = s.emit_event(info.id, kind, {"text": f"第{i}条", "name": f"f{i}", "size": i})
             if kind in session_log.EXPORT_EVENT_TYPES:
                 expected.append(seq)
         got = session_log.collect_export_events(s, info.id)
         seqs = [e.seq for e in got]
-        assert len(expected) == 650 and seqs == expected, (len(seqs), len(expected))
+        assert len(expected) == 720 and seqs == expected, (len(seqs), len(expected))
         assert seqs == sorted(set(seqs)), "按 seq 严格递增、没有重复"
         assert {e.type for e in got} == set(session_log.EXPORT_EVENT_TYPES)
         # 刚好整页（500 条可导出事件）也要正确结束，不死循环、不丢条
@@ -793,7 +794,12 @@ def test_b6_collect_export_events_pages():
         assert session_log.collect_export_events(s, empty.id) == []
         # 渲染大会话：直接出文本，不依赖 LLM 与网络
         md = session_log.render_session_markdown(s.get_session(info.id), got, exported_at=TS0)
-        assert md.count("## 用户 ·") == 130 and md.count("## 助手 ·") == 130 and md.count("## 定时推送 ·") == 130
+        assert (
+            md.count("## 用户 ·") == 120
+            and md.count("## 助手 ·") == 120
+            and md.count("## 定时推送 ·") == 120
+            and md.count("## 任务「") == 120
+        )
 
 
 # ══════════════════════════════════════════════════════════════════════════════

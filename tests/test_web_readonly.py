@@ -151,7 +151,11 @@ async def test_state_idle_active_and_running_turns(web_env):
         r0 = await client.get("/api/state")
         assert r0.status_code == 200 and r0.headers.get("cache-control") == "no-store"
         body0 = r0.json()
-        assert WebStateResponse.model_validate(body0).model_dump() == {"active_session_id": None, "running": None}
+        assert WebStateResponse.model_validate(body0).model_dump() == {
+            "active_session_id": None,
+            "running": None,
+            "running_jobs": [],
+        }
         assert "awaiting_approval" not in body0
         assert "started_at" not in r0.text
         assert OWNER_OID not in r0.text

@@ -92,7 +92,17 @@
       "session_id": "abc123def456",
       "elapsed_seconds": 4.2,
       "source": "web"
-    }
+    },
+    "running_jobs": [
+      {
+        "session_id": "abc123def456",
+        "job_id": "job_0123456789ab",
+        "number": 1,
+        "title": "统计销售数据",
+        "status": "running",
+        "last_step": "execute"
+      }
+    ]
   }
   ```
 - `cloud` 形态无 HITL，**不返回** `awaiting_approval` 字段。
@@ -137,10 +147,11 @@
   1. `user_message`
   2. `assistant_message`
   3. `scheduled_push`
-  4. `turn_failed`
-  5. `session_reset`
-  6. `file_uploaded`
-  7. `approval_request`（防御性保留，`cloud` 正常不产生）
+  4. `job_result`（后台异步任务阶段性分享与终态结果；`text` 与 `artifacts` 都为空的被停止任务不渲染气泡）
+  5. `turn_failed`
+  6. `session_reset`
+  7. `file_uploaded`
+  8. `approval_request`（防御性保留，`cloud` 正常不产生）
 - 响应 `200`（`MessageListResponse`）：`{"session_id": ..., "messages": [...], "has_more": bool, "next_before_seq": int | None}`。
 
 ### 5.6 `GET /api/sessions/{sid}/export`
@@ -200,12 +211,13 @@
 - 轮询与历史接口共用同一展示白名单常量 `DISPLAY_EVENT_TYPES`。
 - **事件顺序铁律**：同一次轮询若同时观测到新持久事件与回合结束，必须**先推全部新持久事件（`event: message`），再发 `turn_end(latest_seq)`**。
 - **`turn_start` / `turn_end` 驱动源**：由单一轮询 `running_turn(uid)` 驱动；`turn_end` **不带 `outcome` 字段**（固定 `{"session_id", "latest_seq"}`）。
-- **`hello`**：首条事件，`hello.running` 与 `GET /api/state.running` 统一为 `RunningTurn | None`（禁止裸布尔值）。
+- **`hello`**：首条事件，`hello.running` 与 `GET /api/state.running` 统一为 `RunningTurn | None`（禁止裸布尔值），并带当前会话进行中后台任务列表 `running_jobs`。
+- **`job`**：后台任务临时 SSE 事件，固定 `{"session_id", "job_id", "number", "title", "status", "last_step"}`。
 - **`notice`**：固定 `{"session_id", "client_msg_id", "text"}`，**不含 `level` 字段**。
 - **Hub 广播范围**：
   - `active_session`、`auth_revoked`：广播给该用户的**全部** SSE 连接；
   - `turn_start`、`turn_end`：仅发给 `running.session_id == sid` 的流；
-  - `progress`、`artifact`、`notice`、`message`、`session_gone`：仅发给对应 `sid` 的流。
+  - `progress`、`artifact`、`job`、`notice`、`message`、`session_gone`：仅发给对应 `sid` 的流。
 
 ### 5.10 `GET /api/files/{artifact_id}`
 - v1 **仅持久化网页发起回合的助手产物**（QQ 发起回合不落盘到网页产物库，历史里用「仅 QQ 可见」占位）。
@@ -236,6 +248,7 @@
 | `user_message` | `user` | 若 `text` 非空追加 `TextPart(format="plain")`；若 `has_image=true` 追加 `ImagePart(artifact_id=None, count=max(1, image_count), qq_only=false)` |
 | `assistant_message` | `assistant` | `TextPart(format="markdown", text=...)`；有网页产物时逐条追加带 `artifact_id` 的 `ImagePart` / `FilePart`；若为 QQ 发起回合且无产物，依据 `image_count` / `file_names` 追加 `qq_only=true` 的占位 `ImagePart` / `FilePart`（前端文案「仅 QQ 可见」） |
 | `scheduled_push` | `assistant` | `origin: "scheduled"`，`title` 取事件 `title`，正文为 `TextPart(format="markdown")` |
+| `job_result` | `assistant` | `title` 取事件 `title`；`text` 非空追加 `TextPart(format="markdown")`，`artifacts` 逐条追加带 `artifact_id` 的 `ImagePart` / `FilePart`；`text` 与 `artifacts` 均为空时 `parts` 为空且前端不渲染气泡 |
 | `turn_failed` | `system` | 按 `reason` 映射固定文案（见 6.3），写入 `TextPart(format="plain")` 与 `reason`；**绝不输出 `detail`** |
 | `session_reset` | `system` | `TextPart(format="plain", text="上下文已重置")` |
 | `file_uploaded` | `user` | `FilePart(name=..., size=..., artifact_id=None, direction="upload")`；**绝不输出 `path`** |

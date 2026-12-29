@@ -108,6 +108,7 @@ def test_fixtures_validate_against_models(fixtures):
         "turn_start": wc.TurnStartEvent,
         "progress": wc.ProgressEvent,
         "artifact": wc.ArtifactEvent,
+        "job": wc.JobEvent,
         "turn_end": wc.TurnEndEvent,
         "notice": wc.NoticeEvent,
         "active_session": wc.ActiveSessionEvent,
@@ -124,6 +125,7 @@ def test_constants_consistency():
         "user_message",
         "assistant_message",
         "scheduled_push",
+        "job_result",
         "turn_failed",
         "session_reset",
         "file_uploaded",
@@ -139,9 +141,10 @@ def test_constants_consistency():
     assert wc.TURN_FAILED_FALLBACK_TEXT == "处理时出了点问题，请稍后再试"
 
     assert "message" in wc.SSE_EVENT_NAMES
+    assert "job" in wc.SSE_EVENT_NAMES
     assert set(wc.V2_RESERVED_SSE_EVENTS) == {"delta", "trace"}
     assert set(wc.V2_RESERVED_SSE_EVENTS).issubset(wc.SSE_EVENT_NAMES)
-    assert len(wc.SSE_EVENT_NAMES) == 12
+    assert len(wc.SSE_EVENT_NAMES) == 13
 
 
 def test_strict_contract_constraints():

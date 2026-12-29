@@ -13,6 +13,7 @@ import { ApiError, api } from "@/lib/api";
 import {
   type PendingMessage,
   applyActiveSession,
+  applyJobEvent,
   createPendingMessage,
   latestMessageSeq,
   markPendingAccepted,
@@ -24,7 +25,7 @@ import {
   resolveSessionChangedBanner,
 } from "@/lib/chatState";
 import { formatElapsed, makeClientMsgId } from "@/lib/utils";
-import type { Message, NoticeEvent, Role, RunningTurn, SessionSummary } from "@/types/api";
+import type { Message, NoticeEvent, Role, RunningJob, RunningTurn, SessionSummary } from "@/types/api";
 
 interface PreviewPayload {
   src: string;
@@ -49,6 +50,7 @@ export function App() {
   const [loadingMore, setLoadingMore] = useState(false);
 
   const [running, setRunning] = useState<RunningTurn | null>(null);
+  const [runningJobs, setRunningJobs] = useState<RunningJob[]>([]);
   const [progressText, setProgressText] = useState<string | null>(null);
   const [notices, setNotices] = useState<NoticeEvent[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -90,6 +92,7 @@ export function App() {
     setMessages([]);
     setPendingMessages([]);
     setRunning(null);
+    setRunningJobs([]);
     setProgressText(null);
     setNotices([]);
     setErrorBanner(null);
@@ -101,6 +104,7 @@ export function App() {
     const [stateRes, listRes] = await Promise.all([api.getState(), api.listSessions(50)]);
     setActiveSessionId(stateRes.active_session_id);
     setRunning(stateRes.running);
+    setRunningJobs(stateRes.running_jobs ?? []);
     setSessions(listRes.sessions);
     return { stateRes, listRes };
   }, []);
@@ -137,6 +141,13 @@ export function App() {
     onHello: (evt) => {
       setActiveSessionId(evt.active_session_id);
       setRunning(evt.running);
+      setRunningJobs((prev) => {
+        const others = prev.filter((item) => item.session_id !== evt.session_id);
+        return [...others, ...(evt.running_jobs ?? [])].sort((a, b) => a.number - b.number);
+      });
+    },
+    onJob: (evt) => {
+      setRunningJobs((prev) => applyJobEvent(prev, evt));
     },
     onMessage: (msg) => {
       setMessages((prev) => mergeMessages(prev, [msg]));
@@ -548,6 +559,7 @@ export function App() {
           loading={loadingMessages}
           loadingMore={loadingMore}
           progressText={progressText}
+          runningJobs={runningJobs.filter((item) => item.session_id === selectedSessionId)}
           notices={notices}
           onDismissNotice={(index) => setNotices((prev) => prev.filter((_, i) => i !== index))}
           onLoadMore={handleLoadMore}

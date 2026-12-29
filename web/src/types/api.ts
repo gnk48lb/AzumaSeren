@@ -11,10 +11,13 @@ export type DisplayEventType =
   | "user_message"
   | "assistant_message"
   | "scheduled_push"
+  | "job_result"
   | "turn_failed"
   | "session_reset"
   | "file_uploaded"
   | "approval_request";
+
+export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 export type TurnFailedReason =
   | "user_stop"
@@ -50,9 +53,19 @@ export interface RunningTurn {
   source: TurnSource;
 }
 
+export interface RunningJob {
+  session_id: string;
+  job_id: string;
+  number: number;
+  title: string;
+  status: "queued" | "running";
+  last_step: string;
+}
+
 export interface WebStateResponse {
   active_session_id: string | null;
   running: RunningTurn | null;
+  running_jobs: RunningJob[];
 }
 
 export interface SessionSummary {
@@ -177,6 +190,16 @@ export interface HelloEvent {
   latest_seq: number;
   active_session_id: string | null;
   running: RunningTurn | null;
+  running_jobs: RunningJob[];
+}
+
+export interface JobEvent {
+  session_id: string;
+  job_id: string;
+  number: number;
+  title: string;
+  status: JobStatus;
+  last_step: string;
 }
 
 export interface TurnStartEvent {

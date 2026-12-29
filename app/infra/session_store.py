@@ -608,6 +608,14 @@ class SessionStore(SqliteStore):
                 c.execute("UPDATE sessions SET title = ? WHERE id = ?", (title, session_id))
         return seq
 
+    def has_event_key(self, session_id: str, key: str) -> bool:
+        """检查会话里是否已存在指定 event_key（只读）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM events WHERE session_id = ? AND event_key = ?", (session_id, key)
+            ).fetchone()
+        return row is not None
+
     def emit_event(
         self, session_id: str, type: str, payload: dict | None = None, *, key: str | None = None
     ) -> int | None:

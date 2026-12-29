@@ -7,6 +7,7 @@ import type {
   ArtifactEvent,
   AuthRevokedEvent,
   HelloEvent,
+  JobEvent,
   Message,
   NoticeEvent,
   ProgressEvent,
@@ -26,6 +27,7 @@ interface UseSessionStreamOptions {
   onProgress: (text: string) => void;
   onNotice: (event: NoticeEvent) => void;
   onArtifact?: (event: ArtifactEvent) => void;
+  onJob?: (event: JobEvent) => void;
   onTurnStart: (event: TurnStartEvent) => void;
   onTurnEnd: (event: TurnEndEvent) => void;
   onActiveSession: (activeSessionId: string | null) => void;
@@ -110,6 +112,12 @@ export function useSessionStream(options: UseSessionStreamOptions) {
         const data = parseJson<ArtifactEvent>((evt as MessageEvent<string>).data);
         if (!data) return;
         callbacksRef.current.onArtifact?.(data);
+      });
+
+      es.addEventListener("job", (evt) => {
+        const data = parseJson<JobEvent>((evt as MessageEvent<string>).data);
+        if (!data) return;
+        callbacksRef.current.onJob?.(data);
       });
 
       es.addEventListener("turn_start", (evt) => {

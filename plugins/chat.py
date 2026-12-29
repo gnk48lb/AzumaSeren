@@ -4,6 +4,7 @@ import functools
 import io
 import logging
 import time
+import weakref
 import zipfile
 
 from nonebot import get_driver, on_message
@@ -86,6 +87,81 @@ _PUSH_CODE_KINDS = {
 #   AuditException（2xx 且带 audit_id，消息进入审核）、HTTP 201 / 202（适配器统一抛成 ActionFailed）：都按“平台已受理”处理；
 #   RateLimitException（429）/ UnauthorizedException（401，适配器已刷新过一次令牌）/ NetworkError / ApiNotAvailable：transient。
 _PUSH_LOG_MESSAGE_CHARS = 100
+_PUSH_MIN_INTERVAL_SECONDS = 0.5
+# 按事件循环保存各 openid 的节流锁与上次发送完成时刻（避免跨 asyncio.run 复用锁）
+_push_throttle_state: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[dict[str, asyncio.Lock], dict[str, float]]
+] = weakref.WeakKeyDictionary()
+
+
+def _get_push_throttle_entry(openid: str) -> tuple[asyncio.Lock, dict[str, float]]:
+    loop = asyncio.get_running_loop()
+    state = _push_throttle_state.get(loop)
+    if state is None:
+        state = ({}, {})
+        _push_throttle_state[loop] = state
+    locks, last_sent = state
+    lock = locks.get(openid)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[openid] = lock
+    return lock, last_sent
+
+
+async def _with_push_throttle(openid: str, fn):
+    """按 openid 节流主动推送：同一 openid 相邻两次发送间隔 ≥ 0.5 秒。"""
+    lock, last_sent = _get_push_throttle_entry(openid)
+    async with lock:
+        prev = last_sent.get(openid)
+        if prev is not None:
+            wait = prev + _PUSH_MIN_INTERVAL_SECONDS - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+        try:
+            return await fn()
+        finally:
+            last_sent[openid] = time.monotonic()
+
+
+def _get_qq_bot() -> QQBot:
+    from nonebot import get_bots
+
+    bot = next((b for b in get_bots().values() if isinstance(b, QQBot)), None)
+    if bot is None:
+        raise scheduler_service.PushError("transient", None, "bot offline")
+    return bot
+
+
+def _handle_push_exception(openid: str, exc: BaseException, *, label: str = "主动推送") -> None:
+    """将 QQ 平台异常统一映射为 scheduler_service.PushError（Audit / 201 / 202 视为已受理直接返回）。"""
+    PushError = scheduler_service.PushError
+    tag = openid[:8]
+
+    def scrub(value) -> str:
+        return " ".join(str(value or "").replace(openid, tag).split())[:_PUSH_LOG_MESSAGE_CHARS]
+
+    if isinstance(exc, qq_exc.AuditException):
+        return  # 进入审核：平台已受理
+    if isinstance(exc, qq_exc.RateLimitException):
+        logger.warning(f"[plugins.chat] {label}被限频 openid={tag} code={exc.code}")
+        raise PushError("transient", exc.code, "rate limited") from None
+    if isinstance(exc, qq_exc.UnauthorizedException):
+        logger.warning(f"[plugins.chat] {label}未授权（令牌刷新后仍被拒）openid={tag}")
+        raise PushError("transient", None, "unauthorized") from None
+    if isinstance(exc, qq_exc.ActionFailed):
+        if exc.status_code in (201, 202):
+            return
+        logger.warning(
+            f"[plugins.chat] {label}失败 openid={tag} status={exc.status_code} code={exc.code} message={scrub(exc.message)!r}"
+        )
+        raise PushError(
+            _PUSH_CODE_KINDS.get(exc.code, "transient"), exc.code, f"status={exc.status_code} {scrub(exc.message)}"
+        ) from None
+    if isinstance(exc, (qq_exc.NetworkError, qq_exc.ApiNotAvailable)):
+        logger.warning(f"[plugins.chat] {label}网络 / 接口不可用 openid={tag} {type(exc).__name__}")
+        raise PushError("transient", None, type(exc).__name__) from None
+    logger.warning(f"[plugins.chat] {label}异常 openid={tag} {type(exc).__name__}")
+    raise PushError("transient", None, type(exc).__name__) from None
 
 
 async def _progress_push(openid: str, text: str) -> None:
@@ -100,42 +176,62 @@ async def _qq_push(openid: str, text: str) -> None:
 
     get_bots 在函数里惰性导入：smoke_multiuser 的桩加载器只替换了 on_message / get_driver。
     文本先过 _strip_urls（主动消息里的链接会被 40054010 拒收）。日志里 openid 只显示前 8 位，不记录正文。"""
-    from nonebot import get_bots
 
-    PushError = scheduler_service.PushError
-    bot = next((b for b in get_bots().values() if isinstance(b, QQBot)), None)
-    if bot is None:
-        raise PushError("transient", None, "bot offline")
-    tag = openid[:8]
+    async def _send() -> None:
+        bot = _get_qq_bot()
+        try:
+            await bot.send_to_c2c(openid=openid, message=_strip_urls(text))
+        except Exception as e:
+            _handle_push_exception(openid, e, label="主动推送")
 
-    def scrub(value) -> str:
-        return " ".join(str(value or "").replace(openid, tag).split())[:_PUSH_LOG_MESSAGE_CHARS]
+    await _with_push_throttle(openid, _send)
 
-    try:
-        await bot.send_to_c2c(openid=openid, message=_strip_urls(text))
-    except qq_exc.AuditException:
-        return  # 进入审核：平台已受理
-    except qq_exc.RateLimitException as e:
-        logger.warning(f"[plugins.chat] 主动推送被限频 openid={tag} code={e.code}")
-        raise PushError("transient", e.code, "rate limited") from None
-    except qq_exc.UnauthorizedException:
-        logger.warning(f"[plugins.chat] 主动推送未授权（令牌刷新后仍被拒）openid={tag}")
-        raise PushError("transient", None, "unauthorized") from None
-    except qq_exc.ActionFailed as e:
-        if e.status_code in (201, 202):
-            return
-        logger.warning(
-            f"[plugins.chat] 主动推送失败 openid={tag} status={e.status_code} code={e.code} message={scrub(e.message)!r}"
-        )
-        raise PushError(
-            _PUSH_CODE_KINDS.get(e.code, "transient"), e.code, f"status={e.status_code} {scrub(e.message)}"
-        ) from None
-    except (qq_exc.NetworkError, qq_exc.ApiNotAvailable) as e:
-        logger.warning(f"[plugins.chat] 主动推送网络 / 接口不可用 openid={tag} {type(e).__name__}")
-        raise PushError("transient", None, type(e).__name__) from None
-    except Exception as e:
-        logger.warning(f"[plugins.chat] 主动推送异常 openid={tag} {type(e).__name__}")
-        raise PushError("transient", None, type(e).__name__) from None
+
+async def _qq_push_image(openid: str, data: bytes) -> None:
+    """经 QQ C2C 向用户主动发一张图片（不带 msg_id）；失败一律抛 scheduler_service.PushError。"""
+
+    async def _send() -> None:
+        bot = _get_qq_bot()
+        try:
+            await bot.send_to_c2c(openid=openid, message=MessageSegment.file_image(data))
+        except Exception as e:
+            _handle_push_exception(openid, e, label="主动推图")
+
+    await _with_push_throttle(openid, _send)
+
+
+async def _qq_push_file(openid: str, filename: str, data: bytes, mime: str) -> None:
+    """经 QQ C2C 向用户主动发一个文件（复用上传与 zip 重试，msg_type=7，不带 msg_id）；失败抛 PushError。"""
+    file = chat_service.OutgoingFile(filename, data, mime)
+
+    async def _send() -> None:
+        bot = _get_qq_bot()
+        try:
+            info = await _upload_with_zip_retry(bot, openid, file)
+        except Exception as e:
+            _handle_push_exception(openid, e, label="主动推文件上传")
+            raise scheduler_service.PushError("transient", None, "upload failed") from None
+        if not info:
+            raise scheduler_service.PushError("transient", None, "upload failed")
+        try:
+            await bot.post_c2c_messages(openid=openid, msg_type=7, media=Media(file_info=info))
+        except Exception as e:
+            _handle_push_exception(openid, e, label="主动推文件发送")
+
+    await _with_push_throttle(openid, _send)
+
+
+class QQDeliveryAdapter:
+    """QQ 主动推送适配器（实现 job_delivery.DeliveryAdapter 协议；本卡只定义不接启动流程）。"""
+
+    async def push_text(self, openid: str, text: str) -> None:
+        await _qq_push(openid, text)
+
+    async def push_image(self, openid: str, data: bytes) -> None:
+        await _qq_push_image(openid, data)
+
+    async def push_file(self, openid: str, filename: str, data: bytes, mime: str) -> None:
+        await _qq_push_file(openid, filename, data, mime)
 
 
 # ── 发文件（/export 的 Markdown）──
@@ -229,23 +325,31 @@ def _zipped(file) -> chat_service.OutgoingFile:
     return chat_service.OutgoingFile(f"{stem}.zip", buf.getvalue(), "application/zip")
 
 
-async def _upload_for_delivery(bot: QQBot, openid: str, file) -> str | None:
-    """上传一个待交付的文件：成功返回 file_info；失败返回 None（已记日志）。"""
+async def _upload_with_zip_retry(bot: QQBot, openid: str, file) -> str:
+    """上传一个待交付文件；仅 4xx（非 401/408/429）且打包后不超限时用同名 zip 重试一次。失败将原始异常向上抛。"""
     try:
         return await _upload_c2c_file(bot, openid, file, timeout=_DELIVERY_UPLOAD_TIMEOUT_SECONDS)
     except Exception as e:
         _log_file_error(openid, "上传", e, label="交付文件")
         if not _zip_retryable(e, file):
-            return None
-    packed = _zipped(file)
-    if len(packed.data) > config.DELIVERY_MAX_FILE_MB * 1024 * 1024:
-        logger.warning(f"[plugins.chat] 交付文件打成 zip 后仍超过单文件上限，不重试 openid={openid[:8]}")
-        return None
-    logger.info(f"[plugins.chat] 交付文件上传被平台拒收，改用 zip 重试一次 openid={openid[:8]}")
+            raise
+        packed = _zipped(file)
+        if len(packed.data) > config.DELIVERY_MAX_FILE_MB * 1024 * 1024:
+            logger.warning(f"[plugins.chat] 交付文件打成 zip 后仍超过单文件上限，不重试 openid={openid[:8]}")
+            raise
+        logger.info(f"[plugins.chat] 交付文件上传被平台拒收，改用 zip 重试一次 openid={openid[:8]}")
+        try:
+            return await _upload_c2c_file(bot, openid, packed, timeout=_DELIVERY_UPLOAD_TIMEOUT_SECONDS)
+        except Exception as e2:
+            _log_file_error(openid, "zip 重试上传", e2, label="交付文件")
+            raise
+
+
+async def _upload_for_delivery(bot: QQBot, openid: str, file) -> str | None:
+    """上传一个待交付的文件：成功返回 file_info；失败返回 None（已记日志）。"""
     try:
-        return await _upload_c2c_file(bot, openid, packed, timeout=_DELIVERY_UPLOAD_TIMEOUT_SECONDS)
-    except Exception as e:
-        _log_file_error(openid, "zip 重试上传", e, label="交付文件")
+        return await _upload_with_zip_retry(bot, openid, file)
+    except Exception:
         return None
 
 

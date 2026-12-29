@@ -2,7 +2,8 @@
   "state": {
     "idle": {
       "active_session_id": "a1b2c3d4e5f60001",
-      "running": null
+      "running": null,
+      "running_jobs": []
     },
     "running": {
       "active_session_id": "a1b2c3d4e5f60001",
@@ -10,7 +11,17 @@
         "session_id": "a1b2c3d4e5f60001",
         "elapsed_seconds": 6.4,
         "source": "web"
-      }
+      },
+      "running_jobs": [
+        {
+          "session_id": "a1b2c3d4e5f60001",
+          "job_id": "job_0123456789ab",
+          "number": 1,
+          "title": "统计销售数据",
+          "status": "running",
+          "last_step": "execute"
+        }
+      ]
     }
   },
   "sessions": {
@@ -187,6 +198,29 @@
         "title": "彩排提醒"
       },
       {
+        "seq": 12,
+        "ts": 1766130350.0,
+        "type": "job_result",
+        "role": "assistant",
+        "parts": [
+          {
+            "type": "text",
+            "text": "✅ 任务 #1「统计销售数据」完成：\n总额 1200 元。",
+            "format": "markdown"
+          },
+          {
+            "type": "file",
+            "name": "sales.csv",
+            "size": 1024,
+            "mime": "text/csv",
+            "artifact_id": "art-job-file-001",
+            "qq_only": false,
+            "direction": "download"
+          }
+        ],
+        "title": "统计销售数据"
+      },
+      {
         "seq": 7,
         "ts": 1766130400.0,
         "type": "turn_failed",
@@ -327,7 +361,17 @@
         "session_id": "a1b2c3d4e5f60001",
         "elapsed_seconds": 2.5,
         "source": "web"
-      }
+      },
+      "running_jobs": [
+        {
+          "session_id": "a1b2c3d4e5f60001",
+          "job_id": "job_0123456789ab",
+          "number": 1,
+          "title": "统计销售数据",
+          "status": "running",
+          "last_step": "execute"
+        }
+      ]
     },
     "turn_start": {
       "session_id": "a1b2c3d4e5f60001",
@@ -344,6 +388,14 @@
       "name": "stage_layout.png",
       "mime": "image/png",
       "size": 84210
+    },
+    "job": {
+      "session_id": "a1b2c3d4e5f60001",
+      "job_id": "job_0123456789ab",
+      "number": 1,
+      "title": "统计销售数据",
+      "status": "running",
+      "last_step": "execute"
     },
     "turn_end": {
       "session_id": "a1b2c3d4e5f60001",

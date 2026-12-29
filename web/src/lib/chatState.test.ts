@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   advanceCursor,
   applyActiveSession,
+  applyJobEvent,
   createPendingMessage,
+  isRenderableMessage,
   latestMessageSeq,
   markPendingAccepted,
   mergeMessages,
@@ -390,5 +392,54 @@ describe("needsArtifactRefresh", () => {
     const replaced = mergeMessages([qqPlaceholder], [alreadyLoaded]);
     expect(replaced).toHaveLength(1);
     expect(replaced[0].parts[1]).toEqual(alreadyLoaded.parts[1]);
+  });
+});
+
+describe("applyJobEvent & isRenderableMessage", () => {
+  it("upserts active jobs, removes terminal jobs, and sorts by number", () => {
+    const j2 = {
+      session_id: "s1",
+      job_id: "job_2",
+      number: 2,
+      title: "任务2",
+      status: "queued" as const,
+      last_step: "",
+    };
+    const j1 = {
+      session_id: "s1",
+      job_id: "job_1",
+      number: 1,
+      title: "任务1",
+      status: "running" as const,
+      last_step: "execute",
+    };
+    let jobs = applyJobEvent([], j2);
+    jobs = applyJobEvent(jobs, j1);
+    expect(jobs.map((j) => j.job_id)).toEqual(["job_1", "job_2"]);
+    jobs = applyJobEvent(jobs, { ...j1, last_step: "read_file" });
+    expect(jobs[0].last_step).toBe("read_file");
+    jobs = applyJobEvent(jobs, { ...j1, status: "succeeded" });
+    expect(jobs.map((j) => j.job_id)).toEqual(["job_2"]);
+    jobs = applyJobEvent(jobs, { ...j2, status: "cancelled" });
+    expect(jobs).toEqual([]);
+  });
+
+  it("hides empty cancelled job_result messages while keeping normal ones", () => {
+    const emptyCancelled: Message = {
+      seq: 10,
+      ts: 1700000010,
+      type: "job_result",
+      role: "assistant",
+      parts: [],
+      title: "已停任务",
+    };
+    const withText: Message = {
+      ...emptyCancelled,
+      seq: 11,
+      parts: [{ type: "text", text: "完成", format: "markdown" }],
+    };
+    expect(isRenderableMessage(emptyCancelled)).toBe(false);
+    expect(isRenderableMessage(withText)).toBe(true);
+    expect(isRenderableMessage(makeAssistantMessage(12, "hi"))).toBe(true);
   });
 });

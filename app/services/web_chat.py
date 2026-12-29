@@ -8,18 +8,16 @@
 
 import asyncio
 import base64
-import binascii
 import logging
-import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from app import config
-from app.infra import session_store, web_store
+from app.infra import job_store, session_store, web_store
 from app.infra.session_store import SessionEvent, SessionInfo
-from app.services import chat_commands, chat_service, file_staging, session_log, web_hub
+from app.services import chat_commands, chat_service, file_staging, session_log, web_artifacts, web_hub
 from app.services.chat_types import ChatReply
 from app.services.web_contract import (
     DISPLAY_EVENT_TYPES,
@@ -35,6 +33,7 @@ from app.services.web_contract import (
     MessageListResponse,
     MessageOrigin,
     MessagePart,
+    RunningJob,
     RunningTurn,
     SendMessageRequest,
     SendMessageResponse,
@@ -64,14 +63,12 @@ _DEDUP_MAX_ENTRIES = 10_000
 _COMMAND_NOT_ALLOWED_TEXT = "该命令请在 QQ 使用"
 _SESSION_CHANGED_NOTICE_TEXT = "当前活动会话已切换，消息未发送。"
 _INTERNAL_ERROR_NOTICE_TEXT = "处理时出了点问题，请稍后再试"
-_DATA_URI_RE = re.compile(r"^data:image/[A-Za-z0-9.+-]+;base64,(.*)$", re.DOTALL | re.IGNORECASE)
-_IMAGE_EXT_BY_MIME: dict[str, str] = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-}
-_MAX_OUTBOX_IMAGE_BYTES = 20 * 1024 * 1024
+_IMAGE_EXT_BY_MIME = web_artifacts._IMAGE_EXT_BY_MIME
+_decode_image_data_uri = web_artifacts.decode_image_data_uri
+_cleanup_artifacts_if_needed = web_artifacts.cleanup_artifacts_if_needed
+_artifact_descriptor = web_artifacts.artifact_descriptor
+_persist_output_items = web_artifacts.persist_output_items
+_emit_and_describe_artifacts = web_artifacts.emit_and_describe_artifacts
 
 _VALID_ORIGINS: dict[str, MessageOrigin] = {
     "web": "web",
@@ -444,6 +441,48 @@ def map_event_to_message(
             title=title,
         )
 
+    if ev.type == "job_result":
+        title = str(payload.get("title") or "").strip() or None
+        text = str(payload.get("text") or "")
+        parts = []
+        if text:
+            parts.append(TextPart(text=text, format="markdown"))
+        raw_artifacts = payload.get("artifacts")
+        if isinstance(raw_artifacts, (list, tuple)):
+            for item in raw_artifacts:
+                if not isinstance(item, dict):
+                    continue
+                aid = item.get("artifact_id")
+                kind = item.get("kind")
+                if not isinstance(aid, str) or not aid or kind not in ("image", "file"):
+                    continue
+                art_name = sanitize_filename(item.get("name") or ("image" if kind == "image" else "file"))
+                if kind == "image":
+                    parts.append(ImagePart(artifact_id=aid, count=1, qq_only=False, alt=art_name))
+                else:
+                    art_mime = item.get("mime")
+                    mime_str = art_mime if isinstance(art_mime, str) and art_mime else None
+                    art_size = _safe_optional_nonneg_int(item.get("size"))
+                    parts.append(
+                        FilePart(
+                            name=art_name,
+                            size=art_size,
+                            mime=mime_str,
+                            artifact_id=aid,
+                            qq_only=False,
+                            direction="download",
+                        )
+                    )
+        return Message(
+            seq=ev.seq,
+            ts=ev.ts,
+            type="job_result",
+            role="assistant",
+            parts=parts,
+            origin=None,
+            title=title,
+        )
+
     if ev.type == "turn_failed":
         text, reason = _turn_failed_display(payload.get("reason"))
         return Message(
@@ -493,11 +532,42 @@ def map_event_to_message(
     raise ValueError(f"不支持的展示事件类型: {ev.type}")
 
 
+def current_running_jobs(uid: str, *, session_id: str | None = None) -> list[RunningJob]:
+    """查询用户当前进行中（queued / running）的后台任务摘要（脱敏）。"""
+    try:
+        jobs = job_store.get_job_store().list_active_jobs(user_id=uid)
+    except Exception as exc:
+        logger.warning(f"⚠️ [web_chat] 查询进行中任务失败（降级为空）: {type(exc).__name__}")
+        return []
+    result: list[RunningJob] = []
+    for job in jobs:
+        if session_id is not None and job.session_id != session_id:
+            continue
+        status: Literal["queued", "running"] = "running" if job.status == "running" else "queued"
+        result.append(
+            RunningJob(
+                session_id=job.session_id,
+                job_id=job.id,
+                number=job.number,
+                title=job.title,
+                status=status,
+                last_step=job.last_step,
+            )
+        )
+    return result
+
+
 async def get_state(uid: str) -> WebStateResponse:
-    """只读查询活动会话指针与运行中回合（cloud 无 HITL，不含 awaiting_approval）。"""
+    """只读查询活动会话指针、运行中回合与进行中的后台任务（cloud 无 HITL，不含 awaiting_approval）。"""
     store = session_store.get_store()
-    active_sid = await asyncio.to_thread(store.peek_active_session_id, user_id=uid)
-    return WebStateResponse(active_session_id=active_sid, running=current_running_turn(uid))
+    active_sid, running_jobs = await asyncio.to_thread(
+        lambda: (store.peek_active_session_id(user_id=uid), current_running_jobs(uid))
+    )
+    return WebStateResponse(
+        active_session_id=active_sid,
+        running=current_running_turn(uid),
+        running_jobs=running_jobs,
+    )
 
 
 async def list_sessions(uid: str, limit: int = DEFAULT_SESSIONS_LIMIT) -> SessionListResponse:
@@ -613,134 +683,6 @@ async def stop_session_turn(uid: str, session_id: str) -> StopResponse:
     """仅当 running.session_id == session_id 时才中止回合，否则返回 idle。"""
     status = await chat_service.stop_turn(uid, session_id=session_id)
     return StopResponse(status=status)
-
-
-def _decode_image_data_uri(url: str) -> tuple[bytes, str] | None:
-    m = _DATA_URI_RE.match(url.strip())
-    if m is None:
-        return None
-    payload = m.group(1)
-    if len(payload) > _MAX_OUTBOX_IMAGE_BYTES // 3 * 4 + 8:
-        return None
-    try:
-        data = base64.b64decode(payload, validate=True)
-    except (binascii.Error, ValueError):
-        return None
-    if not data or len(data) > _MAX_OUTBOX_IMAGE_BYTES:
-        return None
-    sniffed = sniff_safe_image_mime(data)
-    return data, (sniffed if sniffed is not None else "application/octet-stream")
-
-
-def _decode_outbox_image(item: Any) -> tuple[bytes, str] | None:
-    if not isinstance(item, dict):
-        return None
-    image_obj = item.get("image_url")
-    url = image_obj.get("url") if isinstance(image_obj, dict) else None
-    if not isinstance(url, str):
-        return None
-    return _decode_image_data_uri(url)
-
-
-def _cleanup_artifacts_if_needed(wstore: web_store.WebStore) -> None:
-    try:
-        expired_cnt, total_bytes = wstore.artifact_quota_state()
-        if expired_cnt > 0 or total_bytes > web_store.ARTIFACT_MAX_TOTAL_BYTES:
-            wstore.cleanup_artifacts()
-    except Exception as exc:
-        logger.warning(f"⚠️ [web_artifacts] 清理过期/超配额产物失败（非致命）: {type(exc).__name__}")
-
-
-def _artifact_descriptor(art: web_store.WebArtifact) -> dict[str, Any]:
-    return {
-        "artifact_id": art.artifact_id,
-        "kind": art.kind,
-        "name": art.name,
-        "mime": art.mime,
-        "size": art.size,
-    }
-
-
-def _persist_output_items(
-    session_id: str,
-    user_id: str,
-    round_images: Sequence[Any],
-    round_files: Sequence[dict[str, Any]],
-    *,
-    event_seq: int | None = None,
-) -> list[web_store.WebArtifact]:
-    wstore = web_store.get_web_store()
-    saved: list[web_store.WebArtifact] = []
-    for idx, item in enumerate(round_images, start=1):
-        decoded = _decode_outbox_image(item)
-        if decoded is None:
-            continue
-        raw, mime = decoded
-        ext = _IMAGE_EXT_BY_MIME.get(mime)
-        kind: Literal["image", "file"] = "image" if ext is not None else "file"
-        name = f"image_{idx}{ext}" if ext is not None else f"image_{idx}.bin"
-        try:
-            saved.append(
-                wstore.save_artifact(
-                    user_id=user_id,
-                    session_id=session_id,
-                    event_seq=event_seq,
-                    kind=kind,
-                    name=name,
-                    mime=mime,
-                    data=raw,
-                )
-            )
-        except Exception as exc:
-            logger.warning(f"⚠️ [web_artifacts] 保存助手图片失败（非致命）: {type(exc).__name__}")
-    for file_item in round_files:
-        if not isinstance(file_item, dict):
-            continue
-        raw_data = file_item.get("data")
-        if not isinstance(raw_data, (bytes, bytearray)) or not raw_data:
-            continue
-        data = bytes(raw_data)
-        clean_name = sanitize_filename(file_item.get("name"))
-        sniffed = sniff_safe_image_mime(data)
-        stored_mime = sniffed if sniffed is not None else "application/octet-stream"
-        try:
-            saved.append(
-                wstore.save_artifact(
-                    user_id=user_id,
-                    session_id=session_id,
-                    event_seq=event_seq,
-                    kind="file",
-                    name=clean_name,
-                    mime=stored_mime,
-                    data=data,
-                )
-            )
-        except Exception as exc:
-            logger.warning(f"⚠️ [web_artifacts] 保存助手文件失败（非致命）: {type(exc).__name__}")
-    if saved:
-        _cleanup_artifacts_if_needed(wstore)
-    return saved
-
-
-def _emit_and_describe_artifacts(
-    user_id: str,
-    session_id: str,
-    saved_items: Sequence[web_store.WebArtifact],
-) -> list[dict[str, Any]]:
-    hub = web_hub.get_hub()
-    descriptors: list[dict[str, Any]] = []
-    for art in saved_items:
-        hub.emit_artifact(
-            user_id,
-            session_id,
-            artifact_id=art.artifact_id,
-            kind=art.kind,
-            name=art.name,
-            mime=art.mime,
-            size=art.size,
-        )
-        descriptors.append(_artifact_descriptor(art))
-    return descriptors
 
 
 async def persist_qq_reply_artifacts(user_id: str, reply: ChatReply) -> list[dict[str, Any]]:
@@ -1075,16 +1017,21 @@ async def get_last_seq(session_id: str) -> int:
 async def build_hello_event(uid: str, session_id: str) -> HelloEvent:
     """构造 SSE 首帧 hello（running 与 GET /api/state.running 共用 current_running_turn）。"""
 
-    def _query() -> tuple[int, str | None]:
+    def _query() -> tuple[int, str | None, list[RunningJob]]:
         store = session_store.get_store()
-        return store.last_seq(session_id), store.peek_active_session_id(user_id=uid)
+        return (
+            store.last_seq(session_id),
+            store.peek_active_session_id(user_id=uid),
+            current_running_jobs(uid, session_id=session_id),
+        )
 
-    latest_seq, active_sid = await asyncio.to_thread(_query)
+    latest_seq, active_sid, running_jobs = await asyncio.to_thread(_query)
     return HelloEvent(
         session_id=session_id,
         latest_seq=latest_seq,
         active_session_id=active_sid,
         running=current_running_turn(uid),
+        running_jobs=running_jobs,
     )
 
 

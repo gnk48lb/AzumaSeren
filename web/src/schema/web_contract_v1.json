@@ -8,6 +8,7 @@
       "user_message",
       "assistant_message",
       "scheduled_push",
+      "job_result",
       "turn_failed",
       "session_reset",
       "file_uploaded",
@@ -53,6 +54,7 @@
       "turn_start",
       "progress",
       "artifact",
+      "job",
       "turn_end",
       "notice",
       "active_session",
@@ -423,6 +425,13 @@
               "type": "null"
             }
           ]
+        },
+        "running_jobs": {
+          "items": {
+            "$ref": "#/$defs/RunningJob"
+          },
+          "title": "Running Jobs",
+          "type": "array"
         }
       },
       "required": [
@@ -475,6 +484,56 @@
       "title": "ImagePart",
       "type": "object"
     },
+    "JobEvent": {
+      "additionalProperties": false,
+      "description": "临时 SSE 事件 job（后台任务状态推进或步骤更新）。",
+      "properties": {
+        "session_id": {
+          "minLength": 1,
+          "title": "Session Id",
+          "type": "string"
+        },
+        "job_id": {
+          "minLength": 1,
+          "title": "Job Id",
+          "type": "string"
+        },
+        "number": {
+          "minimum": 1,
+          "title": "Number",
+          "type": "integer"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "running",
+            "succeeded",
+            "failed",
+            "cancelled"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "last_step": {
+          "default": "",
+          "title": "Last Step",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "job_id",
+        "number",
+        "title",
+        "status"
+      ],
+      "title": "JobEvent",
+      "type": "object"
+    },
     "Message": {
       "additionalProperties": false,
       "description": "单条展示消息（由事件日志映射，绝不含 detail / path / raw_id / user_id）。",
@@ -493,6 +552,7 @@
             "user_message",
             "assistant_message",
             "scheduled_push",
+            "job_result",
             "turn_failed",
             "session_reset",
             "file_uploaded",
@@ -718,6 +778,53 @@
         "text"
       ],
       "title": "ProgressPart",
+      "type": "object"
+    },
+    "RunningJob": {
+      "additionalProperties": false,
+      "description": "进行中的后台任务摘要（脱敏：不含 user_id / target_id / request_text / brief）。",
+      "properties": {
+        "session_id": {
+          "minLength": 1,
+          "title": "Session Id",
+          "type": "string"
+        },
+        "job_id": {
+          "minLength": 1,
+          "title": "Job Id",
+          "type": "string"
+        },
+        "number": {
+          "minimum": 1,
+          "title": "Number",
+          "type": "integer"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "running"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "last_step": {
+          "default": "",
+          "title": "Last Step",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "job_id",
+        "number",
+        "title",
+        "status"
+      ],
+      "title": "RunningJob",
       "type": "object"
     },
     "RunningTurn": {
@@ -1171,6 +1278,13 @@
               "type": "null"
             }
           ]
+        },
+        "running_jobs": {
+          "items": {
+            "$ref": "#/$defs/RunningJob"
+          },
+          "title": "Running Jobs",
+          "type": "array"
         }
       },
       "required": [
