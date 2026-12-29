@@ -4,6 +4,15 @@
 
 **本卡要求先交实施计划**（含提示词改动的完整前后对照），确认后再动代码。这是唯一改变用户可见行为的卡。
 
+## S1-5 对账带来的要求（计划里逐条回应）
+
+1. `stop_job` 必须是协程工具，在事件循环线程上调用 `cancel_job_status`。同步工具跑在工作线程，拿到的永远是 `cancelled`，对收尾中的任务会误发“已停止”。
+2. job agent 装配失败按“代码能力不可用”处理：CodeAgent 和派活工具都不挂（装配要排在建主图之前）。调度器没起来时 `spawn_job` 直接拒绝并给回执。否则任务会一直排队。
+3. 网页停止按钮按契约 §15〔v1.5〕改成只停当前回合。按钮和输入框里的 `/stop` 怎么区分，在计划里说明；同步更新 `web_api_v1.md` 和前端（改前端要本地跑 npm 检查）。「要做」第 6 项删掉沙箱中断后，停回合才不会打断 job 的命令。
+4. `/jobs resend` 不重发过程回执（契约 §15〔v1.5〕）。
+5. 清理：删 `claim_unreminded_failed_jobs` 及其测试、`publish_job_result_event` 里不再使用的 `loop` 参数、`QQDeliveryAdapter` 过时的 docstring。
+6. 偶发测试：`smoke_lite_paths.py::test_l5_real_lite` 要等 Lite 目录稳定后再取快照（索引目录偶尔在取完快照之后才出现）。
+
 ## 要做
 
 1. `app/tools/job_tools.py`：`spawn_job / send_to_job / stop_job / list_jobs`（契约 §6 的行为与拒绝条件，回执写进 `turn_info`）。注意〔v1.2〕的重复判定、写收件箱被拒时的回执、`brief` 超长拒绝。`stop_job` 对已在收尾的任务不发“已停止”回执（区分方式见 S1-5）。
@@ -31,6 +40,8 @@
 | 先交可用版（W10） | `share_now` 的文件先投递，更新后的同名文件能再投递 |
 | 追问结果 | 下一回合上下文里有 `<job_results>`，且只注入一次 |
 | `/stop` | job 停止，沙箱命令被中断 |
+| 网页停止按钮 | 只停回合，job 继续跑并交付 |
+| job agent 装配失败 | 主管没有派活工具 |
 | 模型实际看到的工具名 | 与期望集合相等（用生产同款 provider 标识的假模型记录） |
 
 ## 验收与汇报
