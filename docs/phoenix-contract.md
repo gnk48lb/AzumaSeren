@@ -1,9 +1,10 @@
-# Phoenix-Muse 全局接口契约 v1.3
+# Phoenix-Muse 全局接口契约 v1.4
 
-> 日期：2026-12-28（v1.3）。起始代码基线：`AzumaSeren@8cdfa70`。
+> 日期：2026-12-29（v1.4）。起始代码基线：`AzumaSeren@8cdfa70`。
 > v1.1：§19 补充 Windows 本机已知失败。
 > v1.2：按 S1-2 对账修订 §4–§6、§8–§12、§14、§15，改动处标〔v1.2〕。
 > v1.3：按 S1-3 计划评审修订 §4、§8、§10–§13，改动处标〔v1.3〕。
+> v1.4：按 S1-4 对账修订 §4、§12、§13，改动处标〔v1.4〕。
 > 地位：重构期间唯一的接口基线。与方向稿、补充说明、Muse 参考冲突时，以本文为准；任务卡与本文冲突时也以本文为准，并停下汇报。
 > 修改权：coding agent 不改本文。必须偏离时写进完成汇报的“偏差”一节，由架构师修订。
 
@@ -93,6 +94,7 @@ CREATE TABLE job_deliveries (
   status TEXT NOT NULL,              -- pending | sent | failed | held
   attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL DEFAULT 0,
   error TEXT, created_at REAL NOT NULL, sent_at REAL,
+  reminded_at REAL,                  -- 这条失败已经提醒过用户〔v1.4〕
   UNIQUE(job_id, dedupe_key)
 );
 ```
@@ -101,6 +103,7 @@ CREATE TABLE job_deliveries (
 - 〔v1.2〕`number` 单调递增，清理过期任务后也不回退：计数器存 `meta['job_number:<user_id>']`，取 `max(计数器, MAX(number)) + 1`，同一事务内回写。
 - 〔v1.2〕收件箱写入是原子的条件写：job 处于 `queued/running`、未请求取消、未吸收项少于 `JOB_MAX_INBOX` 时才写入，否则返回拒绝原因（`ended` / `full`）。不能在事务外先查再写。
 - 〔v1.3〕job 进入终态与取走未吸收项在同一事务里完成（`finish_job`）。分两步做，夹在中间写入的补充既进不了结果也不会被拒。
+- 〔v1.4〕自 S1-4 起生产环境会生成 `jobs.db`，之后改表结构必须带迁移（`ALTER TABLE`）并把 `schema_version` 加一。
 - 状态机：`queued → running | cancelled`；`running → succeeded | failed | cancelled`。
 - 变更监听 `add_change_listener(cb)`：提交后回调，回调可能来自工作线程。
 - 关键操作：建 job（事务内分配 `number`）、CAS 转换状态、请求取消、写收件箱、原子取走未吸收项、幂等写投递、取到期投递、取未消费结果、标记已消费、重启恢复。
@@ -287,7 +290,7 @@ share_now(note: str = "")                            # 立即交付已产出的�
 
 ## 12. 交付
 
-**投递循环**（`job_delivery`，单个后台任务，空 `Context` 启动）按 `(job_id, id)` 顺序处理到期的 `pending`，同一用户串行。派活回合还没结束时先等它结束（最多 60 秒）。〔v1.2〕同一 job 内严格按 id 顺序：前面有还在退避的 `pending`，后面的不发，否则文件会跑到正文前面。瞬时错误按 5 / 30 / 120 秒退避重试 3 次后记 `failed`；永久错误直接 `failed`。Web 来源的 job 不建投递记录（通知走事件），`held` 文件除外。
+**投递循环**（`job_delivery`，单个后台任务，空 `Context` 启动）按 `(job_id, id)` 顺序处理到期的 `pending`，同一用户串行。派活回合还没结束时，这个 job 的投递先放着（最多 60 秒）〔v1.4：只推迟自己，不能在循环里原地睡，别的 job 照常发〕。〔v1.2〕同一 job 内严格按 id 顺序：前面有还在退避的 `pending`，后面的不发，否则文件会跑到正文前面。瞬时错误按 5 / 30 / 120 秒退避重试 3 次后记 `failed`；永久错误直接 `failed`。〔v1.4〕`dedupe` / `too_long` / `url_rejected` 不能原样重试：文字按定时任务同一套规则改一次后立即重发（加时间 / 截断 / 去链接），仍失败记 `failed`；图片和文件直接记 `failed`。Web 来源的 job 不建投递记录（通知走事件），`held` 文件除外。
 
 **适配器协议**（由 `plugins/chat.py` 在启动时注入）：
 
@@ -309,13 +312,15 @@ class DeliveryAdapter(Protocol):
 
 〔v1.2〕网页产物沿用现有落盘逻辑：把 `web_chat` 里的落盘与广播函数挪到独立模块供两处使用，事件写入后回填 `event_seq`。
 
+〔v1.4〕job 产物不发临时 `artifact` 事件：`job_result` 消息本身带产物描述符，而回合之外的 `artifact` 事件会让网页一直显示“正在保存生成结果…”。
+
 〔v1.3〕`text` 和 `artifacts` 都为空的 `job_result`（被停止的任务）不渲染成回复气泡。
 
-**发不出去时**：用户下次发消息时，回复末尾追加一次“有任务结果之前没能发出，发送 /jobs resend n 重新获取”。平台可能返回成功却没送达（关闭主动消息的情形未实测），这时靠 `/jobs resend` 手动取。〔v1.3〕过程回执（`notice:inbox_received:*`）发不出去不提醒。
+**发不出去时**：用户下次发消息时，回复末尾追加一次“有任务结果之前没能发出，发送 /jobs resend n 重新获取”。平台可能返回成功却没送达（关闭主动消息的情形未实测），这时靠 `/jobs resend` 手动取。〔v1.3〕过程回执（`notice:inbox_received:*`）发不出去不提醒。〔v1.4〕回复（含等授权提示）生成出来后才记为已提醒；回合失败或被停止，下一次照样提醒。
 
 ## 13. 结果回到会话上下文
 
-- **惰性注入**：下一条用户消息进来时，把本会话 `context_consumed_at IS NULL` 的终态 job 拼成 `<job_results>` 块，放进该 `HumanMessage`（做法同 `<scheduled_push_context>`）。内容：编号、标题、状态、`user_reply`、`key_points`、文件名，并注明“已经发给用户”〔v1.3：被停止的任务改注“用户已停止，没有发送结果”〕。回合成功收尾后标记已消费。不用事件日志边界推断，只用这个游标。
+- **惰性注入**：下一条用户消息进来时，把本会话 `context_consumed_at IS NULL` 的终态 job 拼成 `<job_results>` 块，放进该 `HumanMessage`（做法同 `<scheduled_push_context>`）。内容：编号、标题、状态、`user_reply`、`key_points`、文件名，并注明结果有没有到用户手里〔v1.4〕：QQ 任务按投递记录写（已发给用户 / 还在发送 / 有内容没发出，可发 `/jobs resend n`；过程回执不算），网页任务写“已显示在网页对话里”，被停止的任务写“用户已停止，没有发送结果”。回合成功收尾后标记已消费，挂起等授权也算〔v1.4〕。不用事件日志边界推断，只用这个游标。
 - **运行中清单**：`RunningJobsMiddleware` 在每次模型调用时，把 `<running_jobs>`（编号、状态、标题、已用时、最近步骤）拼到请求副本里最后一条 `HumanMessage` 上，**不写进 state**。只能用 `wrap_model_call` 类钩子；`before_* / after_*` 会新增图节点，挤占主图 60 步上限。
 - `trace_view` 剥离上下文标签的正则加上 `job_results`、`running_jobs`。
 - 会话导出与历史检索包含 `job_result` 事件。
