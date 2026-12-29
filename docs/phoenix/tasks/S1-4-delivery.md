@@ -1,7 +1,16 @@
 # S1-4 结果交付与上下文回注
 
-仓库 `gnk48lb/AzumaSeren`，前置：S1-3 已合入。开工前读 `AGENTS.md`、`docs/phoenix-contract.md` §11–§13、§15。
+仓库 `gnk48lb/AzumaSeren`，前置：S1-3 已合入（`e12f831`）。开工前读 `AGENTS.md`、`docs/phoenix-contract.md` §11–§13、§15。
 本卡即已确认的计划，可直接实施。用户可见行为不变（还没有 job 产生）。
+
+## 开工前修 S1-3 的四处问题（单独一个提交，放最前）
+
+1. **长会话取错历史（高）**：`job_service._collect_recent_conversation` 用 `get_events(start_seq=…, limit=500)`，它按 seq 升序取，超过 500 条后拿到的是最早的那批（实测 602 条事件时给的是第 246–249 轮）。改为取 `spawn_seq` 之前**最新**的若干条（可用 `get_events_before`），再按 `session_reset` 边界过滤。`_collect_uploaded_file_lines`（`limit=200`）同样改。最近对话里顺带跳过 `status="running"` 的分享事件。
+2. **开跑前取消会卡死（高）**：`create_task` 之后、协程迈出第一步之前调 `cancel()`，函数体和 `finally` 都不执行：任务永远 `running`，名额不释放，同会话后续任务一直排队（已复现）。改法：协程开始时做标记；未开始时只记取消或停机标志、不 `task.cancel()`，协程开头检查到标志后走正常的取消或停机收尾。
+3. **`error_detail` 脱敏**（契约 §4）：异常文本先过 `app/utils/redact.redact` 再截断。
+4. **超时误判**：`except TimeoutError` 会把模型客户端等抛出的超时当成任务超时。用 `asyncio.timeout` 返回对象的 `expired()` 区分，不是本任务到时的按 `exception` 记。
+
+前两处先写在现有代码上会失败的测试：超过 500 条事件的会话里，job 输入含最后一轮对话、不含很早的；`_dispatch_ready_jobs()` 之后不让出事件循环就调 `cancel_job`，任务以 `cancelled` 结束，同会话下一个任务能启动。
 
 ## 要做
 

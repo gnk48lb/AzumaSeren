@@ -6,7 +6,7 @@
 
 ## 要做
 
-1. `app/tools/job_tools.py`：`spawn_job / send_to_job / stop_job / list_jobs`（契约 §6 的行为与拒绝条件，回执写进 `turn_info`）。注意〔v1.2〕的重复判定、写收件箱被拒时的回执、`brief` 超长拒绝。
+1. `app/tools/job_tools.py`：`spawn_job / send_to_job / stop_job / list_jobs`（契约 §6 的行为与拒绝条件，回执写进 `turn_info`）。注意〔v1.2〕的重复判定、写收件箱被拒时的回执、`brief` 超长拒绝。`stop_job` 对已在收尾的任务不发“已停止”回执（区分方式见 S1-5）。
 2. `app/agents/orchestrator.py`：
    - 成员代码能力可用时：从同步 `task` 子 agent 里移除 CodeAgent，给主管挂 job 工具；不可用时两者都不挂；
    - 启动断言改为覆盖新结构：同步子 agent 只能是 Knowledge / Media / Map；主管没有任何沙箱执行工具；定时图没有 job 工具；工作台断言施加在 job agent 上；
