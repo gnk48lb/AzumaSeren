@@ -28,7 +28,7 @@ from app.infra import job_store, modal_sandbox, session_store
 from app.infra.sandbox_types import SandboxUnavailable
 from app.runtime import cli_logger, job_context, outbox, trace_recorder
 from app.tools import code_tools, job_report_tools
-from app.utils import logctx
+from app.utils import logctx, redact
 from app.utils.context import RequestContext, reset_request_context, set_request_context
 from app.utils.files import format_file_size
 from app.utils.identity import OWNER_USER_ID
@@ -289,9 +289,9 @@ def _collect_recent_conversation(
 ) -> list[str]:
     if spawn_seq <= 0:
         return []
-    raw_events = sessions.get_events(
+    page = sessions.get_events_before(
         session_id,
-        start_seq=last_reset_seq + 1,
+        before_seq=spawn_seq + 1,
         limit=500,
         types=(
             "user_message",
@@ -301,7 +301,16 @@ def _collect_recent_conversation(
             "session_reset",
         ),
     )
-    events = [ev for ev in raw_events if last_reset_seq < ev.seq <= spawn_seq and ev.type != "session_reset"]
+    events = [
+        ev
+        for ev in page.events
+        if last_reset_seq < ev.seq <= spawn_seq
+        and ev.type != "session_reset"
+        and not (
+            ev.type == session_store.EVENT_JOB_RESULT
+            and str((ev.payload if isinstance(ev.payload, dict) else {}).get("status") or "").strip() == "running"
+        )
+    ]
     if not events:
         return []
 
@@ -359,16 +368,15 @@ async def _collect_uploaded_file_lines(
 ) -> list[str]:
     if job.spawn_seq <= 0:
         return []
-    events = sessions.get_events(
+    page = sessions.get_events_before(
         job.session_id,
-        start_seq=last_reset_seq + 1,
+        before_seq=job.spawn_seq + 1,
         limit=200,
         types=(session_store.EVENT_FILE_UPLOADED,),
     )
+    events = [ev for ev in page.events if last_reset_seq < ev.seq <= job.spawn_seq]
     latest: dict[str, session_store.SessionEvent] = {}
     for ev in events:
-        if ev.seq > job.spawn_seq:
-            break
         p = ev.payload if isinstance(ev.payload, dict) else {}
         path = p.get("path")
         if isinstance(path, str) and path:
@@ -573,6 +581,8 @@ class _JobHandle:
     job: job_store.Job
     run: job_context.JobRun
     release_pin: Callable[[], None] | None = None
+    started: bool = False
+    cancel_pending: bool = False
 
 
 class JobService:
@@ -689,6 +699,9 @@ class JobService:
             handle.run.mark_shutdown()
         if handle.run.finalizing:
             return False
+        if not handle.started:
+            handle.cancel_pending = True
+            return True
         handle.task.cancel()
         modal_sandbox.interrupt_session_nowait(handle.job.user_id, handle.job.session_id)
         return True
@@ -952,6 +965,12 @@ class JobService:
         sessions = _get_sessions()
         started = time.perf_counter()
 
+        handle = self._handles.get(job.id)
+        cancel_before_start = False
+        if handle is not None:
+            handle.started = True
+            cancel_before_start = handle.cancel_pending
+
         # 严格按契约 §7 顺序同步绑定（在任何 await 之前完成）
         req_token = set_request_context(
             RequestContext(
@@ -975,8 +994,7 @@ class JobService:
             parent_turn=job.parent_turn,
             job_number=job.number,
         )
-        release_pin = modal_sandbox.pin_session(job.user_id, job.session_id)
-        handle = self._handles.get(job.id)
+        release_pin = (lambda: None) if cancel_before_start else modal_sandbox.pin_session(job.user_id, job.session_id)
         if handle is not None:
             handle.release_pin = release_pin
 
@@ -988,8 +1006,12 @@ class JobService:
         need_collect = False
         is_shutdown = False
         result_text = ""
+        job_timeout: asyncio.Timeout | None = None
 
         try:
+            if cancel_before_start or run.is_shutdown:
+                raise asyncio.CancelledError
+
             # 开始前轮转（评审结论 8：leftover-{number}-{时间戳}）
             await self._rotate_safe(job, f"leftover-{job.number}-{int(time.time())}")
 
@@ -1000,7 +1022,7 @@ class JobService:
                 "callbacks": [cli_logger.CLIDebugCallbackHandler(), trace_recorder.TraceCallbackHandler()],
                 "recursion_limit": 10 * config.JOB_MAX_TOOL_CALLS + 50,
             }
-            async with asyncio.timeout(config.JOB_TIMEOUT_SECONDS):
+            async with asyncio.timeout(config.JOB_TIMEOUT_SECONDS) as job_timeout:
                 result = await self._agent.ainvoke({"messages": [HumanMessage(content=input_text)]}, cfg)
 
             # 立即原子进入收尾阶段（此后取消只记标志不打断）
@@ -1019,23 +1041,30 @@ class JobService:
             else:
                 to_status, error_code, event_status = "cancelled", "cancelled_by_user", "cancelled"
                 error_detail = "用户取消"
-                need_collect = True
-        except TimeoutError:
+                need_collect = not cancel_before_start
+        except TimeoutError as e:
             run.enter_finalizing()
             modal_sandbox.interrupt_session_nowait(job.user_id, job.session_id)
-            to_status, error_code, event_status = "failed", "timeout", "failed"
-            error_detail = f"超过 {config.JOB_TIMEOUT_SECONDS} 秒"
+            if job_timeout is not None and job_timeout.expired():
+                to_status, error_code, event_status = "failed", "timeout", "failed"
+                error_detail = f"超过 {config.JOB_TIMEOUT_SECONDS} 秒"
+            else:
+                logger.error(
+                    f"[job_service] job 执行超时异常（非任务总时限）job={job.id}: {type(e).__name__}", exc_info=True
+                )
+                to_status, error_code, event_status = "failed", "exception", "failed"
+                error_detail = redact.redact(f"{type(e).__name__}: {e}")[: job_store.ERROR_DETAIL_MAX_CHARS]
             need_collect = True
         except SandboxUnavailable as e:
             run.enter_finalizing()
             to_status, error_code, event_status = "failed", "sandbox_unavailable", "failed"
-            error_detail = str(e)[: job_store.ERROR_DETAIL_MAX_CHARS]
+            error_detail = redact.redact(str(e))[: job_store.ERROR_DETAIL_MAX_CHARS]
         except Exception as e:
             run.enter_finalizing()
             logger.error(f"[job_service] job 执行出错 job={job.id}: {type(e).__name__}", exc_info=True)
             modal_sandbox.interrupt_session_nowait(job.user_id, job.session_id)
             to_status, error_code, event_status = "failed", "exception", "failed"
-            error_detail = f"{type(e).__name__}: {e}"[: job_store.ERROR_DETAIL_MAX_CHARS]
+            error_detail = redact.redact(f"{type(e).__name__}: {e}")[: job_store.ERROR_DETAIL_MAX_CHARS]
             need_collect = True
         finally:
             try:
@@ -1133,7 +1162,7 @@ class JobService:
                 except Exception as e:
                     logger.error(f"[job_service] 发布结果失败 job={job.id}: {type(e).__name__}", exc_info=True)
 
-                if not is_shutdown:
+                if not is_shutdown and not cancel_before_start:
                     await self._rotate_safe(job, f"job-{job.number}")
 
                 try:

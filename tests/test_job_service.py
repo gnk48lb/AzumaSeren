@@ -725,3 +725,150 @@ async def test_18_finalize_error_still_releases_pin_and_unblocks_next_job(svc_en
     finally:
         modal_sandbox.pin_session = orig_pin  # type: ignore[assignment]
         modal_sandbox.rotate_session_outputs = orig_rotate  # type: ignore[assignment]
+
+
+async def test_long_session_recent_conversation_uses_latest_events_and_skips_running_share(svc_env):
+    """超过 500 条事件的长会话里，job 输入含最后一轮对话、不含很早的，且跳过 running 分享事件。"""
+    jstore, sstore = svc_env["jstore"], svc_env["sstore"]
+    sid = _new_session(sstore)
+
+    # 写 300 轮（600 条消息事件），超过旧的 limit=500
+    for i in range(300):
+        sstore.emit_event(sid, "user_message", {"text": f"问题第{i}轮"})
+        sstore.emit_event(sid, "assistant_message", {"text": f"回答第{i}轮"})
+    # 夹入一条 running 状态的 share_now job_result，不应挤占最近对话窗口
+    sstore.emit_event(
+        sid,
+        session_store.EVENT_JOB_RESULT,
+        {"job_id": "job_000000000001", "number": 1, "title": "旧任务", "status": "running", "text": "阶段性分享"},
+    )
+    # 触发本次派活的用户消息
+    sstore.emit_event(sid, "user_message", {"text": "触发最新任务"})
+    spawn_seq = sstore.last_seq(sid)
+
+    # 同时写入 >200 条上传文件事件，验证也取最新那批（按代次过滤后能拿到最新上传）
+    for i in range(210):
+        sstore.emit_event(
+            sid,
+            session_store.EVENT_FILE_UPLOADED,
+            {"name": f"f{i}.csv", "path": f"/work/uploads/f{i}.csv", "size": 10, "gen": "g-cur"},
+        )
+    # 保持 spawn_seq 涵盖上传事件
+    spawn_seq = sstore.last_seq(sid)
+
+    orig_gen = modal_sandbox.session_sandbox_generation
+    modal_sandbox.session_sandbox_generation = lambda _u, _s: "g-cur"  # type: ignore[assignment]
+    seen_input = ""
+
+    async def handler(text, _cfg):
+        nonlocal seen_input
+        seen_input = text
+        run = job_context.current()
+        assert run is not None
+        run.try_set_report(job_context.JobReport(user_reply="ok", status="done"))
+        return {"messages": [AIMessage(content="ok")]}
+
+    try:
+        job_service.configure(_FuncAgent(handler))
+        job_service.start()
+        job = _create_job(jstore, sid, title="长会话", request_text="触发最新任务", spawn_seq=spawn_seq)
+        await _wait_until(lambda: jstore.get_job(job.id).is_terminal)
+        await job_service.shutdown()
+    finally:
+        modal_sandbox.session_sandbox_generation = orig_gen  # type: ignore[assignment]
+
+    assert "问题第299轮" in seen_input
+    assert "回答第299轮" in seen_input
+    assert "问题第0轮" not in seen_input
+    assert "回答第0轮" not in seen_input
+    assert "阶段性分享" not in seen_input
+    assert "f209.csv" in seen_input
+    assert "f0.csv" not in seen_input
+
+
+async def test_cancel_before_first_step_cancels_cleanly_and_unblocks_next_job(svc_env):
+    """_dispatch_ready_jobs() 之后不让出事件循环就调 cancel_job，任务以 cancelled 结束且同会话下一个能启动。"""
+    jstore, sstore = svc_env["jstore"], svc_env["sstore"]
+    sid = _new_session(sstore)
+
+    executed: list[str] = []
+
+    async def handler(_text, cfg):
+        executed.append(cfg["configurable"]["thread_id"])
+        run = job_context.current()
+        assert run is not None
+        run.try_set_report(job_context.JobReport(user_reply="second ok", status="done"))
+        return {"messages": [AIMessage(content="ok")]}
+
+    svc = job_service.get_job_service()
+    job_service.configure(_FuncAgent(handler))
+    svc._loop = asyncio.get_running_loop()
+    svc._wake = asyncio.Event()
+    svc._stopping = False
+
+    j1 = _create_job(jstore, sid, title="未开跑就取消")
+    j2 = _create_job(jstore, sid, title="排队等接续")
+
+    # 直接派发但不让出事件循环，立刻取消 j1
+    svc._dispatch_ready_jobs()
+    assert jstore.get_job(j1.id).status == "running"
+    assert job_service.cancel_job(j1.id) is True
+
+    # 等待 j1 收尾并确认不会卡死
+    await _wait_until(lambda: jstore.get_job(j1.id).is_terminal, timeout=5.0)
+    assert jstore.get_job(j1.id).status == "cancelled"
+    assert jstore.get_job(j1.id).error_code == "cancelled_by_user"
+    assert j1.id not in executed
+
+    # 同会话下一个任务应能被正常派发并完成
+    svc._dispatch_ready_jobs()
+    await _wait_until(lambda: jstore.get_job(j2.id).status == "succeeded", timeout=5.0)
+    assert executed == [j2.id]
+
+
+async def test_error_detail_is_redacted_before_truncation(svc_env):
+    """异常文本先脱敏再截断，不把密钥写进 jobs.error_detail。"""
+    jstore, sstore = svc_env["jstore"], svc_env["sstore"]
+    sid = _new_session(sstore)
+    secret = "sk-1234567890abcdef1234567890"
+
+    async def handler(_text, _cfg):
+        raise RuntimeError(f"upstream failed with Bearer topsecret-tok and {secret} " + ("x" * 600))
+
+    job_service.configure(_FuncAgent(handler))
+    job_service.start()
+    try:
+        job = _create_job(jstore, sid, title="脱敏测试")
+        await _wait_until(lambda: jstore.get_job(job.id).is_terminal)
+        done = jstore.get_job(job.id)
+        assert done.status == "failed" and done.error_code == "exception"
+        assert done.error_detail is not None
+        assert secret not in done.error_detail
+        assert "topsecret-tok" not in done.error_detail
+        assert "Bearer ***" in done.error_detail
+        assert "sk-***" in done.error_detail
+        assert len(done.error_detail) <= job_store.ERROR_DETAIL_MAX_CHARS
+    finally:
+        await job_service.shutdown()
+
+
+async def test_inner_timeout_error_recorded_as_exception_not_task_timeout(svc_env, monkeypatch):
+    """模型客户端等内部抛出的 TimeoutError 不误判为任务总时限超时。"""
+    jstore, sstore = svc_env["jstore"], svc_env["sstore"]
+    monkeypatch.setattr(config, "JOB_TIMEOUT_SECONDS", 60)
+    sid = _new_session(sstore)
+
+    async def handler(_text, _cfg):
+        raise TimeoutError("client read timeout")
+
+    job_service.configure(_FuncAgent(handler))
+    job_service.start()
+    try:
+        job = _create_job(jstore, sid, title="内部超时")
+        await _wait_until(lambda: jstore.get_job(job.id).is_terminal)
+        done = jstore.get_job(job.id)
+        assert done.status == "failed"
+        assert done.error_code == "exception"
+        assert "TimeoutError: client read timeout" in (done.error_detail or "")
+    finally:
+        await job_service.shutdown()
