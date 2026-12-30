@@ -427,7 +427,7 @@ def _old_format_block(notices, *, is_owner):
             "<uploaded_files>",
             f"用户在发这条消息之前上传过下面这些文件，但它们已经失效（{gone}），无法再读取：",
             *(file_staging._notice_line(n, with_path=False) for n in stale),
-            "如果用户的问题需要这些文件：不要委派，直接告诉用户文件已失效、请重新发送；与文件无关的问题照常回答。",
+            "如果用户的问题需要这些文件：不要派活，直接告诉用户文件已失效、请重新发送；与文件无关的问题照常回答。",
             "</uploaded_files>",
         ]
         return "\n".join(lines)
@@ -437,7 +437,7 @@ def _old_format_block(notices, *, is_owner):
         head = "用户在发这条消息之前，通过 QQ 上传了下面这些文件（仅本次会话临时使用，已放进用户的云端工作区；用户的原话在本块之后）："
     lines = ["<uploaded_files>", head, *(file_staging._notice_line(n, with_path=True) for n in ok)]
     if stale:
-        lines.append(f"以下文件已失效（{gone}），不要委派，请告诉用户重新发送：")
+        lines.append(f"以下文件已失效（{gone}），不要派活，请告诉用户重新发送：")
         lines.extend(file_staging._notice_line(n, with_path=False) for n in stale)
     lines.append("")
     lines.append(file_staging._OWNER_RULES if is_owner else file_staging._MEMBER_RULES)
@@ -670,7 +670,13 @@ def test_s3_receipts_and_notices():
                     )
     with _patched(config, CLOUD_FILE_DELIVERY_ENABLED=True):
         block = file_staging.format_uploaded_files_block(notices, is_owner=True)
-        assert file_staging._MEMBER_RULES in block and "CodeAgent" in block and "云端工作区已被回收" in block
+        assert (
+            file_staging._MEMBER_RULES in block
+            and "spawn_job" in block
+            and "brief" in block
+            and "CodeAgent" not in block
+            and "云端工作区已被回收" in block
+        )
         assert (
             block.index(file_staging._MEMBER_RULES)
             < block.index(file_staging._CLOUD_FILE_RULES)
@@ -748,7 +754,14 @@ async def _init_service(env, *, owner_experts, member_experts, shared: bool):
     async def fake_build(checkpointer):
         a = _FakeAgent("o")
         b = a if shared else _FakeAgent("m")
-        return types.SimpleNamespace(owner=a, member=b, owner_experts=owner_experts, member_experts=member_experts)
+        job_build = types.SimpleNamespace(runnable=object()) if "CodeAgent" in member_experts else None
+        return types.SimpleNamespace(
+            owner=a,
+            member=b,
+            owner_experts=owner_experts,
+            member_experts=member_experts,
+            job_build=job_build,
+        )
 
     checkpointer.open_checkpointer, cs.models.validate_required_keys, cs.orchestrator.build_main_agents = (
         open_tmp,
@@ -814,39 +827,34 @@ def test_s4_cloud_service():
 
     async def stop_and_failures(env):
         env.owner_agent.delay = 2.0
-        # /stop：只中断自己会话的云端命令，不碰宿主机命令与 Docker 沙箱的进程级终止原语
+        # S1-6 后：主管不执行沙箱命令，/stop、超时、异常都不再触发 interrupt_session_nowait
         turn = _start("owner 的慢问题")
         await asyncio.sleep(0.4)
-        sid = cs._current_turns["owner"].session_id
         stop = await _say("/stop")
         assert "已中止" in stop.text and "宿主机命令" not in stop.text, stop.text
         assert await turn is None
-        assert env.calls("modal.interrupt_session_nowait") == [("owner", sid)], env.log
+        assert env.calls("modal.interrupt_session_nowait") == [], env.log
         assert env.touched_forbidden() == [], env.log
-        # 空闲时 /stop 不触发任何东西
         assert "没有正在运行" in (await _say("/stop")).text
-        assert len(env.calls("modal.interrupt_session_nowait")) == 1 and env.touched_forbidden() == []
+        assert env.calls("modal.interrupt_session_nowait") == [] and env.touched_forbidden() == []
 
-        # 失败回合：超时 -> 中断一次；异常 -> 再中断一次；因 /stop 取消的回合不重复调用
         env.log.clear()
         with _patched(config, AGENT_TURN_TIMEOUT_SECONDS=0.3):
             timeout_reply = await _say("会超时的问题")
         assert "还没完成" in timeout_reply.text, timeout_reply.text
-        sid = _sid()
-        assert env.calls("modal.interrupt_session_nowait") == [("owner", sid)], env.log
+        assert env.calls("modal.interrupt_session_nowait") == [], env.log
         env.owner_agent.delay, env.owner_agent.raises = 0.0, RuntimeError("boom")
         err_reply = await _say("会出错的问题")
         assert err_reply.text == "处理时出了点问题，请稍后再试", err_reply.text
-        assert env.calls("modal.interrupt_session_nowait") == [("owner", sid), ("owner", sid)], env.log
+        assert env.calls("modal.interrupt_session_nowait") == [], env.log
         env.owner_agent.delay, env.owner_agent.raises = 2.0, None
         env.log.clear()
         turn = _start("又一个慢问题")
         await asyncio.sleep(0.4)
         await _say("/stop")
         assert await turn is None
-        assert len(env.calls("modal.interrupt_session_nowait")) == 1, "/stop 引起的失败只调用一次（不重复）"
+        assert env.calls("modal.interrupt_session_nowait") == [], env.log
         assert env.touched_forbidden() == [], env.log
-        # 正常结束的回合不触发任何钩子
         env.owner_agent.delay, env.owner_agent.raises = 0.0, None
         env.log.clear()
         assert (await _say("正常问题")).text == "好的"

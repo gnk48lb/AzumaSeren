@@ -47,7 +47,7 @@ def test_schema_version_and_truncation(store: JobStore):
     job = _create(
         store,
         title="标" * 60,
-        request_text="请" * 5000,
+        request_text="请" * 20500,
         brief="补" * 3000,
         target_id="OPENID1234",
         is_owner=False,
@@ -58,9 +58,27 @@ def test_schema_version_and_truncation(store: JobStore):
     assert re.fullmatch(r"job_[0-9a-f]{12}", job.id)
     assert job.number == 1 and job.status == "queued" and job.is_active and not job.is_terminal
     assert len(job.title) == 40
-    assert len(job.request_text) == 4000
+    assert job_store.REQUEST_TEXT_MAX_CHARS == 20000
+    assert len(job.request_text) == 20000
+    assert job.request_text.endswith("（原话过长，后面部分没有带上）")
     assert len(job.brief) == 3000
     assert job.target_id == "OPENID1234" and job.parent_turn == "abc123" and job.spawn_seq == 7
+
+
+def test_sum_user_seconds_since(store: JobStore):
+    j_old = _create(store, user_id=U1, title="昨天", now=10.0)
+    store.transition_status(j_old.id, "running", now=10.0)
+    store.finish_job(j_old.id, "succeeded", now=40.0)
+
+    j_cross = _create(store, user_id=U1, title="跨零点", now=80.0)
+    store.transition_status(j_cross.id, "running", now=80.0)
+    store.finish_job(j_cross.id, "succeeded", now=150.0)
+
+    j_running = _create(store, user_id=U1, title="运行中", now=180.0)
+    store.transition_status(j_running.id, "running", now=180.0)
+
+    assert store.sum_user_seconds_since(U1, 100.0, now=200.0) == pytest.approx(70.0)
+    assert store.sum_user_seconds_since(U2, 100.0, now=200.0) == pytest.approx(0.0)
 
 
 def test_brief_max_chars_is_4000(store: JobStore):

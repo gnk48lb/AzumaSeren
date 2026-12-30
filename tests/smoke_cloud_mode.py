@@ -153,9 +153,11 @@ def _host_path_traps():
 
 
 def _run_cloud_build():
-    """cloud 下完整跑一遍 build_main_agents：返回 (MainAgents, create_deep_agent 收到的参数列表, member CodeAgent 构建物列表, 被碰到的禁区入口)。"""
+    """cloud 下完整跑一遍 build_main_agents：返回 (MainAgents, create_deep_agent 收到的参数列表, job agent 构建物列表, 被碰到的禁区入口)。"""
+    from app.agents import job_agent
+
     graphs, builds = [], []
-    real_create, real_build = orchestrator.create_deep_agent, code_agent.build_member_code_agent_runnable
+    real_create, real_build = orchestrator.create_deep_agent, job_agent.build_job_agent_runnable
 
     def spy_create(*args, **kwargs):
         graphs.append(dict(kwargs))
@@ -169,7 +171,7 @@ def _run_cloud_build():
         _cloud(),
         _host_path_traps() as calls,
         _patched(orchestrator, create_deep_agent=spy_create),
-        _patched(code_agent, build_member_code_agent_runnable=spy_build),
+        _patched(job_agent, build_job_agent_runnable=spy_build),
     ):
         built = asyncio.run(orchestrator.build_main_agents())
     return built, graphs, builds, calls
@@ -472,7 +474,14 @@ def test_c5_cloud_prompts():
             assert word in text, f"{label} 应含 {word!r}"
         assert text.index("【能力边界】") < text.index("读取网页内容可以") < text.index("【过程不可见】"), label
         assert "没有读写用户电脑文件" in text and "浏览器的能力" in text, "原有的能力边界句子仍在，新句子只是补充例外"
-    for word in ("CodeAgent", "沙箱", "【图文分离】"):
+    for word in ("spawn_job", "send_to_job", "stop_job", "list_jobs", "沙箱", "【图文分离】"):
+        assert word in P.CLOUD_MAIN_AGENT_PROMPT_CODE and word in P.CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED
+    for word in (
+        "把要用的部分如实抄进 brief",
+        "不算扩写需求",
+        "先用 task 查到，再调用 spawn_job",
+        "工具返回拒绝或失败时，照实说没有开始或没有转达",
+    ):
         assert word in P.CLOUD_MAIN_AGENT_PROMPT_CODE and word in P.CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED
     assert (
         P.CLOUD_MAIN_AGENT_PROMPT_CODE.index("【过程不可见】")
@@ -564,9 +573,11 @@ def test_c5_cloud_prompts():
         "压缩、拆分、换格式",
         "沙箱闲置后会被回收",
         "以文件形式",
-        "description",
+        "brief",
+        "<job_results>",
     ):
         assert word in section, f"【文件交付】应含 {word!r}"
+    assert "或 list_jobs" not in section, "契约 §6：list_jobs 不报被跳过的文件"
     assert not re.search(r"\w\.(pdf|docx|xlsx|md|py|zip|csv|html|pptx|txt)\b", section, re.I), (
         "新增的文字里不裸写带后缀的完整文件名（QQ 会把它当域名）"
     )
@@ -624,24 +635,27 @@ def test_c6_cloud_build():
     assert "read_webpage_content" not in _tool_names(g["tools"])
     assert not (set(_tool_names(g["tools"])) | {n for s in subs for n in _tool_names(s["tools"])}) & FORBIDDEN_TOOLS
     assert isinstance(g["middleware"][0], ToolCallLimitMiddleware) and g["checkpointer"] is not None
-    assert isinstance(g["backend"].routes["/skills/"], orchestrator.ReadOnlyFilesystemBackend)
+    from app.agents.skills import ReadOnlyFilesystemBackend
 
-    # ② Modal 可用（FakeModal）：多出云端 CodeAgent，构建物通过 vetted 断言
-    #    文件成果交付开启（cloud 默认）时用 *_FILES 变体与 CLOUD_CODE_DESCRIPTION（PR 3 有意的改动）；开关关闭时仍是旧常量，见 C11
+    assert isinstance(g["backend"].routes["/skills/"], ReadOnlyFilesystemBackend)
+
+    # ② Modal 可用（FakeModal）：同步子专家仍只有 3 个；主管挂载 4 个派活工具；job agent 构建物通过断言
+    #    文件成果交付开启（cloud 默认）时用 *_FILES 变体；开关关闭时用无 _FILES 变体，见 C11
+    from app.agents import job_agent
+
+    job_tools_list = ["spawn_job", "send_to_job", "stop_job", "list_jobs"]
     with contextlib.redirect_stdout(quiet), _code_enabled(), _patched(config, CLOUD_FILE_DELIVERY_ENABLED=True):
         built, graphs, builds, calls = _run_cloud_build()
         assert calls == [] and built.owner is built.member
-        assert built.member_experts == (*MEMBER_ORDER, "CodeAgent"), built.member_experts
-        assert len(builds) == 1 and len(graphs) == 1
+        assert built.member_experts == tuple(MEMBER_ORDER), built.member_experts
+        assert built.job_build is not None and len(builds) == 1 and len(graphs) == 1
         g = graphs[0]
         assert g["system_prompt"] is prompts.CLOUD_MAIN_AGENT_PROMPT_CODE_FILES
+        assert _tool_names(g["tools"]) == SUPERVISOR_BASE_TOOLS + job_tools_list, _tool_names(g["tools"])
         orchestrator._assert_vetted_code_build(builds[0])
-        pre = [s for s in g["subagents"] if "runnable" in s]
-        assert len(pre) == 1 and pre[0]["name"] == "CodeAgent" and pre[0]["runnable"] is builds[0].runnable
-        assert pre[0]["description"] == code_agent.CLOUD_CODE_DESCRIPTION
+        assert [_name(s) for s in g["subagents"]] == MEMBER_ORDER and all("runnable" not in s for s in g["subagents"])
         assert (
-            "read_webpage_content" not in builds[0].tool_names
-            and builds[0].tool_names == orchestrator._MEMBER_CODE_TOOL_NAMES
+            "read_webpage_content" not in builds[0].tool_names and builds[0].tool_names == job_agent.JOB_CODE_TOOL_NAMES
         )
         assert (
             _tool_names(next(s for s in g["subagents"] if _name(s) == "KnowledgeAgent")["tools"])
@@ -670,8 +684,7 @@ def test_c6_cloud_build():
     assert built.owner is built.member and built.scheduled is not None and built.scheduled is not built.member
     assert built.scheduled_experts == tuple(MEMBER_ORDER) and hasattr(built.scheduled, "ainvoke")
 
-    # ④ 两者同时：member 图带云端 CodeAgent 与调度说明；scheduled 图仍然只有三个专家，不构造 CodeAgent
-    #    文件成果交付开启（cloud 默认）时是 *_FILES_SCHED 变体（PR 3 有意的改动；开关关闭时仍是 CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED，见 C11）
+    # ④ 两者同时：member 图带派活工具与调度说明；scheduled 图仍然只有三个专家和 get_current_time，不带派活工具
     with (
         contextlib.redirect_stdout(quiet),
         _code_enabled(),
@@ -682,10 +695,12 @@ def test_c6_cloud_build():
         assert calls == [] and len(graphs) == 2 and len(builds) == 1
         member_g, sched_g = graphs
         assert member_g["system_prompt"] is prompts.CLOUD_MAIN_AGENT_PROMPT_CODE_FILES_SCHED
-        assert _tool_names(member_g["tools"]) == SUPERVISOR_BASE_TOOLS + SCHEDULE_TOOLS
-        assert [_name(s) for s in member_g["subagents"]] == [*MEMBER_ORDER, "CodeAgent"]
+        assert _tool_names(member_g["tools"]) == SUPERVISOR_BASE_TOOLS + job_tools_list + SCHEDULE_TOOLS
+        assert [_name(s) for s in member_g["subagents"]] == MEMBER_ORDER
+        assert _tool_names(sched_g["tools"]) == ["get_current_time"]
         assert sched_g["system_prompt"] is prompts.CLOUD_SCHEDULED_MAIN_AGENT_PROMPT
-        assert built.scheduled_experts == tuple(MEMBER_ORDER) and built.member_experts == (*MEMBER_ORDER, "CodeAgent")
+        assert built.scheduled_experts == tuple(MEMBER_ORDER) and built.member_experts == tuple(MEMBER_ORDER)
+        assert built.job_build is builds[0]
 
 
 def _capture_create(build):
@@ -708,42 +723,48 @@ def test_c10_steering_middleware():
     cloud 下开关关闭、desktop 的各张图都不带 steering；两种形态的 scheduled 图不挂任何识图或插话中间件（无人值守，没有用户图片）。"""
     from langchain.agents.middleware import ToolCallLimitMiddleware
 
+    from app.agents import running_jobs
     from app.runtime import image_stash, steering
 
     kinds = lambda g: [type(m) for m in g["middleware"]]
     vision = image_stash.VisionHydrationMiddleware
+    rjobs = running_jobs.RunningJobsMiddleware
     quiet = io.StringIO()
 
-    # ① cloud 主图（owner 与 member 共用）：[ToolCallLimitMiddleware, VisionHydrationMiddleware, SteeringMiddleware]
+    # ① cloud 主图（owner 与 member 共用）：[ToolCallLimitMiddleware, VisionHydrationMiddleware, RunningJobsMiddleware, SteeringMiddleware]
     with contextlib.redirect_stdout(quiet):
         _built, graphs, _builds, calls = _run_cloud_build()
     assert calls == [] and len(graphs) == 1
-    assert kinds(graphs[0]) == [ToolCallLimitMiddleware, vision, steering.SteeringMiddleware], kinds(graphs[0])
+    assert kinds(graphs[0]) == [ToolCallLimitMiddleware, vision, rjobs, steering.SteeringMiddleware], kinds(graphs[0])
     mws = graphs[0]["middleware"]
     assert isinstance(mws[0], ToolCallLimitMiddleware) and mws[0].tool_name == "task" and mws[0].run_limit == 12
     assert mws[0].exit_behavior == "continue"
-    # 带 Modal 的变体（多一个云端 CodeAgent）也一样
+    # 带 Modal 的变体（装配 job agent）也一样
     with contextlib.redirect_stdout(quiet), _code_enabled():
         _built, graphs, _builds, calls = _run_cloud_build()
-    assert kinds(graphs[0]) == [ToolCallLimitMiddleware, vision, steering.SteeringMiddleware], kinds(graphs[0])
+    assert kinds(graphs[0]) == [ToolCallLimitMiddleware, vision, rjobs, steering.SteeringMiddleware], kinds(graphs[0])
 
-    # ② cloud 下 STEERING_ENABLED=False：没有 SteeringMiddleware（开关在构建时现读），识图中间件仍在
+    # ② cloud 下 STEERING_ENABLED=False：没有 SteeringMiddleware，识图和运行中任务中间件仍在
     with _patched(config, STEERING_ENABLED=False), contextlib.redirect_stdout(quiet):
         _built, graphs, _builds, calls = _run_cloud_build()
-    assert calls == [] and kinds(graphs[0]) == [ToolCallLimitMiddleware, vision], kinds(graphs[0])
+    assert calls == [] and kinds(graphs[0]) == [ToolCallLimitMiddleware, vision, rjobs], kinds(graphs[0])
 
-    # ③ cloud 的 scheduled 图恰好 1 项（定时任务不碰 steering，也不碰识图），主图不变
+    # ③ cloud 的 scheduled 图恰好 1 项（定时任务不碰 steering / 识图 / running_jobs），主图不变
     with contextlib.redirect_stdout(quiet), _scheduler_enabled():
         _built, graphs, _builds, calls = _run_cloud_build()
     member_g, sched_g = graphs
-    assert kinds(member_g) == [ToolCallLimitMiddleware, vision, steering.SteeringMiddleware], kinds(member_g)
+    assert kinds(member_g) == [ToolCallLimitMiddleware, vision, rjobs, steering.SteeringMiddleware], kinds(member_g)
     assert kinds(sched_g) == [ToolCallLimitMiddleware] and sched_g["middleware"][0].run_limit == 6, kinds(sched_g)
 
-    # ④ SteeringMiddleware 只实现异步钩子（本项目只用 ainvoke），没有同步的 before_model
+    # ④ SteeringMiddleware 只实现异步 before_model；RunningJobsMiddleware 只实现异步 wrap_model_call
     from langchain.agents.middleware import AgentMiddleware
 
     assert steering.SteeringMiddleware.abefore_model is not AgentMiddleware.abefore_model
     assert steering.SteeringMiddleware.before_model is AgentMiddleware.before_model
+    assert rjobs.awrap_model_call is not AgentMiddleware.awrap_model_call
+    assert rjobs.wrap_model_call is AgentMiddleware.wrap_model_call
+    assert rjobs.before_model is AgentMiddleware.before_model
+    assert rjobs.abefore_model is AgentMiddleware.abefore_model
 
     # ⑥ 阶段性进度汇报：本文件的基线是 PROGRESS_ENABLED=false（文件头与 conftest 钉死），这里显式打开再断言装配与提示词
     from app.agents import prompts as P
@@ -755,6 +776,7 @@ def test_c10_steering_middleware():
     assert calls == [] and kinds(graphs[0]) == [
         ToolCallLimitMiddleware,
         vision,
+        rjobs,
         steering.SteeringMiddleware,
         progress.ProgressMiddleware,
     ], kinds(graphs[0])
@@ -768,7 +790,7 @@ def test_c10_steering_middleware():
         contextlib.redirect_stdout(quiet),
     ):  # 与 steering 开关互相独立
         _built, graphs, _builds, calls = _run_cloud_build()
-    assert kinds(graphs[0]) == [ToolCallLimitMiddleware, vision, progress.ProgressMiddleware], kinds(graphs[0])
+    assert kinds(graphs[0]) == [ToolCallLimitMiddleware, vision, rjobs, progress.ProgressMiddleware], kinds(graphs[0])
     with (
         _patched(config, PROGRESS_ENABLED=True),
         contextlib.redirect_stdout(quiet),
@@ -903,10 +925,12 @@ def test_c11_file_delivery_prompts_and_selection():
         "execute_python_code 的工具描述不在 PR 3 的范围内，没有改动"
     )
 
-    # ② 选择
+    # ② 选择（job agent 始终用 JOB_CODE_PROMPT，工具集恰 10 个；主管同步专家固定为 3 个）
+    from app.agents import job_agent
+
     def build(*, flag, code, sched, cloud=True):
         recorded = []
-        real = code_agent.build_member_code_agent_runnable
+        real = job_agent.build_job_agent_runnable
 
         def record(*args, **kwargs):
             recorded.append(kwargs.get("system_prompt"))
@@ -915,7 +939,7 @@ def test_c11_file_delivery_prompts_and_selection():
         with (
             contextlib.redirect_stdout(quiet),
             _patched(config, CLOUD_FILE_DELIVERY_ENABLED=flag),
-            _patched(code_agent, build_member_code_agent_runnable=record),
+            _patched(job_agent, build_job_agent_runnable=record),
             _code_enabled() if code else contextlib.nullcontext(),
             _scheduler_enabled() if sched else contextlib.nullcontext(),
         ):
@@ -930,26 +954,14 @@ def test_c11_file_delivery_prompts_and_selection():
             member = graphs[0]
             if flag:
                 want = P.CLOUD_MAIN_AGENT_PROMPT_CODE_FILES_SCHED if sched else P.CLOUD_MAIN_AGENT_PROMPT_CODE_FILES
-                want_desc, want_code_prompt = code_agent.CLOUD_CODE_DESCRIPTION, code_agent.CLOUD_CODE_PROMPT
             else:
                 want = P.CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED if sched else P.CLOUD_MAIN_AGENT_PROMPT_CODE
-                want_desc, want_code_prompt = code_agent.MEMBER_DESCRIPTION, code_agent.MEMBER_PROMPT
             assert member["system_prompt"] is want, (sched, flag)
-            assert recorded == [want_code_prompt] and recorded[0] is want_code_prompt, (
-                sched,
-                flag,
-                "CodeAgent 的系统提示词",
-            )
-            pre = [s for s in member["subagents"] if "runnable" in s]
-            assert len(pre) == 1 and pre[0]["description"] == want_desc and pre[0]["description"] is want_desc, (
-                sched,
-                flag,
-            )
-            assert builds[0].tool_names == orchestrator._MEMBER_CODE_TOOL_NAMES and len(builds[0].tool_names) == 8, (
-                "CodeAgent 工具集仍恰为 8 个"
-            )
+            assert recorded == [None], (sched, flag, "job_agent 默认使用 JOB_CODE_PROMPT")
+            assert [_name(s) for s in member["subagents"]] == MEMBER_ORDER
+            assert all("runnable" not in s for s in member["subagents"])
+            assert builds[0].tool_names == job_agent.JOB_CODE_TOOL_NAMES and len(builds[0].tool_names) == 10
             orchestrator._assert_vetted_code_build(builds[0])
-            assert [_name(s) for s in member["subagents"]] == [*MEMBER_ORDER, "CodeAgent"]
             assert not (set(_tool_names(member["tools"])) & FORBIDDEN_TOOLS)
             if sched:
                 assert len(graphs) == 2 and graphs[1]["system_prompt"] is P.CLOUD_SCHEDULED_MAIN_AGENT_PROMPT, (
@@ -957,7 +969,7 @@ def test_c11_file_delivery_prompts_and_selection():
                 )
             else:
                 assert len(graphs) == 1
-        # 没有 CodeAgent（Modal 不可用）：开关怎么开都是不带 CodeAgent 的旧提示词，也不构建 CodeAgent
+        # 没有代码能力（Modal 不可用）：开关怎么开都是不带派活工具的旧提示词
         for flag in (True, False):
             graphs, builds, recorded = build(flag=flag, code=False, sched=sched)
             want = P.CLOUD_MAIN_AGENT_PROMPT_SCHED if sched else P.CLOUD_MAIN_AGENT_PROMPT
@@ -965,22 +977,6 @@ def test_c11_file_delivery_prompts_and_selection():
             assert [_name(s) for s in graphs[0]["subagents"]] == MEMBER_ORDER and all(
                 "runnable" not in s for s in graphs[0]["subagents"]
             )
-
-    # _member_subagents：files 默认 False，只影响 CodeAgent 的描述
-    with _code_enabled():
-        build_obj = code_agent.build_member_code_agent_runnable(
-            llm=models.worker_llm, system_prompt=code_agent.CLOUD_CODE_PROMPT
-        )
-        assert inspect.signature(orchestrator._member_subagents).parameters["files"].default is False
-        assert (
-            next(s for s in orchestrator._member_subagents(build_obj) if "runnable" in s)["description"]
-            is code_agent.MEMBER_DESCRIPTION
-        )
-        assert (
-            next(s for s in orchestrator._member_subagents(build_obj, files=True) if "runnable" in s)["description"]
-            is code_agent.CLOUD_CODE_DESCRIPTION
-        )
-        assert [_name(s) for s in orchestrator._member_subagents(None, files=True)] == MEMBER_ORDER
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -990,9 +986,11 @@ def test_c11_file_delivery_prompts_and_selection():
 
 def test_c7_assertions_still_hold():
     """C7 cloud 图里注入 13 个宿主机工具名 / 非法专家名 / 预编译子专家都 RuntimeError；cloud 专用断言逐项拒绝。"""
+    from app.agents import job_agent
+
     check, cloud_check = orchestrator._assert_member_graph_safe, orchestrator._assert_cloud_graph_safe
     sup = [knowledge_tools.get_current_time, *session_tools.TOOLS]
-    cloud_subs = lambda code=None: orchestrator._member_subagents(code)
+    cloud_subs = lambda: orchestrator._member_subagents()
 
     with _cloud():
         assert [_name(s) for s in cloud_subs()] == MEMBER_ORDER
@@ -1018,6 +1016,10 @@ def test_c7_assertions_still_hold():
         subs.append({"name": "KnowledgeAgent", "description": "x", "runnable": object()})
         _expect_runtime_error(check, sup, subs)
 
+        # 无代码能力时主管不得持有任何派活工具
+        for jt in orchestrator.job_tools.TOOLS:
+            _expect_runtime_error(check, [*sup, jt], cloud_subs())
+
         for mutate in (
             lambda tools: tools[:-1],
             lambda tools: [*tools, _dummy_tool("extra_tool")],
@@ -1039,32 +1041,32 @@ def test_c7_assertions_still_hold():
         check(sup, subs)
 
         with _code_enabled():
-            build = code_agent.build_member_code_agent_runnable(
-                llm=models.worker_llm, system_prompt=code_agent.MEMBER_PROMPT
-            )
-            subs = cloud_subs(build)
-            check(sup, subs, vetted_code=build)
-            cloud_check(sup, subs, vetted_code=build)
+            build = job_agent.build_job_agent_runnable(llm=models.worker_llm)
+            sup_with_jobs = [*sup, *orchestrator.job_tools.TOOLS]
+            check(sup_with_jobs, cloud_subs(), job_build=build)
+            cloud_check(sup_with_jobs, cloud_subs(), job_build=build)
             tainted = dataclasses.replace(build, tool_names=build.tool_names | {"read_webpage_content"})
-            _expect_runtime_error(cloud_check, sup, subs, tainted)
+            _expect_runtime_error(lambda: cloud_check(sup_with_jobs, cloud_subs(), job_build=tainted))
             for name in sorted(FORBIDDEN_TOOLS):
-                _expect_runtime_error(check, [*sup, _dummy_tool(name)], cloud_subs(build), build)
+                _expect_runtime_error(
+                    lambda n=name: check([*sup_with_jobs, _dummy_tool(n)], cloud_subs(), job_build=build)
+                )
 
         reached = []
         real_subs = orchestrator._member_subagents
 
-        def poison_host_tool(code=None, *, files=False):
-            subs = real_subs(code, files=files)
+        def poison_host_tool():
+            subs = real_subs()
             subs[0]["tools"] = [*subs[0]["tools"], _dummy_tool("run_host_command")]
             return subs
 
-        def drop_web_tool(code=None, *, files=False):
-            subs = real_subs(code, files=files)
+        def drop_web_tool():
+            subs = real_subs()
             subs[0]["tools"] = subs[0]["tools"][:-1]
             return subs
 
-        def leak_web_tool(code=None, *, files=False):
-            subs = real_subs(code, files=files)
+        def leak_web_tool():
+            subs = real_subs()
             subs[2]["tools"] = [*subs[2]["tools"], read_webpage_content]
             return subs
 

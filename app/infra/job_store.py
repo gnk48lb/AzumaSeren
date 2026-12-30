@@ -43,9 +43,20 @@ DELIVERY_KINDS = ("text", "image", "file")
 DELIVERY_STATUSES = ("pending", "sent", "failed", "held")
 
 TITLE_MAX_CHARS = 40
-REQUEST_TEXT_MAX_CHARS = 4000
+REQUEST_TEXT_MAX_CHARS = 20000
+REQUEST_TEXT_TRUNCATED_SUFFIX = "\n（原话过长，后面部分没有带上）"
 BRIEF_MAX_CHARS = 4000
 ERROR_DETAIL_MAX_CHARS = 500
+
+
+def truncate_request_text(text: str) -> str:
+    """原样保留用户原话，超过 REQUEST_TEXT_MAX_CHARS 时截断并附注明（含注明不超上限）。"""
+    raw = str(text or "")
+    if len(raw) <= REQUEST_TEXT_MAX_CHARS:
+        return raw
+    keep = max(0, REQUEST_TEXT_MAX_CHARS - len(REQUEST_TEXT_TRUNCATED_SUFFIX))
+    return raw[:keep] + REQUEST_TEXT_TRUNCATED_SUFFIX
+
 
 _JOB_ID_RE = re.compile(r"job_[0-9a-f]{12}")
 _JOB_NUMBER_META_PREFIX = "job_number:"
@@ -434,7 +445,7 @@ class JobStore(SqliteStore):
         if not kind_val:
             raise ValueError("kind 不能为空")
         clean_title = str(title or "").strip()[:TITLE_MAX_CHARS]
-        clean_request = str(request_text or "")[:REQUEST_TEXT_MAX_CHARS]
+        clean_request = truncate_request_text(request_text)
         clean_brief = str(brief or "")[:BRIEF_MAX_CHARS]
         ts = time.time() if now is None else float(now)
 
@@ -533,6 +544,25 @@ class JobStore(SqliteStore):
                     (user_id, int(recent_finished)),
                 ).fetchall()
         return [_job_from_row(r) for r in active_rows] + [_job_from_row(r) for r in finished_rows]
+
+    def sum_user_seconds_since(self, user_id: str, since_ts: float, *, now: float | None = None) -> float:
+        """只读统计某用户自 since_ts 起累计占用的任务运行秒数（含仍在运行的任务）。"""
+        validate_user_id(user_id)
+        ts = time.time() if now is None else float(now)
+        start_bound = float(since_ts)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT started_at, finished_at FROM jobs"
+                " WHERE user_id = ? AND started_at IS NOT NULL AND COALESCE(finished_at, ?) >= ?",
+                (user_id, ts, start_bound),
+            ).fetchall()
+        total = 0.0
+        for row in rows:
+            s_at = float(row["started_at"])
+            e_at = ts if row["finished_at"] is None else float(row["finished_at"])
+            if e_at > s_at:
+                total += max(0.0, e_at - max(s_at, start_bound))
+        return total
 
     def list_session_jobs(
         self,

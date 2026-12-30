@@ -551,13 +551,9 @@ async def test_init_shutdown_restart_wiring_and_progress_sse(env, monkeypatch):
     s1 = sstore.create_session("life", user_id=OWNER_USER_ID).id
     modal_calls = env["modal_calls"]
 
-    # 1. init_service 接线（共用 checkpointer）与装配失败降级
+    # 1. init_service 直接消费 build_main_agents 返回的 job_build（共用 checkpointer）与装配失败降级
     seen_build: list[dict[str, Any]] = []
     fake_runnable = object()
-
-    def fake_build_job(*, llm, checkpointer=None):
-        seen_build.append({"llm": llm, "checkpointer": checkpointer})
-        return types.SimpleNamespace(runnable=fake_runnable)
 
     real_open = checkpointer.open_checkpointer
 
@@ -565,30 +561,43 @@ async def test_init_shutdown_restart_wiring_and_progress_sse(env, monkeypatch):
         return await real_open(str(tmp_path / "cp.db"))
 
     async def fake_main_build(*, checkpointer):
+        seen_build.append({"checkpointer": checkpointer})
         a = _DummyMainAgent()
         return types.SimpleNamespace(
             owner=a,
             member=a,
-            owner_experts=("KnowledgeAgent", "MediaAgent", "MapAgent", "CodeAgent"),
-            member_experts=("KnowledgeAgent", "MediaAgent", "MapAgent", "CodeAgent"),
+            owner_experts=("KnowledgeAgent", "MediaAgent", "MapAgent"),
+            member_experts=("KnowledgeAgent", "MediaAgent", "MapAgent"),
+            job_build=types.SimpleNamespace(runnable=fake_runnable),
+        )
+
+    async def fake_main_build_degraded(*, checkpointer):
+        a = _DummyMainAgent()
+        return types.SimpleNamespace(
+            owner=a,
+            member=a,
+            owner_experts=("KnowledgeAgent", "MediaAgent", "MapAgent"),
+            member_experts=("KnowledgeAgent", "MediaAgent", "MapAgent"),
+            job_build=None,
         )
 
     monkeypatch.setattr(chat_service.startup, "run_global_database_init", lambda: None)
     monkeypatch.setattr(chat_service.models, "validate_required_keys", lambda: None)
     monkeypatch.setattr(checkpointer, "open_checkpointer", open_tmp)
     monkeypatch.setattr(chat_service.orchestrator, "build_main_agents", fake_main_build)
-    monkeypatch.setattr(job_agent, "build_job_agent_runnable", fake_build_job)
 
     await chat_service.init_service()
     assert len(seen_build) == 1 and seen_build[0]["checkpointer"] is chat_state._checkpointer
+    assert chat_state._member_code_enabled is True
     assert job_service.get_job_service()._agent is fake_runnable
     assert job_service.get_job_service()._checkpointer is chat_state._checkpointer
 
-    # 装配失败只降级不拖垮 init_service
+    # job_build 为 None（如装配失败）时按无代码能力降级，不拖垮 init_service
     await chat_service.shutdown_service()
-    monkeypatch.setattr(job_agent, "build_job_agent_runnable", lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(chat_service.orchestrator, "build_main_agents", fake_main_build_degraded)
     await chat_service.init_service()
     assert chat_service.is_initialized() is True
+    assert chat_state._member_code_enabled is False
     assert job_service.get_job_service()._agent is None
     await chat_service.shutdown_service()
 

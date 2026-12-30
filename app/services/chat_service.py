@@ -375,20 +375,13 @@ async def init_service() -> None:
     logger.info(
         f"⏰ [chat_service] 定时任务：{'已启用' if chat_state._agents.get('scheduled') is not None else '未启用'}"
     )
-    # 以真正编译出来的结果为准，不要自己再算一遍门控
-    chat_state._member_code_enabled = "CodeAgent" in built.member_experts
+    # 以 build_main_agents 实际装配出的后台 job agent 为准，不要自己再算一遍门控
+    chat_state._member_code_enabled = built.job_build is not None
     code_label = "云端 CodeAgent（owner 与 member 共用）"
     if chat_state._member_code_enabled:
+        job_service.configure(built.job_build.runnable, checkpointer=saver)
         logger.info(f"☁️ [chat_service] {code_label}：已启用（Modal）")
-        try:
-            from app.agents import job_agent
-
-            job_build = job_agent.build_job_agent_runnable(llm=models.worker_llm, checkpointer=saver)
-            job_service.configure(job_build.runnable, checkpointer=saver)
-            logger.info("🛠️ [chat_service] 后台 job agent：已装配")
-        except Exception as e:
-            job_service.configure(None, checkpointer=None)
-            logger.exception(f"[ERROR] 后台 job agent 装配失败，已降级: {e}")
+        logger.info("🛠️ [chat_service] 后台 job agent：已装配")
     else:
         job_service.configure(None, checkpointer=None)
         try:
@@ -588,12 +581,7 @@ async def _stop_current_turn(user_id: str) -> tuple[str, int]:
         # 标记放在中止完成之后的话，补充拿到锁时看不到它，会在 /stop 之后又开一轮
         handle.discarded_followups += _abandon_queued_followups(handle)
         handle.task.cancel()
-    if handle.source != "scheduled":
-        # 只中断该用户当前会话的云端命令（起守护线程，立即返回）
-        try:
-            modal_sandbox.interrupt_session_nowait(user_id, handle.session_id)
-        except Exception as e:
-            logger.warning(f"⚠️ [/stop] 中断云端沙箱失败 (非致命): {e}", exc_info=True)
+    # 主管不执行沙箱命令，停止回合不再中断沙箱（沙箱命令由后台 job 自己管理）
     # 不用 wait_for：它超时会再取消一次
     await asyncio.wait({handle.task}, timeout=config.AGENT_STOP_WAIT_SECONDS)
     return ("stopped" if handle.task.done() else "timeout"), 0

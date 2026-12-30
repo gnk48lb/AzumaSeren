@@ -1402,7 +1402,7 @@ async def test_c10a_reply_wrappers_keep_files():
             cs._current_turns.pop(MEMBER.user_id, None)
             dummy.cancel()
         assert r.text == "已先中止正在运行的任务。已重置" and r.files == expected, r
-        assert [e[:2] for e in v.calls("modal.interrupt")] == [("modal.interrupt", MEMBER.user_id)]
+        assert v.calls("modal.interrupt") == []
 
 
 async def test_c10b_switch_output_unchanged():

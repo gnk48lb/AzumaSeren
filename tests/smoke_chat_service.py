@@ -974,14 +974,14 @@ async def test_o5_stop_during_approval_resume():
 
 
 async def test_o6_kill_primitives_triggered():
-    """O6 cloud 下 /stop 触发 modal_sandbox.interrupt_session_nowait，且在 cancel 之后调用。"""
+    """O6 S1-6 后主管回合 /stop 不再触发沙箱 interrupt_session_nowait（沙箱命令由后台 job 管理）。"""
     root, fam, mm = await _install([AIMessage(content="慢回复"), AIMessage(content="后续")], [FA_DONE], delay=1.2)
     with _ModalSpy() as spy:
         turn = asyncio.create_task(cs.process_message("慢", identity=ID))
         stop_reply, _ = await _stop_after(0.3)
         await turn
         await cs.process_message("/stop", identity=ID)
-    assert len(spy.named("interrupt_session_nowait")) == 1
+    assert spy.named("interrupt_session_nowait") == []
     assert "已中止" in stop_reply.text and "宿主机命令" not in stop_reply.text, stop_reply.text
     mm.delay = 0.0
     await asyncio.sleep(1.3)
@@ -1390,6 +1390,7 @@ async def test_p14_init_and_shutdown_service():
             member=mk("m"),
             owner_experts=("FileAgent",),
             member_experts=("KnowledgeAgent", "MediaAgent", "MapAgent"),
+            job_build=None,
         )
 
     checkpointer.open_checkpointer = open_tmp
@@ -1536,13 +1537,13 @@ async def test_q2_kill_primitives_owner_only():
         await asyncio.sleep(0.25)
         assert "已中止" in (await _say(MEMBER_A, "/stop")).text and await member_turn is None
         assert not owner_turn.done()
-        assert [c[1][0] for c in spy.named("interrupt_session_nowait")] == [MEMBER_A.user_id]
+        assert spy.named("interrupt_session_nowait") == []
         stop = await _say(ID, "/stop")
         assert "已中止" in stop.text and "宿主机命令" not in stop.text, stop.text
         assert await owner_turn is None
-        assert [c[1][0] for c in spy.named("interrupt_session_nowait")] == [MEMBER_A.user_id, OWNER]
+        assert spy.named("interrupt_session_nowait") == []
         assert "没有正在运行" in (await _say(ID, "/stop")).text
-        assert len(spy.named("interrupt_session_nowait")) == 2
+        assert spy.named("interrupt_session_nowait") == []
     await asyncio.sleep(1.2)
 
 
@@ -1585,7 +1586,7 @@ async def test_q4_block_and_stop_all_turns():
         await cs._stop_all_turns()
     assert await owner_turn is None and await b_turn is None
     assert cs._current_turns == {}
-    assert {c[1][0] for c in spy.named("interrupt_session_nowait")} == {OWNER, MEMBER_B.user_id}
+    assert spy.named("interrupt_session_nowait") == []
     await asyncio.sleep(1.1)
 
 
@@ -1655,7 +1656,7 @@ async def test_r1_reset_hook():
 
 
 async def test_r2_stop_hook():
-    """R2 cloud 下 owner 与 member 的 /stop 都只调用各自会话的 interrupt_session_nowait 一次。"""
+    """R2 S1-6 后主管回合 /stop 不再调用 interrupt_session_nowait（由后台 job 自行管理沙箱中断）。"""
     await _install_two_graphs(
         [AIMessage(content="owner慢回复")], [AIMessage(content="member慢回复")], owner_delay=1.2, member_delay=1.2
     )
@@ -1663,23 +1664,19 @@ async def test_r2_stop_hook():
         member_turn, other_turn = _start(MEMBER_A, "A 慢问题"), _start(MEMBER_B, "B 慢问题")
         owner_turn = _start(ID, "owner 慢问题")
         await asyncio.sleep(0.4)
-        handle_sid = cs._current_turns[MEMBER_A.user_id].session_id
-        owner_handle_sid = cs._current_turns[OWNER].session_id
         stop = await _say(MEMBER_A, "/stop")
         assert "已中止" in stop.text and await member_turn is None
-        hooks = spy.named("interrupt_session_nowait")
-        assert len(hooks) == 1 and hooks[0][1] == (MEMBER_A.user_id, handle_sid), hooks
+        assert spy.named("interrupt_session_nowait") == []
         assert not owner_turn.done() and not other_turn.done()
-        spy.calls.clear()
         owner_stop = await _say(ID, "/stop")
         assert "已中止" in owner_stop.text and await owner_turn is None
-        assert [c[1] for c in spy.named("interrupt_session_nowait")] == [(OWNER, owner_handle_sid)]
+        assert spy.named("interrupt_session_nowait") == []
         assert (await other_turn).text.endswith("member慢回复")
     await asyncio.sleep(1.3)
 
 
 async def test_r3_failed_turn_interrupts_member_sandbox():
-    """R3 cloud 下 member 与 owner 回合超时都调用 interrupt_session_nowait 恰好一次；/stop 引起的失败不重复。"""
+    """R3 S1-6 后主管回合超时或 /stop 都不再调用 interrupt_session_nowait。"""
     await _install_two_graphs([AIMessage(content="o")], [AIMessage(content="m")], owner_delay=1.5, member_delay=1.5)
     old_timeout = config.AGENT_TURN_TIMEOUT_SECONDS
     try:
@@ -1687,22 +1684,18 @@ async def test_r3_failed_turn_interrupts_member_sandbox():
             config.AGENT_TURN_TIMEOUT_SECONDS = 0.4
             reply = await _say(MEMBER_A, "A 的超时问题")
             assert "还没完成" in reply.text, reply.text
-            sid = _sid(MEMBER_A.user_id)
-            hooks = spy.named("interrupt_session_nowait")
-            assert len(hooks) == 1 and hooks[0][1] == (MEMBER_A.user_id, sid), hooks
+            assert spy.named("interrupt_session_nowait") == []
 
             config.AGENT_TURN_TIMEOUT_SECONDS = old_timeout
-            spy.calls.clear()
             turn = _start(MEMBER_A, "A 的慢问题")
             await asyncio.sleep(0.3)
             await _say(MEMBER_A, "/stop")
             assert await turn is None
-            assert len(spy.named("interrupt_session_nowait")) == 1, "/stop 引起的失败只调用一次（不重复）"
+            assert spy.named("interrupt_session_nowait") == []
 
             config.AGENT_TURN_TIMEOUT_SECONDS = 0.4
-            spy.calls.clear()
             await _say(ID, "owner 的超时问题")
-            assert [c[1] for c in spy.named("interrupt_session_nowait")] == [(OWNER, _sid(OWNER))]
+            assert spy.named("interrupt_session_nowait") == []
     finally:
         config.AGENT_TURN_TIMEOUT_SECONDS = old_timeout
     await asyncio.sleep(1.6)
@@ -1728,7 +1721,7 @@ async def test_r4_block_recycles_sandboxes():
         ), reply.text
         assert await turn is None
         order = [c[0] for c in spy.calls]
-        assert order == ["interrupt_session_nowait", "reset_user"], order
+        assert order == ["reset_user"], order
         hooks = spy.named("reset_user")
         assert hooks[0][1] == (MEMBER_A.user_id,) and hooks[0][2] != spy.loop_thread, (
             "reset_user 在事件循环线程之外执行"
@@ -1820,8 +1813,14 @@ async def _init_service_with_member_experts(member_experts, scheduled=None):
             if scheduled is not None
             else {}
         )
+        job_build = types.SimpleNamespace(runnable=object()) if "CodeAgent" in member_experts else None
         return types.SimpleNamespace(
-            owner=mk("o"), member=mk("m"), owner_experts=("FileAgent",), member_experts=member_experts, **extra
+            owner=mk("o"),
+            member=mk("m"),
+            owner_experts=("FileAgent",),
+            member_experts=member_experts,
+            job_build=job_build,
+            **extra,
         )
 
     checkpointer.open_checkpointer, cs.models.validate_required_keys, cs.orchestrator.build_main_agents = (

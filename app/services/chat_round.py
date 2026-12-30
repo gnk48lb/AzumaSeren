@@ -15,7 +15,7 @@ from langgraph.types import Command
 
 from app import config
 from app.agents import prompts
-from app.infra import checkpointer, job_store, modal_sandbox, session_store
+from app.infra import checkpointer, job_store, session_store
 from app.memory import extractor, injector
 from app.runtime import cli_logger, hitl, image_stash, outbox, progress, steering, turn_info
 from app.services import (
@@ -267,13 +267,6 @@ async def wake(session_id: str, *, turn_start: float | None = None, raw_id: str 
                     sem.release()
         except (Exception, asyncio.CancelledError) as e:
             reason, detail = _failure_reason(e, user_id)
-            if reason != "user_stop":
-                # 超时 / 递归上限 / 异常 / 非 /stop 的取消：已经在云端沙箱里起了的命令不会因为 asyncio 任务被取消而停下（它跑在线程里）。
-                # user_stop 已由 _stop_current_turn 处理，不重复
-                try:
-                    modal_sandbox.interrupt_session_nowait(user_id, session_id)
-                except Exception as hook_err:
-                    logger.warning(f"⚠️ 警告：中断云端沙箱失败 (非致命): {hook_err}", exc_info=True)
             try:
                 store.emit_event(session_id, "turn_failed", {"reason": reason, "detail": detail})
                 for rest in pending[failed_at + 1 :]:

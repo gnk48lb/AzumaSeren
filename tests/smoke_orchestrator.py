@@ -41,7 +41,6 @@ from langgraph.checkpoint.memory import MemorySaver  # noqa: E402
 from _fake_modal import FakeModal  # noqa: E402
 from app import config  # noqa: E402
 from app.agents import orchestrator  # noqa: E402
-from app.agents.experts import code_agent  # noqa: E402
 from app.agents.prompts import (  # noqa: E402
     CLOUD_MAIN_AGENT_PROMPT,
     CLOUD_MAIN_AGENT_PROMPT_CODE,
@@ -213,23 +212,26 @@ def _assert_sched_prompt(sched_prompt, base_prompt):
 
 
 def _build_member_capturing():
+    from app.agents import job_agent
+
     captured, built = {}, []
-    real_create, real_build = orchestrator.create_deep_agent, code_agent.build_member_code_agent_runnable
+    real_create, real_build = orchestrator.create_deep_agent, job_agent.build_job_agent_runnable
 
     def spy_create(*args, **kwargs):
-        captured.update(kwargs)
+        if not captured:
+            captured.update(kwargs)
         return _real_create(*args, **kwargs)
 
     def spy_build(*args, **kwargs):
         built.append(real_build(*args, **kwargs))
         return built[-1]
 
-    orchestrator.create_deep_agent, code_agent.build_member_code_agent_runnable = spy_create, spy_build
+    orchestrator.create_deep_agent, job_agent.build_job_agent_runnable = spy_create, spy_build
     try:
-        agent, experts = orchestrator._build_member_agent(MemorySaver())
+        main = asyncio.run(orchestrator.build_main_agents(checkpointer=MemorySaver()))
     finally:
-        orchestrator.create_deep_agent, code_agent.build_member_code_agent_runnable = real_create, real_build
-    return agent, experts, captured, (built[0] if built else None)
+        orchestrator.create_deep_agent, job_agent.build_job_agent_runnable = real_create, real_build
+    return main.member, main.member_experts, captured, (built[0] if built else None)
 
 
 def _build_member_capturing_plain():
@@ -237,7 +239,8 @@ def _build_member_capturing_plain():
     real_create = orchestrator.create_deep_agent
 
     def spy_create(*args, **kwargs):
-        captured.update(kwargs)
+        if not captured:
+            captured.update(kwargs)
         return _real_create(*args, **kwargs)
 
     orchestrator.create_deep_agent = spy_create
@@ -335,8 +338,8 @@ def test_f_startup_assertion():
     reached = []
     real_subs, real_create = orchestrator._member_subagents, orchestrator.create_deep_agent
 
-    def poisoned(code=None, *, files=False):
-        subs = real_subs(code, files=files)
+    def poisoned():
+        subs = real_subs()
         subs[0]["tools"] = [*subs[0]["tools"], _dummy_tool("run_host_command")]
         return subs
 
@@ -350,23 +353,20 @@ def test_f_startup_assertion():
 
 
 def test_i_member_graph_with_code():
+    from app.agents import job_agent
+
+    job_tool_names = ["spawn_job", "send_to_job", "stop_job", "list_jobs"]
     with _code_enabled():
         agent, experts, cap, build = _build_member_capturing()
         assert hasattr(agent, "ainvoke") and build is not None
-        assert experts == (*MEMBER_ORDER, "CodeAgent"), experts
+        assert experts == tuple(MEMBER_ORDER), experts
         assert cap["system_prompt"] is (
             CLOUD_MAIN_AGENT_PROMPT_CODE_FILES if config.file_delivery_active() else CLOUD_MAIN_AGENT_PROMPT_CODE
         )
-        assert [t.name for t in cap["tools"]] == _SUPERVISOR_BASE_TOOLS
+        assert [t.name for t in cap["tools"]] == _SUPERVISOR_BASE_TOOLS + job_tool_names
         subs = cap["subagents"]
-        assert [_name(s) for s in subs] == [*MEMBER_ORDER, "CodeAgent"]
-        pre = [s for s in subs if "runnable" in s]
-        assert len(pre) == 1 and pre[0]["name"] == "CodeAgent" and pre[0]["runnable"] is build.runnable
-        want_desc = (
-            code_agent.CLOUD_CODE_DESCRIPTION if config.file_delivery_active() else code_agent.MEMBER_DESCRIPTION
-        )
-        assert pre[0]["description"] == want_desc
-        assert build.tool_names == _CODE_TOOL_NAMES and "delete" not in build.tool_names
+        assert [_name(s) for s in subs] == MEMBER_ORDER and all("runnable" not in s for s in subs)
+        assert build.tool_names == job_agent.JOB_CODE_TOOL_NAMES and "delete" not in build.tool_names
         skills_route = cap["backend"].routes["/skills/"]
         assert isinstance(skills_route, ReadOnlyFilesystemBackend) and os.path.realpath(
             str(skills_route.cwd)
@@ -376,10 +376,10 @@ def test_i_member_graph_with_code():
 
     def boom(*args, **kwargs):
         boom_calls.append(1)
-        raise AssertionError("不可用时不应调用 CodeAgent 构建函数")
+        raise AssertionError("不可用时不应调用 job agent 构建函数")
 
-    real_build = code_agent.build_member_code_agent_runnable
-    code_agent.build_member_code_agent_runnable = boom
+    real_build = job_agent.build_job_agent_runnable
+    job_agent.build_job_agent_runnable = boom
     try:
         real_spec, real_version = importlib.util.find_spec, importlib.metadata.version
         variants = (
@@ -399,123 +399,99 @@ def test_i_member_graph_with_code():
                 assert modal_sandbox.member_code_status()[0] is False, label
                 _agent, experts, cap, build = _build_member_capturing_plain()
                 assert experts == tuple(MEMBER_ORDER) and build is None, (label, experts)
+                assert [t.name for t in cap["tools"]] == _SUPERVISOR_BASE_TOOLS, label
                 assert cap["system_prompt"] is CLOUD_MAIN_AGENT_PROMPT and all(
                     "runnable" not in s for s in cap["subagents"]
                 ), label
         assert boom_calls == []
     finally:
-        code_agent.build_member_code_agent_runnable = real_build
+        job_agent.build_job_agent_runnable = real_build
 
 
 def test_f2_strict_exception_for_vetted_code():
+    """新结构下主图禁止任何预编译子专家；job agent 构建物单独经 _assert_job_code_build 校验。"""
     from deepagents.backends import CompositeBackend, FilesystemBackend, StateBackend
+
+    from app.agents import job_agent
 
     check = orchestrator._assert_member_graph_safe
     sup = [orchestrator.knowledge_tools.get_current_time, *orchestrator.session_tools.TOOLS]
+    sup_jobs = [*sup, *orchestrator.job_tools.TOOLS]
+    subs = orchestrator._member_subagents()
 
     with _code_enabled(), tempfile.TemporaryDirectory() as other_dir:
-        build = code_agent.build_member_code_agent_runnable(
-            llm=models.worker_llm, system_prompt=code_agent.MEMBER_PROMPT
-        )
-        subs = orchestrator._member_subagents(build)
-        check(sup, subs, vetted_code=build)
-        check(sup, orchestrator._member_subagents(), vetted_code=build)
-        try:
-            check(sup, subs)
-            raise AssertionError("没有 vetted_code 时应拒绝预编译子专家")
-        except RuntimeError as e:
-            assert "member 图不允许预编译的子专家（无法检查其内部工具）" in str(
-                e
-            ) or "member 图含有不允许的专家" in str(e)
+        build = job_agent.build_job_agent_runnable(llm=models.worker_llm)
+        check(sup_jobs, subs, job_build=build)
+        check(sup, subs, job_build=None)
+        # 无 job_build 时挂派活工具 -> 拒绝
+        _expect_runtime_error(lambda: check(sup_jobs, subs, job_build=None))
+        # 主图里出现任何预编译子专家（含 CodeAgent）-> 拒绝
+        for bad_name in ("CodeAgent", "FileAgent"):
+            bad_subs = [*subs, {"name": bad_name, "description": "dup", "runnable": build.runnable}]
+            _expect_runtime_error(lambda: check(sup_jobs, bad_subs, job_build=build))
+            _expect_runtime_error(lambda: check(sup, bad_subs, job_build=None))
 
-        other = code_agent.build_member_code_agent_runnable(
-            llm=models.worker_llm, system_prompt=code_agent.MEMBER_PROMPT
-        )
         routes = dict(build.backend.routes)
         broken = {
-            "runnable 身份对不上": (orchestrator._member_subagents(other), build),
-            "名字不是 CodeAgent": (
-                [*orchestrator._member_subagents(build)[:-1], {**subs[-1], "name": "FileAgent"}],
+            "tool_names 多出 delete": dataclasses.replace(build, tool_names=build.tool_names | {"delete"}),
+            "tool_names 少一个": dataclasses.replace(build, tool_names=build.tool_names - {"grep"}),
+            "tool_names 少 submit_report": dataclasses.replace(build, tool_names=build.tool_names - {"submit_report"}),
+            "默认后端不是 ModalRoutedSandbox": dataclasses.replace(
+                build, backend=CompositeBackend(default=StateBackend(), routes=routes, artifacts_root="/_artifacts")
+            ),
+            "路由多出 /workspace/": dataclasses.replace(
                 build,
+                backend=CompositeBackend(
+                    default=build.backend.default,
+                    routes={**routes, "/workspace/": StateBackend()},
+                    artifacts_root="/_artifacts",
+                ),
             ),
-            "多一个预编译子专家": (
-                [*subs, {"name": "CodeAgent", "description": "dup", "runnable": build.runnable}],
+            "/skills/ 可写": dataclasses.replace(
                 build,
-            ),
-            "tool_names 多出 delete": (subs, dataclasses.replace(build, tool_names=build.tool_names | {"delete"})),
-            "tool_names 少一个": (subs, dataclasses.replace(build, tool_names=build.tool_names - {"grep"})),
-            "默认后端不是 ModalRoutedSandbox": (
-                subs,
-                dataclasses.replace(
-                    build, backend=CompositeBackend(default=StateBackend(), routes=routes, artifacts_root="/_artifacts")
+                backend=CompositeBackend(
+                    default=build.backend.default,
+                    artifacts_root="/_artifacts",
+                    routes={**routes, "/skills/": FilesystemBackend(root_dir=SKILLS_MEMBER_DIR, virtual_mode=True)},
                 ),
             ),
-            "路由多出 /workspace/": (
-                subs,
-                dataclasses.replace(
-                    build,
-                    backend=CompositeBackend(
-                        default=build.backend.default,
-                        routes={**routes, "/workspace/": StateBackend()},
-                        artifacts_root="/_artifacts",
-                    ),
-                ),
-            ),
-            "/skills/ 可写": (
-                subs,
-                dataclasses.replace(
-                    build,
-                    backend=CompositeBackend(
-                        default=build.backend.default,
-                        artifacts_root="/_artifacts",
-                        routes={**routes, "/skills/": FilesystemBackend(root_dir=SKILLS_MEMBER_DIR, virtual_mode=True)},
-                    ),
-                ),
-            ),
-            "/skills/ 指向其他目录": (
-                subs,
-                dataclasses.replace(
-                    build,
-                    backend=CompositeBackend(
-                        default=build.backend.default,
-                        artifacts_root="/_artifacts",
-                        routes={**routes, "/skills/": ReadOnlyFilesystemBackend(root_dir=other_dir, virtual_mode=True)},
-                    ),
-                ),
-            ),
-            "/_artifacts/ 不是 state": (
-                subs,
-                dataclasses.replace(
-                    build,
-                    backend=CompositeBackend(
-                        default=build.backend.default,
-                        artifacts_root="/_artifacts",
-                        routes={
-                            **routes,
-                            "/_artifacts/": FilesystemBackend(root_dir=SKILLS_MEMBER_DIR, virtual_mode=True),
-                        },
-                    ),
-                ),
-            ),
-            "声明式的 CodeAgent": (
-                [*subs[:-1], {"name": "CodeAgent", "description": "x", "system_prompt": "x", "tools": []}],
+            "/skills/ 指向其他目录": dataclasses.replace(
                 build,
+                backend=CompositeBackend(
+                    default=build.backend.default,
+                    artifacts_root="/_artifacts",
+                    routes={**routes, "/skills/": ReadOnlyFilesystemBackend(root_dir=other_dir, virtual_mode=True)},
+                ),
+            ),
+            "/_artifacts/ 不是 state": dataclasses.replace(
+                build,
+                backend=CompositeBackend(
+                    default=build.backend.default,
+                    artifacts_root="/_artifacts",
+                    routes={
+                        **routes,
+                        "/_artifacts/": FilesystemBackend(root_dir=SKILLS_MEMBER_DIR, virtual_mode=True),
+                    },
+                ),
             ),
         }
-        for label, (bad_subs, bad_build) in broken.items():
-            _expect_runtime_error(lambda: check(sup, bad_subs, vetted_code=bad_build))
+        for label, bad_build in broken.items():
+            _expect_runtime_error(lambda: check(sup_jobs, subs, job_build=bad_build))
             assert label
 
         for name in sorted(FORBIDDEN_TOOLS):
             bad = _dummy_tool(name)
-            _expect_runtime_error(lambda: check([*sup, bad], subs, vetted_code=build))
+            _expect_runtime_error(lambda: check([*sup_jobs, bad], subs, job_build=build))
             for i in range(len(MEMBER_ORDER)):
-                subs_x = orchestrator._member_subagents(build)
+                subs_x = orchestrator._member_subagents()
                 subs_x[i]["tools"] = [*subs_x[i]["tools"], bad]
-                _expect_runtime_error(lambda: check(sup, subs_x, vetted_code=build))
+                _expect_runtime_error(lambda: check(sup_jobs, subs_x, job_build=build))
 
 
 def test_k_member_graph_with_scheduler():
+    from app.agents import job_agent
+
+    job_tool_names = ["spawn_job", "send_to_job", "stop_job", "list_jobs"]
     with _scheduler_enabled():
         agent, experts, cap, build = _build_member_capturing()
         assert hasattr(agent, "ainvoke") and build is None and experts == tuple(MEMBER_ORDER)
@@ -528,7 +504,7 @@ def test_k_member_graph_with_scheduler():
         assert all("runnable" not in s for s in cap["subagents"])
         with _code_enabled():
             agent, experts, cap, build = _build_member_capturing()
-            assert build is not None and experts == (*MEMBER_ORDER, "CodeAgent")
+            assert build is not None and experts == tuple(MEMBER_ORDER)
             want = (
                 CLOUD_MAIN_AGENT_PROMPT_CODE_FILES_SCHED
                 if config.file_delivery_active()
@@ -539,8 +515,8 @@ def test_k_member_graph_with_scheduler():
             _assert_sched_prompt(cap["system_prompt"], base)
             for word in _CODE_FORBIDDEN_WORDS:
                 assert word not in cap["system_prompt"]
-            assert [t.name for t in cap["tools"]] == _SUPERVISOR_BASE_TOOLS + _SCHEDULE_TOOL_NAMES
-            assert build.tool_names == _CODE_TOOL_NAMES
+            assert [t.name for t in cap["tools"]] == _SUPERVISOR_BASE_TOOLS + job_tool_names + _SCHEDULE_TOOL_NAMES
+            assert build.tool_names == job_agent.JOB_CODE_TOOL_NAMES
 
 
 def test_k2_scheduler_prompt_constants():
@@ -611,10 +587,11 @@ def test_l_scheduled_graph():
         "member_experts",
         "scheduled",
         "scheduled_experts",
+        "job_build",
     ]
     legacy = orchestrator.MainAgents(1, 2, ("a",), ("b",))
-    assert legacy.scheduled is None and legacy.scheduled_experts == ()
-    assert _agents.scheduled is None and _agents.scheduled_experts == ()
+    assert legacy.scheduled is None and legacy.scheduled_experts == () and legacy.job_build is None
+    assert _agents.scheduled is None and _agents.scheduled_experts == () and _agents.job_build is None
     with _scheduler_enabled():
         built = asyncio.run(orchestrator.build_main_agents())
     assert built.scheduled is not None and built.scheduled_experts == tuple(MEMBER_ORDER)

@@ -28,7 +28,7 @@ from app.infra import job_store, modal_sandbox, session_store
 from app.infra.sandbox_types import SandboxUnavailable
 from app.runtime import cli_logger, job_context, outbox, trace_recorder
 from app.services import job_delivery
-from app.tools import code_tools, job_report_tools
+from app.tools import code_tools, job_report_tools, job_tools
 from app.utils import logctx, redact
 from app.utils.context import RequestContext, reset_request_context, set_request_context
 from app.utils.files import format_file_size
@@ -275,10 +275,6 @@ def _format_event_line(ev: session_store.SessionEvent) -> str | None:
     return None
 
 
-def _norm_lines(text: str) -> set[str]:
-    return {" ".join(line.split()) for line in str(text or "").splitlines() if line.strip()}
-
-
 def _collect_recent_conversation(
     sessions: session_store.SessionStore,
     session_id: str,
@@ -315,14 +311,13 @@ def _collect_recent_conversation(
         return []
 
     req_norm = " ".join(str(request_text or "").split())
-    req_lines = _norm_lines(request_text)
     while events:
         tail = events[-1]
         if tail.type != "user_message":
             break
         p = tail.payload if isinstance(tail.payload, dict) else {}
         tail_norm = " ".join(str(p.get("text") or "").split())
-        if tail_norm and (tail_norm == req_norm or tail_norm in req_lines):
+        if tail_norm and req_norm and tail_norm in req_norm:
             events.pop()
             continue
         break
@@ -620,6 +615,14 @@ class JobService:
     def is_turn_active(self, turn_id: str) -> bool:
         return str(turn_id) in self._active_turns
 
+    def is_scheduler_ready(self) -> bool:
+        return (
+            not self._stopping
+            and self._agent is not None
+            and self._sched_task is not None
+            and not self._sched_task.done()
+        )
+
     def notify(self) -> None:
         """线程安全地唤醒调度循环（可从工作线程或 job_store 变更监听回调调用）。"""
         loop = self._loop
@@ -693,6 +696,8 @@ class JobService:
             self._recover_and_purge(store)
         store.add_change_listener(self.notify)
         self._listener_store = store
+        job_tools.set_cancel_handler(self.cancel_job_status)
+        job_tools.set_scheduler_ready_check(self.is_scheduler_ready)
         if self._agent is not None:
             self._sched_task = asyncio.create_task(
                 self._schedule_loop(),
@@ -826,6 +831,8 @@ class JobService:
     async def shutdown(self, *, timeout: float = _STOP_WAIT_SECONDS) -> None:
         """停机：在沙箱池关闭之前调用。不处理 queued、跳过轮转、不打断已进入收尾的 job。"""
         self._stopping = True
+        job_tools.set_cancel_handler(None)
+        job_tools.set_scheduler_ready_check(None)
         if self._listener_store is not None:
             self._listener_store.remove_change_listener(self.notify)
             self._listener_store = None
@@ -1351,9 +1358,15 @@ def turn_finished(turn_id: str) -> None:
     _service.turn_finished(turn_id)
 
 
+def is_scheduler_ready() -> bool:
+    return _service.is_scheduler_ready()
+
+
 def reset_for_tests() -> None:
     """清理模块级单例状态（仅测试用）。"""
     global _service
+    job_tools.set_cancel_handler(None)
+    job_tools.set_scheduler_ready_check(None)
     if _service._listener_store is not None:
         _service._listener_store.remove_change_listener(_service.notify)
     _service = JobService()
