@@ -303,10 +303,10 @@ async def test_submit_message_dedup_order_validation_and_source(web_env, monkeyp
     sub = web_hub.get_hub().subscribe(MEMBER_A_OID, s1.id)
 
     async with _client(app, token=token_a) as client:
-        # 1. 缺 client_msg_id / 斜杠命令（含 /stop） / 空白文本 -> 422
+        # 1. 缺 client_msg_id / 其他斜杠命令 / 空白文本 -> 422（无图 /stop 与 /stop n 放行）
         r_no_id = await client.post("/api/messages", json={"session_id": s1.id, "text": "hi"}, headers=_headers())
         assert r_no_id.status_code == 422
-        for cmd in ("/new", "/stop", "/reset"):
+        for cmd in ("/new", "/reset", "/jobs"):
             r_cmd = await client.post(
                 "/api/messages",
                 json={"session_id": s1.id, "client_msg_id": f"cmd-{cmd}", "text": cmd},
@@ -318,6 +318,46 @@ async def test_submit_message_dedup_order_validation_and_source(web_env, monkeyp
             "/api/messages", json={"session_id": s1.id, "client_msg_id": "blank-1", "text": "   "}, headers=_headers()
         )
         assert r_blank.status_code == 422
+
+        # 1b. 无图 /stop 与 /stop n 在非活动会话也能受理（202），notice 发回该会话；别人的会话仍返 404；带图 /stop 仍 422
+        s_inactive = s.create_session("非活动", user_id=MEMBER_A_OID, activate=False)
+        s_other = s.create_session("他人", user_id=MEMBER_B_OID)
+        sub_inactive = web_hub.get_hub().subscribe(MEMBER_A_OID, s_inactive.id)
+        try:
+            for stop_text, cid in (("/stop", "stop-1"), ("/stop #2", "stop-2")):
+                r_stop = await client.post(
+                    "/api/messages",
+                    json={"session_id": s_inactive.id, "client_msg_id": cid, "text": stop_text},
+                    headers=_headers(),
+                )
+                assert r_stop.status_code == 202
+            await _flush_background_tasks()
+            inactive_evs = [e for e in _drain_queue(sub_inactive) if e is not None]
+            assert [e.event for e in inactive_evs] == ["progress", "notice", "progress", "notice"]
+            assert [e.data["client_msg_id"] for e in inactive_evs if e.event == "notice"] == ["stop-1", "stop-2"]
+            assert seen_calls == [("/stop", None), ("/stop #2", None)]
+            assert _drain_queue(sub) == []
+            seen_calls.clear()
+            seen_running_source.clear()
+            reset_calls.clear()
+        finally:
+            web_hub.get_hub().unsubscribe(sub_inactive)
+
+        r_other_stop = await client.post(
+            "/api/messages",
+            json={"session_id": s_other.id, "client_msg_id": "stop-other", "text": "/stop"},
+            headers=_headers(),
+        )
+        assert r_other_stop.status_code == 404
+
+        r_stop_img = await client.post(
+            "/api/messages",
+            data={"session_id": s1.id, "client_msg_id": "stop-img", "text": "/stop"},
+            files={"images": ("a.png", b"\x89PNG\r\n\x1a\n" + b"0" * 16, "image/png")},
+            headers={"Origin": HTTPS_ORIGIN},
+        )
+        assert r_stop_img.status_code == 422
+        assert r_stop_img.json() == {"error": "command_not_allowed", "message": "该命令请在 QQ 使用"}
 
         # 2. 正常受理 -> 202 + progress + non-persisted notice + reset_progress_sink
         r_ok = await client.post(

@@ -166,8 +166,8 @@
 - **上传体积控制**：先检查 `Content-Length` 超限直接 `413 payload_too_large`；再流式读取并累计字节数，累计超限立即中断并返回 `413 payload_too_large`（防止缺失或伪造 `Content-Length`）。
 - 上传的图片校验后转为 `data:` URI 列表传给 `process_message(image_url=[...])`；下载/校验/图片处理失败走 SSE `notice`（含对应 `client_msg_id`）通知前端。
 - **斜杠命令拦截**：
-  - 前端拦截精确 `/stop`，改调 `POST /api/stop`；
-  - 后端经 `chat_commands.is_slash_command(text)` 检查，除前端拦截的 `/stop` 外，其余斜杠命令一律返回 `422`：
+  - 输入框里的 `/stop`、`/stop n`（或 `/stop #n`）不再由前端改调 `POST /api/stop`，直接走 `POST /api/messages`（不带图片），与 QQ 语义一致（停当前回合和本用户全部后台任务，或只停 `#n`）；在哪个会话里发都生效（跳过活动会话 `409` 检查，会话归属与存在性照查，别人的会话仍返 `404`），结果经 SSE `notice` 发回发送它的会话；前端不激活会话、不创建待发气泡；
+  - 其余斜杠命令（以及带图片的 `/stop`）经 `chat_commands.is_slash_command(text)` 检查后一律返回 `422`：
     ```json
     {"error": "command_not_allowed", "message": "该命令请在 QQ 使用"}
     ```
@@ -198,7 +198,7 @@
 ### 5.8 `POST /api/stop`
 - 需鉴权 + CSRF。
 - 请求体（`StopRequest`）：`{"session_id": "..."}`。
-- **作用域**：仅当 `running_turn(uid)` 存在且 `running.session_id == body.session_id` 时才调用 `stop_turn(uid)`；否则不中断其他会话的回合，直接返回 `{"status": "idle"}`。
+- **作用域**：仅停止按钮调用；仅当 `running_turn(uid)` 存在且 `running.session_id == body.session_id` 时中止当前回合及其排队插话，**不影响任何后台任务**（否则返回 `{"status": "idle"}`）。停止后台任务请发 `/stop` 或 `/stop n`（走 `POST /api/messages`）。
 - 响应 `200`（`StopResponse`）：`{"status": "idle" | "stopped" | "timeout"}`。
 
 ### 5.9 `GET /api/sessions/{sid}/stream?after_seq=`

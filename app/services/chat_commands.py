@@ -69,6 +69,12 @@ def is_slash_command(text: str) -> bool:
     return _parse_command(text) is not None
 
 
+def is_stop_command(text: str) -> bool:
+    """判断文本是否为 /stop 命令（含 /stop n、/stop #n 等带参数写法）。"""
+    parsed = _parse_command(text)
+    return parsed is not None and parsed[0] == "/stop"
+
+
 async def _cmd_new(title: str, turn_start: float, identity: Identity) -> ChatReply:
     uid = identity.user_id
     store = session_store.get_store()

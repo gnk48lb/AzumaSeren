@@ -15,6 +15,7 @@ import {
   applyActiveSession,
   applyJobEvent,
   createPendingMessage,
+  isStopCommandText,
   latestMessageSeq,
   markPendingAccepted,
   mergeMessages,
@@ -409,6 +410,18 @@ export function App() {
     setErrorBanner(null);
     let clientMsgId: string | null = null;
     try {
+      // /stop 与 /stop n 按用户生效：用当前选中的会话发送，不激活会话、不建待发气泡，结果经 SSE notice 发回该会话
+      if (isStopCommandText(text) && images.length === 0) {
+        const stopSid = selectedSessionId ?? activeSessionId;
+        if (!stopSid) return false;
+        await api.sendJsonMessage({
+          session_id: stopSid,
+          client_msg_id: makeClientMsgId(),
+          text,
+        });
+        return true;
+      }
+
       let targetSid = activeSessionId;
       if (!targetSid) {
         const created = await api.createSession("");

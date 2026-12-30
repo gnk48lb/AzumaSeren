@@ -413,7 +413,7 @@ async def test_stop_job_number_finalizing_idle_jobs_and_discarded_followups(env)
 
 
 async def test_web_stop_matches_stop_semantics(env):
-    """Web /api/stop：无回合但有 job 时停止 job 并返 stopped + notice；有回合时丢弃插话发 notice。"""
+    """Web /api/stop（停止按钮）：仅停匹配会话的当前回合，不影响后台任务；job 继续运行并完成交付。"""
     jstore, sstore = env["jstore"], env["sstore"]
     s1 = sstore.create_session("w1", user_id=OWNER_USER_ID).id
     s2 = sstore.create_session("w2", user_id=OWNER_USER_ID, activate=False).id
@@ -423,15 +423,35 @@ async def test_web_stop_matches_stop_semantics(env):
     headers = {"Origin": "http://testserver", "Content-Type": "application/json"}
 
     started = asyncio.Event()
+    release_job = asyncio.Event()
 
     async def handler(_text, _cfg):
         started.set()
-        await asyncio.sleep(30)
-        return {"messages": []}
+        await release_job.wait()
+        run = job_context.current()
+        assert run is not None
+        run.try_set_report(job_context.JobReport(user_reply="后台任务顺利完成", status="done"))
+        return {"messages": [AIMessage(content="ok")]}
 
     job_service.configure(_FuncAgent(handler))
     job_service.start()
-    sub = web_hub.get_hub().subscribe(OWNER_USER_ID, s2)
+    cancelled = asyncio.Event()
+
+    async def _slow_turn():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    turn_task = asyncio.create_task(_slow_turn())
+    chat_state._current_turns[OWNER_USER_ID] = chat_service._TurnHandle(
+        task=turn_task,
+        session_id=s1,
+        user_id=OWNER_USER_ID,
+        started_at=time.monotonic(),
+        source="web",
+    )
     try:
         j_web = _mk_job(jstore, s1, user_id=OWNER_USER_ID, channel="web", title="后台图", target_id="")
         await asyncio.wait_for(started.wait(), timeout=5.0)
@@ -440,15 +460,32 @@ async def test_web_stop_matches_stop_semantics(env):
             base_url="http://testserver",
             cookies={_web_app.cookie_name(): token},
         ) as client:
-            r = await client.post("/api/stop", json={"session_id": s2}, headers=headers)
-            assert r.status_code == 200
-            assert StopResponse.model_validate(r.json()).status == "stopped"
-        await _wait_until(lambda: jstore.get_job(j_web.id).status == "cancelled")
-        ev = sub.queue.get_nowait()
-        assert ev is not None and ev.event == "notice"
-        assert f"已停止任务 #{j_web.number}" in ev.data["text"]
+            # 另一会话按停止按钮：既不停 s1 回合也不停后台任务
+            r_miss = await client.post("/api/stop", json={"session_id": s2}, headers=headers)
+            assert r_miss.status_code == 200
+            assert StopResponse.model_validate(r_miss.json()).status == "idle"
+            assert not turn_task.done() and jstore.get_job(j_web.id).status == "running"
+
+            # s1 按停止按钮：只停 s1 当前回合，后台任务继续运行
+            r_hit = await client.post("/api/stop", json={"session_id": s1}, headers=headers)
+            assert r_hit.status_code == 200
+            assert StopResponse.model_validate(r_hit.json()).status == "stopped"
+        assert cancelled.is_set()
+        assert jstore.get_job(j_web.id).status == "running"
+
+        release_job.set()
+        await _wait_until(lambda: jstore.get_job(j_web.id).status == "succeeded")
+        res_evs = [
+            e
+            for e in sstore.get_events(s1, types=(session_store.EVENT_JOB_RESULT,))
+            if e.event_key == f"job:{j_web.id}:result"
+        ]
+        assert len(res_evs) == 1 and "后台任务顺利完成" in res_evs[0].payload["text"]
     finally:
-        web_hub.get_hub().unsubscribe(sub)
+        chat_state._current_turns.pop(OWNER_USER_ID, None)
+        release_job.set()
+        if not turn_task.done():
+            turn_task.cancel()
         await job_service.shutdown()
 
 

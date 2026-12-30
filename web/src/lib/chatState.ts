@@ -80,6 +80,14 @@ export function removePendingForSession(pending: PendingMessage[], sessionId: st
   return pending.filter((item) => item.session_id !== sessionId);
 }
 
+/** 判断输入文本是否为 /stop 命令（含 /stop n、/stop #n），用于跳过前端待发气泡与会话激活。 */
+export function isStopCommandText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const first = trimmed.split(/\s+/, 1)[0].toLowerCase();
+  return first === "/stop";
+}
+
 function extractUserText(msg: Message): string {
   let text = "";
   for (const part of msg.parts) {

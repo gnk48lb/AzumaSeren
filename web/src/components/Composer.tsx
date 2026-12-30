@@ -123,11 +123,6 @@ export function Composer({
   const submitCurrent = async () => {
     if (sending) return;
     const trimmed = draft.trim();
-    if (trimmed === "/stop" && images.length === 0) {
-      setDraft("");
-      await onStop();
-      return;
-    }
     if (!trimmed && images.length === 0) return;
 
     const ok = await onSend(

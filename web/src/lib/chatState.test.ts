@@ -6,6 +6,7 @@ import {
   applyJobEvent,
   createPendingMessage,
   isRenderableMessage,
+  isStopCommandText,
   latestMessageSeq,
   markPendingAccepted,
   mergeMessages,
@@ -101,6 +102,18 @@ describe("advanceCursor & latestMessageSeq", () => {
   it("computes highest seq from messages list", () => {
     expect(latestMessageSeq([])).toBe(0);
     expect(latestMessageSeq([makeUserMessage(9, "a"), makeAssistantMessage(4, "b")])).toBe(9);
+  });
+});
+
+describe("isStopCommandText", () => {
+  it("matches /stop and /stop with arguments case-insensitively", () => {
+    expect(isStopCommandText("/stop")).toBe(true);
+    expect(isStopCommandText("  /STOP  3 ")).toBe(true);
+    expect(isStopCommandText("/stop #2")).toBe(true);
+    expect(isStopCommandText("/stopall")).toBe(false);
+    expect(isStopCommandText("/reset")).toBe(false);
+    expect(isStopCommandText("帮我 /stop")).toBe(false);
+    expect(isStopCommandText("   ")).toBe(false);
   });
 });
 

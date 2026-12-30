@@ -204,14 +204,8 @@ def _discarded_followups_note(count: int) -> str:
 async def stop_turn_detail(
     uid: str, *, session_id: str | None = None
 ) -> tuple[Literal["idle", "stopped", "timeout"], str]:
-    """中止指定用户当前匹配会话的回合，并取消本用户全部进行中的后台任务（与 /stop 语义一致）。
-    返回 (status, summary_text)；无 job 受影响且无丢弃插话时 summary_text 为空串。"""
-    job_results: list[tuple[job_store.Job, job_service.CancelResult]] = []
-    try:
-        job_results = job_service.cancel_user_jobs(uid)
-    except Exception as e:
-        logger.warning(f"⚠️ [stop_turn] 取消后台任务失败 (非致命): {type(e).__name__}")
-
+    """仅中止指定用户当前匹配会话的回合及其排队插话，不影响任何后台任务（供网页停止按钮 POST /api/stop 使用）。
+    返回 (status, summary_text)；无丢弃插话时 summary_text 为空串。"""
     handle = _current_turns.get(uid)
     turn_matches = (
         handle is not None and not handle.task.done() and (session_id is None or handle.session_id == session_id)
@@ -222,22 +216,17 @@ async def stop_turn_detail(
         turn_status, _killed = await _stop_current_turn(uid)
         discarded = handle.discarded_followups
 
-    summary_parts: list[str] = []
-    if discarded > 0:
-        summary_parts.append(_discarded_followups_note(discarded))
-    if job_results:
-        summary_parts.extend(job_commands.format_cancel_results(job_results))
-    summary = "\n".join(summary_parts)
+    summary = _discarded_followups_note(discarded) if discarded > 0 else ""
 
     if turn_status == "timeout":
         return "timeout", summary
-    if turn_status == "stopped" or any(st in ("cancelled", "finalizing") for _j, st in job_results):
+    if turn_status == "stopped":
         return "stopped", summary
     return "idle", summary
 
 
 async def stop_turn(uid: str, *, session_id: str | None = None) -> Literal["idle", "stopped", "timeout"]:
-    """中止指定用户当前运行中的回合及全部进行中的后台任务；传入 session_id 时仅当正在运行的回合匹配该会话才中止该回合。"""
+    """仅中止指定用户当前运行中的回合及其排队插话，不影响任何后台任务；传入 session_id 时仅当正在运行的回合匹配该会话才中止。"""
     status, _summary = await stop_turn_detail(uid, session_id=session_id)
     return status
 

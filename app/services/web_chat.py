@@ -680,7 +680,7 @@ async def activate_session(uid: str, session_id: str) -> ActivateSessionResponse
 
 
 async def stop_session_turn(uid: str, session_id: str) -> StopResponse:
-    """与 /stop 语义一致：仅当 running.session_id == session_id 时才中止回合，并取消本用户全部进行中的后台任务。"""
+    """仅停止按钮使用：当 running.session_id == session_id 时中止当前回合及其排队插话，不影响任何后台任务。"""
     status, summary = await chat_service.stop_turn_detail(uid, session_id=session_id)
     if summary:
         web_hub.get_hub().emit_notice(uid, session_id, summary)
@@ -833,12 +833,13 @@ async def _run_web_message(
     *,
     image_data_uris: tuple[str, ...] = (),
 ) -> None:
-    """后台执行网页消息：调用 process_message 紧邻前同步二次 peek，finally 必重置 sink 与 source。"""
+    """后台执行网页消息：普通消息紧邻前同步二次 peek，/stop 按用户生效跳过活动会话检查；finally 必重置 sink 与 source。"""
     uid = identity.user_id
     hub = web_hub.get_hub()
+    is_stop = chat_commands.is_stop_command(req.text) and not image_data_uris
     # 同步二次 peek 与 bind / 进入 process_message 之间不得有 await
     active_sid = session_store.get_store().peek_active_session_id(user_id=uid)
-    if active_sid != req.session_id:
+    if not is_stop and active_sid != req.session_id:
         _dedup_remove(dedup_key)
         hub.emit_notice(uid, req.session_id, _SESSION_CHANGED_NOTICE_TEXT, client_msg_id=req.client_msg_id)
         return
@@ -907,7 +908,8 @@ async def submit_message(
             duplicate=True,
         )
 
-    if chat_commands.is_slash_command(req.text):
+    is_stop = chat_commands.is_stop_command(req.text)
+    if chat_commands.is_slash_command(req.text) and (not is_stop or images):
         raise CommandNotAllowedError()
     if not req.text.strip() and not images:
         raise ValidationChatError("消息内容不能为空")
@@ -918,7 +920,7 @@ async def submit_message(
         if store.get_session(req.session_id, user_id=uid) is None:
             return "not_found", None, 0
         active_sid = store.peek_active_session_id(user_id=uid)
-        if active_sid != req.session_id:
+        if not is_stop and active_sid != req.session_id:
             return "session_changed", active_sid, 0
         return "ok", active_sid, store.last_seq(req.session_id)
 
