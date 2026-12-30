@@ -29,6 +29,7 @@ FILES = (
 EXPECTED = [
     ("agents/orchestrator.py", "Failed to register harness profile", "warning", True),
     ("agents/orchestrator.py", "MapAgent 没有任何高德工具", "warning", False),
+    ("agents/orchestrator.py", "后台 job agent 装配失败", "exception", False),
     ("agents/experts/code_agent.py", "SandboxOutputsMiddleware warning", "warning", True),
     ("runtime/progress.py", "已发送第", "info", False),
     ("runtime/progress.py", "进度推送失败（非致命", "warning", False),
