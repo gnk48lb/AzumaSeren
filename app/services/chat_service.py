@@ -9,10 +9,12 @@ process_message 只负责“写入入站事件 + wake(session_id)”，wake 不�
   （member 图在编译期就没有任何通往宿主机的专家），能力门控不靠运行时判断。
 - 每个用户一把锁：同一用户串行，不同用户互不阻塞；member 另有全局并发上限（信号量），owner 不占用。
 - 所有会话读写都带 user_id；wake 按会话归属设置 RequestContext，工具层的 require_owner() 靠它做纵深防御。
-- /stop 只中止发送者自己的那一轮；宿主机命令与 Docker 沙箱的终止原语是进程级全局的，只有 desktop 下 owner 的 /stop 才会触发。
-- member 的云端 CodeAgent（Modal 沙箱，按 (用户, 会话) 一个）的生命周期钩子都经 modal_sandbox 的模块属性调用：
-  /reset 终止当前会话的沙箱，/stop 与失败的回合只中断它自己会话里的命令，/block 回收该用户的全部沙箱，关闭服务时全部终止。
-  这些钩子都是尽力而为（失败只打印一行警告，不改变命令或回合的结果），desktop 下 owner 路径上没有任何 Modal 调用。
+- /stop 在用户锁之外运行，中止发送者自己的当前主管回合及本用户全部进行中的后台任务；/stop n（或 /stop #n）只停指定后台任务、不动当前回合。
+  网页端“停止当前回合”按钮（POST /api/stop）只停匹配会话的当前回合及其排队插话，不影响后台任务；在网页输入框发送 /stop 或 /stop n 与 QQ 一致。
+- 云端沙箱（Modal，按 (用户, 会话) 一个）的生命周期钩子都经 modal_sandbox 的模块属性调用：
+  主管不执行沙箱命令，因此主管回合的停止、超时与失败不再中断沙箱；只有取消或中止运行中的后台 job 时（见 job_service）才中断对应会话沙箱里的命令。
+  /reset 与 /archive 先取消该会话的后台任务并等待收尾，再终止当前会话的沙箱；/block 取消该用户的全部后台任务并回收其全部沙箱；关闭服务时先停后台任务再关沙箱池。
+  这些钩子都是尽力而为（失败只打印一行警告，不改变命令或回合的结果）。
 - 运行中插话（steering，仅 cloud 且 config.STEERING_ENABLED，两个条件每次调用时现读）：同一用户的锁被一轮普通对话占着时，
   普通消息不回忙提示，而是写进事件日志后站在锁外等（_queue_followup）；在途那一轮在步骤边界（app/runtime/steering.py 的中间件）
   或发前复查（_recheck_followups）把它并入后，它拿到锁时发现 processed_seq 已经覆盖自己，返回 None；没被并入的自己接管。

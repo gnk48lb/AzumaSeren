@@ -88,7 +88,7 @@ L0 Config & Utils    (app/config.py, app/utils/*)
 - **命名镜像**：`gnk48-python-ds:v2`（`MODAL_IMAGE_NAME`），由 `scripts/build_modal_image.py` 手动构建并发布一次，运行时只做 `Image.from_name`，绝不在运行时构建；依赖版本与 Docker 镜像共用 `deploy/sandbox/requirements.txt`。v2 在 v1 之上为“文件成果交付”（见 `.env.example` 里的 `CLOUD_FILE_DELIVERY_ENABLED` 一组，仅 cloud 生效）多装了 pandoc、WeasyPrint 的系统库、`pymupdf` / `pymupdf4llm` / `weasyprint`，并把 `deploy/sandbox/delivery/` 下的 7 个文件（`mdconv.py` Markdown→Word / HTML / PDF、`pdftool.py` PDF 工具箱、`office2md.py`、`safe_unzip.py`、两份 CSS、`make_reference_docx.py`）经 `add_local_file(copy=True)` 烘进 `/opt/delivery/`，构建期再用 `make_reference_docx.py` 现场生成 `reference.docx`（不进二进制文件）。不装 LibreOffice，所以没有 Word / PPT 转 PDF。采集与发送链路、提示词和技能见 2.16；回退到 v1 要把 `MODAL_IMAGE_NAME` 改回 `:v1`，并把 `CLOUD_FILE_DELIVERY_ENABLED` 设为 `false`（v1 镜像里没有 `/opt/delivery/` 与 pandoc，不关开关的话提示词会声称有这些能力）。
 - **`/skills/` 对 member 只读**：member 的 CodeAgent 有 `write_file` / `edit_file`，如果 `/skills/` 路由到可写的真实目录，member 就能改写 owner 的 Agent 之后会读的技能文件。所以 member 的技能目录物理分离为 `skills_member/`，并用 `ReadOnlyFilesystemBackend` 包装（写 / 改 / 删 / 上传一律返回只读错误，路径穿越被挡住）；owner 的 `skills/` 不被 member 图引用。
 - **产物**：沿用 `/work/outputs/` 的约定，图片自动发给用户。cloud 且 `CLOUD_FILE_DELIVERY_ENABLED` 打开（`config.file_delivery_active()`）时，`/work/outputs/` 顶层的成品文件（白名单扩展名）也会经 QQ 私聊发给用户，见 2.16；desktop 形态下的 member 与关闭开关时，非图片产物仍只报告、不导出。用户通过 QQ 上传的文件会被放进沙箱的 `/work/uploads/`，CodeAgent 直接读取。
-- **`/stop`**：member 的 `/stop` 只中断自己这个会话里正在跑的命令（默认“软杀”：只杀沙箱里我们自己起的命令进程、保留 `/work`，失败自动回退为终止沙箱；`MODAL_INTERRUPT_MODE=terminate` 可改为直接终止），不会触发宿主机 / Docker 的进程级终止原语，也不影响 owner 与其他 member。
+- **`/stop`**：`/stop` 中止发送者自己当前的主管回合**和本用户全部进行中的后台任务**（并中断正在运行的后台 job 对应会话的云端命令，默认“软杀”：只杀沙箱里我们自己起的命令进程、保留 `/work`，失败自动回退为终止沙箱；`MODAL_INTERRUPT_MODE=terminate` 可改为直接终止）；`/stop n`（或 `/stop #n`）只停任务 `#n`，不动当前回合。主管回合超时、出错或网页端点击“停止当前回合”按钮（仅停当前回合及其排队插话）不再中断沙箱，也不影响其他用户。
 - **审计与排查**：`storage/modal_audit.log`（5 MB × 3 轮转）记录创建 / 执行 / 终止 / 拒绝 / 熔断事件，用户与会话 ID 一律哈希，命令截断到 500 字符，不记录输出内容与任何凭证。每个沙箱打标签 `svc=gnk48`、`role=member-code`、`u=<用户哈希>`、`s=<会话哈希>`；没有启动时孤儿清理，手动用 `scripts/manage_modal_sandboxes.py list / kill`（见 5.5）。
 
 **数据隔离**
@@ -110,7 +110,7 @@ L0 Config & Utils    (app/config.py, app/utils/*)
   - `/export [序号|id前缀]`：把会话导出成一个 Markdown 文件（只支持 `.md`，没有 `.txt`），不带参数就是当前会话。只含你与机器人的对话主线（用户消息、助手回复、定时推送、上传文件的名字与大小、上下文重置标记），不含工具调用、专家汇报与授权问答；纯代码从事件日志渲染，**不调用任何模型**，也不写事件、不改会话的最后活跃时间、不动活动会话。时间按业务时区 `DEFAULT_TIMEZONE` 显示。QQ 里作为文件发出（先上传、再发一条文字、再发文件），CLI 里写进 `OUTBOX_DEBUG_DIR` 并打印路径；内容超过 `SESSION_EXPORT_MAX_BYTES`（默认 2 MiB）时只回说明、不发文件；没有可导出的对话时回“暂无可导出的对话记录”。
   - `/archive` 与 `/export` 都只在你自己的会话里解析：别人的会话（哪怕猜中完整 id）与不存在的会话，回复逐字一致；它们和 `/new`、`/switch` 一样在你的锁内执行，锁被占用时回忙提示，**不会**像 `/reset` 那样先中止在途任务。
   - `/reset`：只清空当前会话的对话上下文（含挂起的授权），**事件日志保留**；**只有 owner 的 `/reset` 才会重置本机 Docker 沙箱**（Docker 沙箱仍是进程级全局，`/new`、`/switch` 不会动它）；member 的 `/reset` 只终止自己当前会话的云端沙箱。任务正在运行时，`/reset` 会先中止你自己的当前任务（回复以“已先中止正在运行的任务。”开头），再执行清空。
-  - `/stop`：中止**你自己**正在运行的任务（语义见 2.11「中止（/stop）语义」）。它不等用户锁，任务运行期间也能立即生效；CLI 里任务运行期间同样可以输入 `/stop`。没有任务在跑时只回复“当前没有正在运行的任务。”。宿主机命令与 Docker 沙箱的终止原语是进程级全局的，只有 owner 的 `/stop` 才会触发；member 的 `/stop` 只取消自己那一轮（并中断自己会话里的云端命令），不会波及任何人。
+  - `/stop`：中止**你自己**当前的主管回合**和本用户全部进行中的后台任务**（语义见 2.11「中止（/stop）语义」）；`/stop <编号>`（如 `/stop #3`）只停指定任务、不动当前回合。它不等用户锁，任务运行期间也能立即生效；CLI 里任务运行期间同样可以输入 `/stop`。当前没有回合且没有进行中的后台任务时回复“当前没有正在运行的任务。”。网页端“停止当前回合”按钮（`POST /api/stop`）只停当前回合及其排队插话，不影响后台任务；输入框发 `/stop` 或 `/stop n` 与 QQ 一致。
   - `/whoami`：纯文本显示平台 ID、内部 ID、身份（管理员 / 成员）与 CodeAgent 后端（owner 为本机 Docker，member 为云端沙箱（Modal）或未启用）。
   - `/tasks [rm|pause|resume <序号|编号前缀>]`：查看与管理自己的定时任务（`rm` 别名 `del`）；owner 另可用 `/tasks all` 列出所有人的任务、用编号前缀管任何人的任务。开关关闭时回复“定时任务功能未启用。”，详见 2.12。
   - `/web` / `/web off`：仅 `DEPLOY_MODE=cloud` 且 `WEB_ENABLED=true` 时可用；`/web` 签发 8 位一次性网页登录码（5 分钟有效，回复不含任何 URL 或域名），`/web off` 撤销该身份的全部网页登录会话。CLI 身份回复“命令行里不需要网页登录。”，未开启或非 cloud 形态回复“网页入口未开启。”，详见 2.19。
@@ -233,7 +233,7 @@ QQ 私聊里可以先发文件、再用文字提问（QQ 会把每个文件作�
 
 **中止（/stop）语义**
 - 取消范围：一轮普通对话（含 Y/N 授权恢复）跑在 `chat_service` 自己创建的独立 task 里，每个用户各有一个句柄（`_current_turns`，键为 `user_id`）；`/stop` 只取消**发送者自己**的那个 task，不会取消调用方（NoneBot handler / CLI 主 task），更不会波及别的用户；斜杠命令在该用户的锁内同步执行，不可被 `/stop` 取消。顺序是先 cancel 再终止进程（反过来的话，被杀进程的“失败结果”会让图再往前走一步）。
-- 同时终止的副作用（**仅 owner 的 `/stop`**）：`host_shell.kill_all_running()` 杀掉所有在跑的宿主机命令的整个进程树，`sandbox.interrupt_sandbox()` 杀掉 Docker 沙箱里沙箱用户的全部进程（不销毁容器、不清 `/work`）。这两个终止原语是进程级全局的，而宿主机命令与沙箱只有 owner 能用，所以 member 的 `/stop` 绝不触发它们（否则会杀掉 owner 正在跑的命令）。member 的云端命令改由 `modal_sandbox.interrupt_session_nowait(user_id, session_id)` 中断：只中断它自己那个会话的沙箱，起守护线程、立即返回；回合因超时 / 递归上限 / 异常失败时也会同样中断（`/stop` 引起的失败不重复）。asyncio 的 cancel 只放弃 await、杀不死线程，所以这两步对 owner 是必须的；线程里的其它同步工具（rag、SQL、图谱检索等）会自然跑完，结果被丢弃。
+- 后台任务取消与沙箱中断副作用：`/stop` 会取消本用户全部进行中的后台任务（`/stop n` 只取消 `#n`）；对于正在运行的后台 job，取消、超时、异常与停机路径由 `job_service` 调用 `modal_sandbox.interrupt_session_nowait(user_id, session_id)` 中断其会话沙箱里的命令（起守护线程、立即返回，默认软杀）。主管回合本身不再执行沙箱命令，因此主管回合的停止、超时或出错**不再中断沙箱**（原 desktop 的宿主机 / Docker 进程级终止原语已在 S0-3 移除）；线程里的其它同步工具（rag、SQL、图谱检索等）会自然跑完，结果被丢弃。
 - 不回滚：已经点过的击、已写入的文件、已跑完的命令都不回滚，`/stop` 的回复里会明说。
 - 被中止的那条请求返回 `None`：`plugins/chat.py` 对 `None` 直接 return，所以原消息不会再多发一条回复，`/stop` 自己的回复才是确认；CLI 也不会打印“(空)”。
 - 日志与游标：事件日志追加 `turn_failed{reason:"user_stop"}`，其余未处理事件写 `turn_abandoned`，处理游标照常推进，锁释放，下一条消息正常处理。

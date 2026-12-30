@@ -30,7 +30,8 @@ CancelStatus = Literal["cancelled", "finalizing", "not_active"]
 CancelHandler = Callable[[str], CancelStatus]
 ReadyCheck = Callable[[], bool]
 
-_NOTE_MAX_CHARS = 500
+_NOTE_MAX_CHARS = 4000
+_SHORT_REQUEST_DEDUPE_CHARS = 8
 _UNAVAILABLE_RECEIPT = "⚠️ 后台任务服务暂时不可用，这个任务没有开始。"
 _STOP_UNAVAILABLE_TEXT = "⚠️ 后台任务服务暂时不可用，暂时无法停止任务。"
 
@@ -174,11 +175,16 @@ def _is_duplicate_job(
     clean_title: str,
     clean_brief: str,
 ) -> bool:
-    """按契约 §6〔v1.2〕〔v1.6〕判定是否重复派活。"""
+    """按契约 §6〔v1.2〕〔v1.6〕〔v1.7〕判定是否重复派活。"""
     if collapse_ws(existing.request_text) != req_cmp:
         return False
-    # 1) 别的回合派的（用户把同一句话又发了一遍）
+    # 1) 别的回合派的：brief 相同（合并空白后比较）才算重复；
+    #    原话合并空白后不足 8 个字（如“好”、纯图片消息）时还要 title 相同
     if existing.parent_turn != info.turn_id:
+        if collapse_ws(existing.brief) != collapse_ws(clean_brief):
+            return False
+        if len(req_cmp) < _SHORT_REQUEST_DEDUPE_CHARS:
+            return existing.title == clean_title
         return True
     # 2) 本回合派的，派出之后又并入了用户消息，且全都和派活前的某条相同
     spawn_idx = info.forwarded.get(existing.id)
@@ -423,7 +429,7 @@ send_to_job = StructuredTool.from_function(
     name="send_to_job",
     description=(
         "把本回合尚未转发过的用户原话补充给指定的运行中或排队中后台任务。"
-        "只需传 job_number（任务编号，如 3）和可选的简短 note（≤500 字的主管备注）。"
+        "只需传 job_number（任务编号，如 3）和可选的 note（≤4000 字，主管备注，或任务需要补充的数据）。"
     ),
 )
 

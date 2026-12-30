@@ -481,6 +481,8 @@ def test_c5_cloud_prompts():
         "不算扩写需求",
         "先用 task 查到，再调用 spawn_job",
         "工具返回拒绝或失败时，照实说没有开始或没有转达",
+        "不要自己编任务编号、进度或完成时间，回复里不要提这些工具的名字。",
+        "抄进 note，最多 4000 字",
     ):
         assert word in P.CLOUD_MAIN_AGENT_PROMPT_CODE and word in P.CLOUD_MAIN_AGENT_PROMPT_CODE_SCHED
     assert (

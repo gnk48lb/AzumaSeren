@@ -673,3 +673,80 @@ async def test_unit_job_tools_rejections_and_running_jobs_middleware(e2e_env, mo
         job_tools.set_cancel_handler(job_service.cancel_job_status)
         _ = dataclasses
         _ = steering
+
+
+async def test_e2e_cross_turn_dedupe_v17_and_note_limit_4000(e2e_env, monkeypatch):
+    """契约 v1.7 对账修复：跨回合判重须比 brief（短原话 <8 字还要比 title）；send_to_job 的 note 上限放宽到 4000 字。"""
+    jstore, sstore = e2e_env["jstore"], e2e_env["sstore"]
+    sid = sstore.create_session("v17-dedupe", user_id=U1.user_id).id
+    monkeypatch.setattr(config, "JOB_MAX_QUEUED_PER_USER", 20)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_job(_text: str, _cfg):
+        started.set()
+        await release.wait()
+        run = job_context.current()
+        assert run is not None
+        run.try_set_report(job_context.JobReport(user_reply="ok", status="done"))
+        return {"messages": [AIMessage(content="ok")]}
+
+    job_service.configure(_FuncJobAgent(slow_job))
+    job_service.start()
+
+    ctx_tok = set_request_context(
+        RequestContext(user_id=U1.user_id, session_id=sid, is_owner=False, raw_id=U1.raw_id, channel="chat")
+    )
+
+    async def _turn_spawn(turn_id: str, inputs: list[str], title: str, brief: str) -> str:
+        _info, ti_tok = turn_info.begin(turn_id, "chat", inputs=inputs)
+        try:
+            return await job_tools.spawn_job.ainvoke({"title": title, "brief": brief})
+        finally:
+            turn_info.end(ti_tok)
+
+    try:
+        # 1. 两个回合都回“好”，title/brief 不同 -> 两个任务
+        await _turn_spawn("t1", ["好"], "画折线图", "画 1 月销量")
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        await _turn_spawn("t2", ["好"], "导出表格", "导出 CSV 汇总")
+        assert len(jstore.list_active_jobs(U1.user_id)) == 2
+
+        # 1b. 短原话“好”，brief 相同但 title 不同 -> 仍建新任务
+        await _turn_spawn("t3", ["好"], "另一件事", "画 1 月销量")
+        assert len(jstore.list_active_jobs(U1.user_id)) == 3
+
+        # 2. 两条空原话（纯图片消息），brief 不同 -> 两个任务
+        await _turn_spawn("t4", [], "识别图一", "读取图里的收入表")
+        await _turn_spawn("t5", [], "识别图二", "统计图里的支出项")
+        assert len(jstore.list_active_jobs(U1.user_id)) == 5
+
+        # 3. 同一句长话，brief 不同 -> 两个任务
+        long_req = "请帮我分析这份表格并输出结果"
+        await _turn_spawn("t6", [long_req], "分析一", "按月份 汇总")
+        await _turn_spawn("t7", [long_req], "分析二", "按地区 汇总")
+        assert len(jstore.list_active_jobs(U1.user_id)) == 7
+
+        # 4. 同一句长话，brief 相同（含仅空白不同） -> 不新建，只有一个
+        res_dup = await _turn_spawn("t8", [long_req], "换个标题也判重", "按月份\n  汇总")
+        assert "已经在处理中" in res_dup
+        assert len(jstore.list_active_jobs(U1.user_id)) == 7
+
+        # 5. send_to_job 的 note 上限放宽到 4000 字：4000 通过，4001 拒绝
+        _info, ti_tok = turn_info.begin("t9", "chat", inputs=["补充这些数据"])
+        try:
+            res_over = await job_tools.send_to_job.ainvoke({"job_number": 1, "note": "n" * 4001})
+            assert "超过上限 4000 字" in res_over
+            res_ok = await job_tools.send_to_job.ainvoke({"job_number": 1, "note": "n" * 4000})
+            assert "已把本回合的新补充转给任务 #1" in res_ok
+            j1 = jstore.get_job_by_number(U1.user_id, 1)
+            assert j1 is not None
+            items = jstore.drain_inbox(j1.id)
+            assert len(items) == 1 and "n" * 4000 in items[0].text
+        finally:
+            turn_info.end(ti_tok)
+    finally:
+        reset_request_context(ctx_tok)
+        release.set()
+        await _wait_until(lambda: not jstore.list_active_jobs(U1.user_id))
