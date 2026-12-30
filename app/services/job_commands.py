@@ -147,6 +147,6 @@ def _cmd_resend(store: job_store.JobStore, identity: Identity, rest: str) -> str
     if count > 0:
         return f"正在重新发送任务 #{job.number}「{job.title}」的内容（共 {count} 条），请稍候。"
     deliveries = store.get_deliveries(job.id)
-    if any(d.status == "pending" for d in deliveries):
+    if any(d.status == "pending" and not d.dedupe_key.startswith("notice:inbox_received:") for d in deliveries):
         return f"任务 #{job.number}「{job.title}」已经在发送队列中，请稍候。"
     return f"任务 #{job.number}「{job.title}」没有可重发的内容。"

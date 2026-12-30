@@ -916,37 +916,6 @@ class JobStore(SqliteStore):
             ).rowcount
         return int(updated)
 
-    def claim_unreminded_failed_jobs(
-        self,
-        user_id: str,
-        *,
-        now: float | None = None,
-    ) -> list[tuple[str, int]]:
-        """原子标记该用户所有尚未提醒的失败投递（排除过程回执 notice:inbox_received:*），
-        返回去重且按编号升序排列的 (job_id, number) 列表。"""
-        validate_user_id(user_id)
-        ts = time.time() if now is None else float(now)
-        with self._tx() as c:
-            rows = c.execute(
-                "SELECT DISTINCT d.job_id, j.number FROM job_deliveries d"
-                " JOIN jobs j ON j.id = d.job_id"
-                " WHERE j.user_id = ? AND d.status = 'failed' AND d.reminded_at IS NULL"
-                " AND d.dedupe_key NOT LIKE 'notice:inbox_received:%'"
-                " ORDER BY j.number, d.job_id",
-                (user_id,),
-            ).fetchall()
-            if not rows:
-                return []
-            job_ids = [str(r["job_id"]) for r in rows]
-            placeholders = ",".join("?" for _ in job_ids)
-            c.execute(
-                f"UPDATE job_deliveries SET reminded_at = ?"
-                f" WHERE job_id IN ({placeholders}) AND status = 'failed' AND reminded_at IS NULL"
-                f" AND dedupe_key NOT LIKE 'notice:inbox_received:%'",
-                [ts, *job_ids],
-            )
-            return [(str(r["job_id"]), int(r["number"])) for r in rows]
-
     def get_deliveries(self, job_id: str) -> list[JobDelivery]:
         with self._lock:
             rows = self._conn.execute(
@@ -1012,7 +981,8 @@ class JobStore(SqliteStore):
             updated = c.execute(
                 f"UPDATE job_deliveries SET status = 'pending', attempts = 0, next_attempt_at = ?,"
                 f" error = NULL, reminded_at = NULL"
-                f" WHERE job_id = ? AND status IN ({placeholders})",
+                f" WHERE job_id = ? AND status IN ({placeholders})"
+                f" AND dedupe_key NOT LIKE 'notice:inbox_received:%'",
                 [ts, job_id, *statuses],
             ).rowcount
         if updated:

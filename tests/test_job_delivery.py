@@ -528,10 +528,11 @@ async def test_failed_delivery_reminder_once_and_excludes_inbox_notice(env):
     )
     assert d_inbox.status == "failed"
 
-    first = jstore.claim_unreminded_failed_jobs(U1)
+    first = jstore.list_unreminded_failed_jobs(U1)
     assert first == [(j2.id, j2.number)]
+    assert jstore.mark_failed_jobs_reminded([jid for jid, _ in first]) == 2
     # 第二次不再返回
-    assert jstore.claim_unreminded_failed_jobs(U1) == []
+    assert jstore.list_unreminded_failed_jobs(U1) == []
     # 过程回执未被标记 reminded_at 也不触发提醒
     assert all(d.reminded_at is not None for d in jstore.get_deliveries(j2.id))
     assert jstore.get_deliveries(j1.id)[0].reminded_at is None

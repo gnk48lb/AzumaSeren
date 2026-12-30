@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -582,6 +583,23 @@ def test_l4_static():
 # ───────────────────────── L5 真 Lite 端到端 ─────────────────────────
 
 
+def _wait_dir_stable(root, *, stable_checks=3, interval=0.1, timeout=5.0):
+    """等待目录内容快照连续多次不变，避免 Milvus Lite 关闭后后台异步补写索引目录导致偶发差异。"""
+    deadline = time.monotonic() + timeout
+    prev = _digest(root)
+    same = 0
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        cur = _digest(root)
+        if cur == prev:
+            same += 1
+            if same >= stable_checks:
+                return
+        else:
+            prev = cur
+            same = 0
+
+
 def test_l5_real_lite():
     if os.name == "nt":
         raise Skip(
@@ -604,6 +622,7 @@ def test_l5_real_lite():
         except Exception as e:
             raise Skip(f"这台机器上 pymilvus 打不开本地 Lite（{type(e).__name__}: {str(e)[:100]}）")
 
+        _wait_dir_stable(db)
         # 把 manifest 里的数据文件清单改成 Windows 的反斜杠写法（模拟从 Windows 复制过来）
         manifest = _mpath(db, "t")
         obj = json.loads(Path(manifest).read_text(encoding="utf-8"))

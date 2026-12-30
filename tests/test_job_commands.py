@@ -232,11 +232,27 @@ async def test_jobs_list_isolation_and_resend_chat_and_web(env):
     jstore.enqueue_delivery(
         job_id=j_chat.id, dedupe_key="file:a.csv:1", kind="file", data=b"a,b\n", filename="a.csv", status="sent"
     )
+    jstore.enqueue_delivery(
+        job_id=j_chat.id, dedupe_key="notice:inbox_received:1", kind="text", text="已收到", status="failed"
+    )
     r_resend = await chat_service.process_message(f"/jobs resend #{j_chat.number}", None, identity=U1)
     assert "正在重新发送" in r_resend.text and "共 2 条" in r_resend.text
-    assert all(d.status == "pending" for d in jstore.get_deliveries(j_chat.id))
+    deliveries = {d.dedupe_key: d for d in jstore.get_deliveries(j_chat.id)}
+    assert deliveries["report"].status == "pending"
+    assert deliveries["file:a.csv:1"].status == "pending"
+    assert deliveries["notice:inbox_received:1"].status == "failed"
     r_again = await chat_service.process_message(f"/jobs resend {j_chat.number}", None, identity=U1)
     assert "已经在发送队列中" in r_again.text
+
+    # 仅有过程回执 pending/failed 时，/jobs resend 不重发也不报“已经在发送队列中”
+    j_notice_only = _mk_job(jstore, s1, title="仅回执")
+    jstore.transition_status(j_notice_only.id, "running")
+    jstore.finish_job(j_notice_only.id, "succeeded")
+    jstore.enqueue_delivery(
+        job_id=j_notice_only.id, dedupe_key="notice:inbox_received:1", kind="text", text="已收到", status="pending"
+    )
+    r_no = await chat_service.process_message(f"/jobs resend {j_notice_only.number}", None, identity=U1)
+    assert "没有可重发的内容" in r_no.text
 
     # Web 渠道：无 held 文件 -> 提示在对话记录里
     j_web_plain = _mk_job(jstore, s1, channel="web", title="网页完成", target_id="")

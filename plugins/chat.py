@@ -222,7 +222,7 @@ async def _qq_push_file(openid: str, filename: str, data: bytes, mime: str) -> N
 
 
 class QQDeliveryAdapter:
-    """QQ 主动推送适配器（实现 job_delivery.DeliveryAdapter 协议；本卡只定义不接启动流程）。"""
+    """QQ 主动推送适配器（实现 job_delivery.DeliveryAdapter 协议）。"""
 
     async def push_text(self, openid: str, text: str) -> None:
         await _qq_push(openid, text)

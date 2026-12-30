@@ -116,7 +116,6 @@ def _persist_and_emit_job_result_event(
     web_images: Sequence[dict[str, Any]] = (),
     web_files: Sequence[dict[str, Any]] = (),
     persist_web_artifacts: bool = True,
-    loop: asyncio.AbstractEventLoop | None = None,
 ) -> int | None:
     """幂等写入 job_result 事件；开启 Web 且有产物时先落盘写 descriptors，再回填 event_seq。
 
@@ -172,7 +171,6 @@ def publish_job_result_event(
     web_images: Sequence[dict[str, Any]] = (),
     web_files: Sequence[dict[str, Any]] = (),
     persist_web_artifacts: bool = True,
-    loop: asyncio.AbstractEventLoop | None = None,
 ) -> int | None:
     """供 job_service._publish_batch 调用的 job_result 事件发布入口。"""
     return _persist_and_emit_job_result_event(
@@ -185,7 +183,6 @@ def publish_job_result_event(
         web_images=web_images,
         web_files=web_files,
         persist_web_artifacts=persist_web_artifacts,
-        loop=loop,
     )
 
 
@@ -194,7 +191,6 @@ def publish_held_job_artifacts(
     *,
     store: job_store.JobStore | None = None,
     sessions: session_store.SessionStore | None = None,
-    loop: asyncio.AbstractEventLoop | None = None,
 ) -> bool:
     """把指定 job 的 held 文件/图片作为带产物的 job_result 事件发布（幂等键 job:<id>:held）。
 
@@ -249,7 +245,6 @@ def publish_held_job_artifacts(
         web_images=images,
         web_files=files,
         persist_web_artifacts=True,
-        loop=loop,
     )
     return True
 
