@@ -44,14 +44,14 @@ L0 Config & Utils    (app/config.py, app/utils/*)
 
 ### 2.2 主 Agent 与 Task 委派
 - **Main Agent (Orchestrator)**: 运行 ReAct 决策循环，负责分析用户意图、协调任务依赖、汇总专家汇报并最终回复用户。
-- **任务委派**: 通过 deepagents 的 `task` 工具按需调遣特定的子专家，执行完成后仅将纯净战报回传主 Agent。
-- **图片发件箱 (Outbox)**: 子 Agent 产出的图片（如代码绘图）通过旁路发件箱系统收集并递交给接入层，避免将海量 Base64 塞入主 Agent 上下文。
+- **同步委派与后台异步派活**: 知识 / 媒体 / 地图三类专家仍通过 deepagents 的 `task` 工具同步委派；需要计算、数据分析、绘图、处理用户上传文件或产出文件的任务不再经 `task` 调 `CodeAgent`，而是通过 `spawn_job / send_to_job / stop_job / list_jobs`（`app/tools/job_tools.py`）交给独立的后台异步 job 执行（契约见 `docs/phoenix-contract.md`）。主管通过 `RunningJobsMiddleware`（`app/agents/running_jobs.py`）在每次模型调用前看到 `<running_jobs>`，下一回合再惰性注入未消费的 `<job_results>`。主管回合超时、出错或停止当前回合不再中断沙箱（由后台 job 自行管理）。
+- **图片发件箱 (Outbox)**: 专家或后台 job 产出的图片与文件通过旁路发件箱收集并递交给接入层，避免将海量 Base64 塞入主 Agent 上下文。
 
 ### 2.3 子专家清单
 1. **KnowledgeAgent**: 知识检索专家，优先检索本地 Milvus 知识库 (`rag`)，无果且具时效性时通过 Tavily 全网搜索 (`web_search`)；时间类问题由主 Agent 通过自己挂载的 get_current_time 就地回答，KnowledgeAgent 不挂载该工具。
 2. **MediaAgent**: 成人影视专家，同时挂载 Neo4j 知识图谱检索 (`av_graph_rag`) 与 MySQL 只读查询 (`execute_sql`)：图谱负责实体 / 合作关系网络与题材标签，数据库负责身高、罩杯、出生年份等精确属性过滤与发行年份统计，复合问题由它自己组合完成。
 3. **MapAgent**: 地理与出行专家，挂载高德地图本地工具（共 12 个高德本地 Tool），支持天气查询、周边检索、路径规划与地理编码。约定：路线、周边搜索、测距的位置参数既可传文字地址也可传'经度,纬度'，工具内部自动解析（文字地址跨城有歧义时会报错要求补城市）；只有 maps_regeocode 必须传坐标。
-4. **CodeAgent**: 代码执行与数据分析云端沙箱工作台（Modal，见 2.4 与 2.9）。基于 deepagents 的 `CompiledSubAgent` 模式，挂载 `FilesystemMiddleware`（提供 `ls`、`read_file`、`write_file`、`edit_file`、`glob`、`grep`、`execute` 7 个沙箱工具，故意不含 `delete` 工具）与快捷通道 `execute_python_code`。专属可读写会话工作目录为 `/work/...`，交付箱为 `/work/outputs/...`（产物由 `SandboxOutputsMiddleware` 按指纹采集并经发件箱交付），只读技能路由 `/skills/` 指向 `skills_member/`。
+4. **后台 CodeAgent（异步 job，非同步 `task` 子专家）**: 代码执行与数据分析云端沙箱工作台（Modal，见 2.4 与 `docs/phoenix-contract.md`）。由 `app/agents/job_agent.py` 在 `build_main_agents` 中先于主图装配（装配失败即按无代码能力处理，主管不挂派活工具），挂载 `FilesystemMiddleware`（7 个沙箱工具，不含 `delete`）、`execute_python_code`、`submit_report` 与 `share_now`（共 10 个工具）。专属可读写会话工作目录为 `/work/...`，交付箱为 `/work/outputs/...`，只读技能路由 `/skills/` 指向 `skills_member/`。
 
 （原 desktop 形态的 `BrowserAgent`、`FileAgent`、`DesktopAgent`、`host_shell` 与本机 Docker 沙箱已在 S0-3 移除。）
 
@@ -76,7 +76,7 @@ L0 Config & Utils    (app/config.py, app/utils/*)
 
 - member 永远碰不到：本机 Docker 沙箱及其 `/workspace` 镜像、宿主机命令、桌面、真实浏览器、MCP 的 `desktop` 与 `markitdown` 工具、`workspace/` 目录。member 的代码只能在 Modal 云端沙箱里跑，绝不会落到本机 Docker 沙箱上。
 - owner 图的构造路径与单用户时代完全等价（7 个专家、顺序、工具、`MAIN_AGENT_PROMPT` 都没变）；member 图使用独立的 `MEMBER_MAIN_AGENT_PROMPT`（带云端 CodeAgent 时用 `MEMBER_MAIN_AGENT_PROMPT_CODE`），其中有【能力边界】一节，要求如实告知做不到读写用户电脑上的文件 / 操作桌面或浏览器。
-- **启动期断言**（失败即阻止启动）：member 图的专家名必须是 Knowledge / Media / Map 再加可选的一个经过验证的 CodeAgent；预编译子专家只允许这一个，且它的工具集（恰为 8 个，不含 `delete`）、后端（默认是云端路由沙箱而不是本机 Docker）与路由（`/skills/` 只读且指向 `skills_member/`、`/_artifacts/` 是内存 state）都严格校验；主管与各声明式子专家的工具都不得含 `run_host_command`、`move_file`、`create_directory`、`convert_to_markdown`、`take_grid_screenshot`、`click_grid_center`、`safe_input_text`、`press_hotkey`、`execute_complex_browser_action`、`execute_python_code`、`execute`、`write_file`、`edit_file`。
+- **启动期断言**（失败即阻止启动）：cloud 主图的同步专家名必须是 Knowledge / Media / Map 的子集，严禁任何预编译子专家（含 `CodeAgent` / `FileAgent` / `DesktopAgent`）；主管无代码能力（`job_build` 为空）时不得持有任何派活工具；后台 job agent 单独校验工具集（恰为 10 个，不含 `delete` 与 `read_webpage_content`）、后端（默认是云端路由沙箱而不是本机 Docker）与路由（`/skills/` 只读且指向 `skills_member/`、`/_artifacts/` 是内存 state）；定时只读图不得持有派活工具；主管与各声明式子专家的工具都不得含 `run_host_command`、`move_file`、`create_directory`、`convert_to_markdown`、`take_grid_screenshot`、`click_grid_center`、`safe_input_text`、`press_hotkey`、`execute_complex_browser_action`、`execute_python_code`、`execute`、`write_file`、`edit_file`。
 - **纵深防御**：`run_host_command`、`convert_to_markdown`、`execute_complex_browser_action` 与 DesktopAgent 的工具节点都会调用 `require_owner()`，没有请求上下文或不是 owner 一律拒绝并写日志（请求上下文由 `chat_service.wake` 设置，经 `contextvars` 传到 `task` 子专家、线程池里的同步工具与 `asyncio.to_thread`）。
 
 **member 的云端 CodeAgent（阶段 2）**
@@ -692,12 +692,14 @@ DeepAgentsRefactor/
 │   │   ├── sql_tools.py      # MySQL 查询工具
 │   │   ├── code_tools.py     # 云端 Python 代码执行工具（build_member_tools）
 │   │   ├── job_report_tools.py # 后台 job 侧工具（submit_report / share_now，仅通过 JobRun 回调发布）
+│   │   ├── job_tools.py      # 主管侧异步派活工具（spawn_job / send_to_job / stop_job / list_jobs，协程工具 + 每用户串行锁）
 │   │   └── amap/             # 高德地图本地 Tool 实现与契约快照
 │   ├── agents/               # L4: 智能体编排与专家定义
 │   │   ├── spec.py           # 声明式 ExpertSpec 数据结构
 │   │   ├── budget.py         # 专家工具调用预算（软 / 硬两级停止条件）
 │   │   ├── prompts.py        # 主 Agent 提示词（7 个 CLOUD_* 变体与底本 SCHEDULED_MAIN_AGENT_PROMPT）、WEB_CHANNEL_CONTEXT、JOB_CODE_PROMPT 与 WORKER_BASE_PROMPT
 │   │   ├── job_agent.py      # 后台 job CodeAgent 装配、JobInboxMiddleware 与构建物断言
+│   │   ├── running_jobs.py   # 主管 RunningJobsMiddleware（仅异步 wrap_model_call，动态注入 <running_jobs>）
 │   │   ├── skills.py         # Skills 只读路由（ReadOnlyFilesystemBackend + skills_member/）
 │   │   ├── orchestrator.py   # cloud 主图（owner 与 member 共用）及无人值守定时任务图的构建与安全断言
 │   │   └── experts/          # 4 个垂直领域子专家实现
@@ -827,6 +829,7 @@ DeepAgentsRefactor/
 │   ├── test_web_command.py   # /web 与 /web off 命令：CLI 拒绝、未开启 / 非 cloud 不建库、无 URL、不落入 /reset（共享道）
 │   ├── test_web_routes.py    # 网页登录路由层与挂载守卫：cookie、CSRF、限速与代理 IP、CSP、无文档端点（共享道）
 │   ├── test_job_store.py     # job 存储层（契约 §4）：状态机与终态不可变、并发分配 number、收件箱原子取走、投递幂等、重启恢复、过期清理与文件删除（共享道）
+│   ├── test_job_switch_e2e.py # S1-6 切换端到端（契约 §6、§13–§15）：派活与交付、长任务中聊天、Q04/Q06/Q02、W10、/stop、装配失败降级、provider 工具可见性、多行原话与并发工具串行（共享道）
 │   └── test_turn_info.py     # 回合信息（契约 §5）：并入插话进 inputs、正常与失败回复末尾追加回执、空正文只含回执、web 回合 channel（共享道）
 ├── logs/                     # 应用日志（server 默认写 bot.log，按天切分、保留 30 天、总量 200 MB；已忽略）
 ├── storage/                  # 运行时持久化目录（Milvus DB、sessions.db、checkpoints.db 等，已忽略）

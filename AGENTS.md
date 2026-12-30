@@ -4,7 +4,7 @@
 
 ## 1. 项目是什么
 
-GNK48-Agent 是基于 deepagents + LangGraph 的多智能体 QQ 机器人助理（现仅保留 `cloud` 运行形态，desktop / 本机路径已在 S0-3 移除）：声明式主 Agent 用 `task` 工具把子任务委派给知识 / 媒体 / 地图 / 云端代码（Modal）四类专家。介绍见 README 第 1 节，架构总览见第 2 节（2.1–2.19 按功能分节）。
+GNK48-Agent 是基于 deepagents + LangGraph 的多智能体 QQ 机器人助理（现仅保留 `cloud` 运行形态，desktop / 本机路径已在 S0-3 移除）：声明式主 Agent 用 `task` 工具同步委派给知识 / 媒体 / 地图三类专家，并通过 `spawn_job` 等派活工具把云端代码（Modal）任务交给独立的后台异步 job。介绍见 README 第 1 节，架构总览见第 2 节（2.1–2.19 按功能分节）。
 
 ## 2. 目录地图与分层（只能向下 import）
 
@@ -12,11 +12,11 @@ GNK48-Agent 是基于 deepagents + LangGraph 的多智能体 QQ 机器人助理�
 
 | 层 | 目录 | 职责 |
 | --- | --- | --- |
-| L5 Services | `app/services/` | 业务流程：`startup` / `chat_service`（门面）及拆出的 `chat_types` / `chat_state` / `chat_commands` / `chat_scheduled` / `chat_round` / `chat_steering` / `session_log` / `scheduler_service` / `task_commands` / `web_auth` / `image_intake` / `file_staging` |
-| L4 Agents | `app/agents/` | 编排与专家：`spec` / `prompts` / `orchestrator` / `budget` / `skills` / `experts/*` |
-| L3 Tools | `app/tools/` | `*_tools.py` 工具与适配器、`amap/` |
+| L5 Services | `app/services/` | 业务流程：`startup` / `chat_service`（门面）及拆出的 `chat_types` / `chat_state` / `chat_commands` / `chat_scheduled` / `chat_round` / `chat_steering` / `session_log` / `scheduler_service` / `task_commands` / `job_service` / `job_delivery` / `job_commands` / `web_auth` / `web_chat` / `web_artifacts` / `web_hub` / `web_contract` / `image_intake` / `file_staging` |
+| L4 Agents | `app/agents/` | 编排与专家：`spec` / `prompts` / `orchestrator` / `budget` / `skills` / `job_agent` / `running_jobs` / `experts/*` |
+| L3 Tools | `app/tools/` | `*_tools.py`（含 `job_tools` / `job_report_tools`）工具与适配器、`amap/` |
 | L2 Knowledge & Memory | `app/knowledge/`、`app/memory/` | 知识库检索与构建；跨会话长期记忆 |
-| L1 Runtime & Infra | `app/runtime/`、`app/infra/` | 运行时辅助（`outbox` / `hitl` / `steering` / `progress` / `image_stash` / `cli_logger` / `trace_recorder`）；基础设施（`models` / `sandbox_types` / `modal_sandbox`（门面与池）及拆出的 `modal_support` / `modal_box` / `session_store` / `schedule_store` / `web_store` / `sqlite_base` / `checkpointer` / `browser_service`（仅保留网页抓取）） |
+| L1 Runtime & Infra | `app/runtime/`、`app/infra/` | 运行时辅助（`outbox` / `hitl` / `steering` / `progress` / `image_stash` / `turn_info` / `job_context` / `cli_logger` / `trace_recorder`）；基础设施（`models` / `sandbox_types` / `modal_sandbox`（门面与池）及拆出的 `modal_support` / `modal_box` / `session_store` / `schedule_store` / `job_store` / `web_store` / `sqlite_base` / `checkpointer` / `browser_service`（仅保留网页抓取）） |
 | L0 Config & Utils | `app/config.py`、`app/utils/` | 全局配置；纯工具函数 |
 
 同样由 `smoke_architecture.py` 校验的补充规则：
