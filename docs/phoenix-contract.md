@@ -1,6 +1,6 @@
-# Phoenix-Muse 全局接口契约 v1.9
+# Phoenix-Muse 全局接口契约 v2.0
 
-> 日期：2026-12-31（v1.9）。起始代码基线：`AzumaSeren@8cdfa70`。
+> 日期：2027-01-01（v2.0）。起始代码基线：`AzumaSeren@8cdfa70`。
 > v1.1：§19 补充 Windows 本机已知失败。
 > v1.2：按 S1-2 对账修订 §4–§6、§8–§12、§14、§15，改动处标〔v1.2〕。
 > v1.3：按 S1-3 计划评审修订 §4、§8、§10–§13，改动处标〔v1.3〕。
@@ -10,6 +10,7 @@
 > v1.7：按 S1-6 对账修订 §6、§14，改动处标〔v1.7〕。
 > v1.8：按 S1-7 实测修订 §6、§14、§20，改动处标〔v1.8〕。
 > v1.9：修订 §6、§13、§14，新增 §21（第 2 步接口），改动处标〔v1.9〕。
+> v2.0：按 S2-1 实测修订 §21（链接匹配、`rag` 短资料整篇、地点解析、线路方向），改动处标〔v2.0〕。
 > 地位：重构期间唯一的接口基线。与方向稿、补充说明、Muse 参考冲突时，以本文为准；任务卡与本文冲突时也以本文为准，并停下汇报。
 > 修改权：coding agent 不改本文。必须偏离时写进完成汇报的“偏差”一节，由架构师修订。
 
@@ -417,8 +418,8 @@ class DeliveryAdapter(Protocol):
 
 - 取消同步子专家与 `task`。9 个信息工具，全部只读：`rag`、`web_search`、`read_webpage_content`、`av_graph_rag`、`execute_sql`、`search_places`、`plan_route`、`weather`、`place_detail`。定时图恰为这 9 个加 `get_current_time`；主图另加会话回溯、派活、定时工具。
 - 单回合有软上限。已结束问答里的长工具结果在请求副本里截断，不写 state。
-- `read_webpage_content` 只读用户自己发过的链接（定时任务看任务内容）。
-- `rag` 只回文字，不附知识库原图。
+- `read_webpage_content` 只读用户自己发过的链接（定时任务看任务内容）。按整条链接比较：忽略协议头、末尾标点与 `/`、百分号编码差异；加长路径或参数、换域名一律拒绝。〔v2.0〕
+- `rag` 只回文字，不附知识库原图。整篇不超过 3000 字的资料命中后返回整篇，更长的返回片段。〔v2.0〕
 - 进度提示由信息工具调用触发。
 
 ### 地图复合工具
@@ -428,8 +429,10 @@ class DeliveryAdapter(Protocol):
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
 | `search_places` | `query`、`near=""`、`city=""`、`radius_m=3000`、`limit=5`（上限 10）。有 `near` 走周边搜，否则关键词搜（给了 `city` 就限定） | `center?`、`places[]{id,name,type,address,location,distance_m?,rating?,avg_cost_cny?,tel?,open_hours?}`。评分等从同一次搜索取，不逐个查详情 |
-| `plan_route` | `origin`、`destination`、`mode`（transit / driving / walking / bicycling，必填）、`city=""`、`destination_city=""`。公交要的城市从解析结果自动取 | `mode,origin{name,location},destination{name,location},distance_m,duration_s,toll_cny?,fare_cny?,walking_distance_m?,transfers?,steps[]`（≤10 句）`,alternatives?[]`（≤2 句） |
+| `plan_route` | `origin`、`destination`、`mode`（transit / driving / walking / bicycling，必填）、`city=""`、`destination_city=""`。公交要的城市从解析结果自动取 | `mode,origin{name,location,district?},destination{name,location,district?},distance_m,duration_s,toll_cny?,fare_cny?,walking_distance_m?,transfers?,steps[]`（≤10 句）`,alternatives?[]`（≤2 句） |
 | `weather` | `city` | `city,now?{weather,temp_c,wind,humidity_pct?,reported_at},forecast[]{date,day,night,temp_low_c,temp_high_c}`（≤4 天） |
 | `place_detail` | `id` | `id,name,type,address,location,tel?,open_hours?,rating?,avg_cost_cny?,business_area?` |
 
 体积参考：5 条搜索结果不超过 1500 字符，一条路线不超过 1200 字符。
+
+〔v2.0〕地点名（地标、车站、商户、区域）用 POI 关键词搜索取坐标，同名优先；门牌地址、以及 POI 没有结果时才用地理编码；没给城市而候选跨城回 `ambiguous_place`。`weather` 仍用地理编码。`origin` / `destination` / `center` 的 `name` 是匹配到的地点名，有行政区就带 `district`。公交线路名里的（起点--终点）改写成“开往终点方向”。
