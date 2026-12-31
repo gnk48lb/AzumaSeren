@@ -33,6 +33,7 @@ EXPECTED = [
     ("knowledge_tools.py", "不是相对路径", "warning", False),
     ("knowledge_tools.py", "越出了数据目录", "warning", False),
     ("knowledge_tools.py", "Failed to read full summary", "warning", True),
+    ("knowledge_tools.py", "Failed to read full text", "warning", True),
     ("knowledge_tools.py", "[Tool Call: rag]", "debug", False),
     ("knowledge_tools.py", "[Query Transform]", "debug", False),
     ("knowledge_tools.py", "HyDE Document", "debug", False),
@@ -133,7 +134,7 @@ def rag_env(monkeypatch):
 
 def test_rag_failure_is_an_error_with_traceback(logs, monkeypatch):
     monkeypatch.setattr(knowledge_tools, "get_client", _boom)
-    assert knowledge_tools.rag.invoke({"query": "q"}) == "Error searching knowledge base: boom"
+    assert knowledge_tools.rag.invoke({"query": "q"}) == "Error: 知识库暂时读取失败（详情见服务端日志）。"
     assert logs.rows(KT) == [
         (logging.DEBUG, "[Tool Call: rag] Original Query: q", False),
         (logging.ERROR, "[Tool Error] Search failed: boom", True),

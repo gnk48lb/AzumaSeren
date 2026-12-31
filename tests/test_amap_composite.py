@@ -90,15 +90,30 @@ async def test_search_places_around_and_limit_clamp(install_handler):
 
     def handler(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)
-        if request.url.path == "/v3/geocode/geo":
+        if request.url.path == "/v3/place/text":
+            assert request.url.params["keywords"] == "外滩"
+            assert request.url.params["city"] == "上海"
+            assert request.url.params["citylimit"] == "true"
+            assert request.url.params["offset"] == "10"
+            assert request.url.params["extensions"] == "all"
             return httpx.Response(
                 200,
                 json={
                     "status": "1",
-                    "geocodes": [{"province": "上海市", "city": "上海市", "location": "121.4903,31.2397"}],
+                    "pois": [
+                        {
+                            "name": "外滩",
+                            "location": "121.492127,31.233516",
+                            "cityname": "上海市",
+                            "citycode": "021",
+                            "adcode": "310101",
+                            "adname": "黄浦区",
+                        }
+                    ],
                 },
             )
         if request.url.path == "/v3/place/around":
+            assert request.url.params["location"] == "121.492127,31.233516"
             assert request.url.params["offset"] == "10"  # limit=20 被夹紧到 10
             assert request.url.params["radius"] == "1500"
             assert request.url.params["extensions"] == "all"
@@ -128,8 +143,8 @@ async def test_search_places_around_and_limit_clamp(install_handler):
             {"query": "本帮菜", "near": "外滩", "city": "上海", "radius_m": 1500, "limit": 20}
         )
     )
-    assert paths == ["/v3/geocode/geo", "/v3/place/around"]
-    assert data["center"] == {"name": "外滩", "location": "121.4903,31.2397"}
+    assert paths == ["/v3/place/text", "/v3/place/around"]
+    assert data["center"] == {"name": "外滩", "location": "121.492127,31.233516", "district": "黄浦区"}
     assert data["places"] == [
         {
             "id": "P1",
@@ -146,13 +161,14 @@ async def test_search_places_around_and_limit_clamp(install_handler):
 
 async def test_search_places_ambiguity_and_bad_request(install_handler):
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v3/place/text"
         return httpx.Response(
             200,
             json={
                 "status": "1",
-                "geocodes": [
-                    {"province": "北京市", "city": "北京市", "location": "116.4,39.9"},
-                    {"province": "上海市", "city": "上海市", "location": "121.4,31.2"},
+                "pois": [
+                    {"name": "万达广场", "cityname": "北京市", "location": "116.4,39.9"},
+                    {"name": "万达广场", "cityname": "上海市", "location": "121.4,31.2"},
                 ],
             },
         )
@@ -160,7 +176,7 @@ async def test_search_places_ambiguity_and_bad_request(install_handler):
     install_handler(handler)
     amb = json.loads(await composite.search_places.ainvoke({"query": "咖啡", "near": "万达广场"}))
     assert amb["code"] == "ambiguous_place"
-    assert amb["candidates"] == ["北京市", "上海市"]
+    assert amb["candidates"] == ["北京市 万达广场", "上海市 万达广场"]
 
     bad = json.loads(await composite.search_places.ainvoke({"query": "   "}))
     assert bad["code"] == "bad_request"
@@ -170,17 +186,19 @@ async def test_plan_route_transit_auto_city(install_handler):
     transit_params: dict[str, str] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v3/geocode/geo":
-            addr = request.url.params["address"]
-            if addr == "虹桥火车站":
+        if request.url.path == "/v3/place/text":
+            kw = request.url.params["keywords"]
+            if kw == "虹桥火车站":
                 return httpx.Response(
                     200,
                     json={
                         "status": "1",
-                        "geocodes": [
+                        "pois": [
                             {
-                                "province": "上海市",
-                                "city": [],  # 直辖市常见空数组，需回落到 province
+                                "name": "虹桥火车站",
+                                "cityname": [],  # 空数组时回落到 pname
+                                "pname": "上海市",
+                                "adname": "闵行区",
                                 "location": "121.320,31.194",
                             }
                         ],
@@ -190,7 +208,14 @@ async def test_plan_route_transit_auto_city(install_handler):
                 200,
                 json={
                     "status": "1",
-                    "geocodes": [{"province": "上海市", "city": "上海市", "location": "121.490,31.239"}],
+                    "pois": [
+                        {
+                            "name": "外滩",
+                            "cityname": "上海市",
+                            "adname": "黄浦区",
+                            "location": "121.492127,31.233516",
+                        }
+                    ],
                 },
             )
         if request.url.path == "/v3/direction/transit/integrated":
@@ -201,7 +226,7 @@ async def test_plan_route_transit_auto_city(install_handler):
                     "status": "1",
                     "route": {
                         "origin": "121.320,31.194",
-                        "destination": "121.490,31.239",
+                        "destination": "121.492127,31.233516",
                         "distance": "18500",
                         "transits": [
                             {
@@ -268,8 +293,8 @@ async def test_plan_route_transit_auto_city(install_handler):
 
     data = json.loads(raw)
     assert data["mode"] == "transit"
-    assert data["origin"] == {"name": "虹桥火车站", "location": "121.320,31.194"}
-    assert data["destination"] == {"name": "外滩", "location": "121.490,31.239"}
+    assert data["origin"] == {"name": "虹桥火车站", "location": "121.320,31.194", "district": "闵行区"}
+    assert data["destination"] == {"name": "外滩", "location": "121.492127,31.233516", "district": "黄浦区"}
     assert data["distance_m"] == 18500
     assert data["duration_s"] == 2400
     assert data["fare_cny"] == 5
@@ -397,14 +422,14 @@ async def test_plan_route_walking_and_bicycling(install_handler):
 
 async def test_plan_route_errors(install_handler):
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v3/geocode/geo":
+        if request.url.path == "/v3/place/text":
             return httpx.Response(
                 200,
                 json={
                     "status": "1",
-                    "geocodes": [
-                        {"province": "北京市", "city": "北京市", "location": "116.1,39.1"},
-                        {"province": "河北省", "city": "廊坊市", "location": "116.7,39.5"},
+                    "pois": [
+                        {"name": "火车站", "cityname": "北京市", "location": "116.1,39.1"},
+                        {"name": "火车站", "cityname": "廊坊市", "location": "116.7,39.5"},
                     ],
                 },
             )
@@ -418,7 +443,7 @@ async def test_plan_route_errors(install_handler):
         await composite.plan_route.ainvoke({"origin": "火车站", "destination": "116.4,39.9", "mode": "driving"})
     )
     assert amb["code"] == "ambiguous_place"
-    assert amb["candidates"] == ["北京市", "河北省廊坊市"]
+    assert amb["candidates"] == ["北京市 火车站", "廊坊市 火车站"]
 
     upstream = json.loads(
         await composite.plan_route.ainvoke({"origin": "116.3,39.9", "destination": "116.4,39.9", "mode": "walking"})
@@ -547,6 +572,280 @@ async def test_weather_errors_and_partial_live_failure(install_handler):
     mode["fail_all"] = True
     failed = json.loads(await composite.weather.ainvoke({"city": "110100"}))
     assert failed["code"] == "upstream_error"
+
+
+async def test_resolve_place_prefers_poi_over_geocode_and_skips_geo(install_handler):
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v3/place/text":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "1",
+                    "pois": [
+                        {
+                            "name": "外滩观景台",
+                            "cityname": "上海市",
+                            "citycode": "021",
+                            "adcode": "310101",
+                            "adname": "黄浦区",
+                            "location": "121.491000,31.234000",
+                        },
+                        {
+                            "name": "外滩(黄浦江畔)",
+                            "cityname": "上海市",
+                            "citycode": "021",
+                            "adcode": "310101",
+                            "adname": "黄浦区",
+                            "location": "121.492127,31.233516",
+                        },
+                    ],
+                },
+            )
+        if request.url.path == "/v3/geocode/geo":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "1",
+                    "geocodes": [{"province": "上海市", "city": "上海市", "location": "121.497253,31.238235"}],
+                },
+            )
+        if request.url.path == "/v3/place/around":
+            assert request.url.params["location"] == "121.492127,31.233516"
+            return httpx.Response(200, json={"status": "1", "pois": []})
+        return httpx.Response(404)
+
+    install_handler(handler)
+    data = json.loads(await composite.search_places.ainvoke({"query": "本帮菜", "near": "外滩", "city": "上海"}))
+    assert paths == ["/v3/place/text", "/v3/place/around"]
+    assert data["center"] == {
+        "name": "外滩(黄浦江畔)",
+        "location": "121.492127,31.233516",
+        "district": "黄浦区",
+    }
+
+
+async def test_resolve_place_street_address_uses_geocode_only(install_handler):
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v3/geocode/geo":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "1",
+                    "geocodes": [
+                        {
+                            "province": "上海市",
+                            "city": "上海市",
+                            "district": "黄浦区",
+                            "adcode": "310101",
+                            "citycode": "021",
+                            "location": "121.4901,31.2392",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/v3/place/around":
+            assert request.url.params["location"] == "121.4901,31.2392"
+            return httpx.Response(200, json={"status": "1", "pois": []})
+        return httpx.Response(404)
+
+    install_handler(handler)
+    data = json.loads(await composite.search_places.ainvoke({"query": "咖啡", "near": "中山东一路1号", "city": "上海"}))
+    assert paths == ["/v3/geocode/geo", "/v3/place/around"]
+    assert data["center"] == {"name": "中山东一路1号", "location": "121.4901,31.2392", "district": "黄浦区"}
+
+
+async def test_resolve_place_poi_empty_and_failure_fallback_to_geocode(install_handler, caplog):
+    mode = {"case": "empty"}
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v3/place/text":
+            if mode["case"] == "empty":
+                return httpx.Response(200, json={"status": "1", "pois": [], "suggestion": {"cities": []}})
+            return httpx.Response(500, text="boom")
+        if request.url.path == "/v3/geocode/geo":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "1",
+                    "geocodes": [{"province": "上海市", "city": "上海市", "location": "121.45,31.22"}],
+                },
+            )
+        if request.url.path == "/v3/place/around":
+            return httpx.Response(200, json={"status": "1", "pois": []})
+        return httpx.Response(404)
+
+    install_handler(handler)
+    data = json.loads(await composite.search_places.ainvoke({"query": "茶馆", "near": "冷门小亭", "city": "上海"}))
+    assert paths == ["/v3/place/text", "/v3/geocode/geo", "/v3/place/around"]
+    assert data["center"] == {"name": "冷门小亭", "location": "121.45,31.22"}
+
+    paths.clear()
+    mode["case"] = "error"
+    with caplog.at_level("WARNING", logger="app.tools.amap.composite"):
+        data2 = json.loads(await composite.search_places.ainvoke({"query": "茶馆", "near": "冷门小亭", "city": "上海"}))
+    assert paths == ["/v3/place/text", "/v3/geocode/geo", "/v3/place/around"]
+    assert data2["center"]["location"] == "121.45,31.22"
+    assert any("退回地理编码" in r.message for r in caplog.records)
+
+
+async def test_resolve_place_poi_cross_city_ambiguity_and_suggestion_cities(install_handler):
+    mode = {"case": "exact_multi"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v3/place/text"
+        if mode["case"] == "exact_multi":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "1",
+                    "pois": [
+                        {"name": "万达广场", "cityname": "北京市", "location": "116.1,39.9"},
+                        {"name": "万达广场(CBD店)", "cityname": "北京市", "location": "116.2,39.9"},
+                        {"name": "万达广场(五角场)", "cityname": "上海市", "location": "121.5,31.3"},
+                        {"name": "万达广场", "cityname": "广州市", "location": "113.3,23.1"},
+                        {"name": "万达广场", "cityname": "杭州市", "location": "120.1,30.2"},
+                        {"name": "万达广场", "cityname": "南京市", "location": "118.8,31.9"},
+                    ],
+                },
+            )
+        if mode["case"] == "partial_multi":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "1",
+                    "pois": [
+                        {"name": "奥林匹克公园A", "cityname": "北京市", "location": "116.3,40.0"},
+                        {"name": "奥林匹克公园B", "cityname": "上海市", "location": "121.4,31.2"},
+                    ],
+                },
+            )
+        if mode["case"] == "exact_wins":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "1",
+                    "pois": [
+                        {
+                            "name": "人民广场(地铁站)",
+                            "cityname": "上海市",
+                            "adname": "黄浦区",
+                            "location": "121.47,31.23",
+                        },
+                        {"name": "人民广场商圈", "cityname": "北京市", "location": "116.4,39.9"},
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "status": "1",
+                "pois": [],
+                "suggestion": {"cities": [{"name": "北京市"}, {"name": "上海市"}]},
+            },
+        )
+
+    install_handler(handler)
+    amb_exact = json.loads(await composite.search_places.ainvoke({"query": "咖啡", "near": "万达广场"}))
+    assert amb_exact["code"] == "ambiguous_place"
+    assert amb_exact["candidates"] == [
+        "北京市 万达广场",
+        "上海市 万达广场(五角场)",
+        "广州市 万达广场",
+        "杭州市 万达广场",
+    ]
+
+    mode["case"] = "partial_multi"
+    amb_partial = json.loads(await composite.search_places.ainvoke({"query": "咖啡", "near": "奥林匹克"}))
+    assert amb_partial["code"] == "ambiguous_place"
+    assert amb_partial["candidates"] == ["北京市 奥林匹克公园A", "上海市 奥林匹克公园B"]
+
+    mode["case"] = "suggestion"
+    amb_sug = json.loads(await composite.search_places.ainvoke({"query": "咖啡", "near": "中央公园"}))
+    assert amb_sug["code"] == "ambiguous_place"
+    assert amb_sug["candidates"] == ["北京市", "上海市"]
+
+    mode["case"] = "exact_wins"
+    place, err_json = await composite._resolve_place("人民广场", None, "origin", prefer_poi=True)
+    assert err_json is None and place is not None
+    assert place.name == "人民广场(地铁站)" and place.city == "上海市" and place.district == "黄浦区"
+
+
+async def test_weather_uses_geocode_and_never_calls_poi_search(install_handler):
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v3/geocode/geo":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "1",
+                    "geocodes": [
+                        {"province": "上海市", "city": "上海市", "adcode": "310000", "location": "121.4,31.2"}
+                    ],
+                },
+            )
+        if request.url.path == "/v3/weather/weatherInfo":
+            if request.url.params["extensions"] == "base":
+                return httpx.Response(
+                    200,
+                    json={"status": "1", "lives": [{"city": "上海市", "weather": "晴", "temperature": "20"}]},
+                )
+            return httpx.Response(200, json={"status": "1", "forecasts": [{"city": "上海市", "casts": []}]})
+        return httpx.Response(404)
+
+    install_handler(handler)
+    res = json.loads(await composite.weather.ainvoke({"city": "上海"}))
+    assert "/v3/place/text" not in paths
+    assert paths.count("/v3/geocode/geo") == 1
+    assert res["city"] == "上海市"
+
+
+def test_summarize_transit_formats_direction_and_preserves_other_names():
+    transit = {
+        "segments": [
+            {
+                "bus": {
+                    "buslines": [
+                        {
+                            "name": "地铁2号线(蟠祥路·国家会计学院--浦东1号2号航站楼)",
+                            "departure_stop": {"name": "虹桥火车站"},
+                            "arrival_stop": {"name": "陆家嘴"},
+                            "distance": "20000",
+                            "via_stops": [{"name": f"s{i}"} for i in range(11)],
+                        }
+                    ]
+                }
+            },
+            {
+                "bus": {
+                    "buslines": [
+                        {
+                            "name": "地铁4号线(环线)",
+                            "departure_stop": {"name": "世纪大道"},
+                            "arrival_stop": {"name": "中山公园"},
+                            "distance": "12000",
+                            "via_stops": [{"name": "a"}],
+                        }
+                    ]
+                }
+            },
+        ]
+    }
+    steps, transfers, _dist = composite._summarize_transit(transit)
+    assert transfers == 1
+    assert steps == [
+        "乘地铁2号线（开往浦东1号2号航站楼方向，虹桥火车站→陆家嘴，12站）",
+        "乘地铁4号线(环线)（世纪大道→中山公园，2站）",
+    ]
 
 
 async def test_place_detail_normal_not_found_and_error(install_handler):

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass
@@ -20,6 +21,8 @@ from typing import Any, Literal
 from langchain_core.tools import BaseTool, StructuredTool
 
 from app.tools.amap import client, impl
+
+logger = logging.getLogger(__name__)
 
 RouteMode = Literal["transit", "driving", "walking", "bicycling"]
 
@@ -30,6 +33,11 @@ _MAX_ALTERNATIVES = 2
 _MAX_FORECAST_DAYS = 4
 _MAX_STEP_CHARS = 80
 _MAX_CANDIDATES = 5
+_MAX_POI_CANDIDATES = 4
+_POI_RESOLVE_OFFSET = 10
+_POI_AMBIGUITY_POOL_SIZE = 5
+_STREET_ADDR_RE = re.compile(r"(路|街|道|巷|弄|里|村|段)\s*\d+\s*(号|弄)")
+_BUSLINE_DIR_RE = re.compile(r"^(.+?)\s*[（(]([^()（）]+?)--([^()（）]+?)[）)]\s*$")
 
 
 @dataclass(frozen=True)
@@ -39,6 +47,7 @@ class _ResolvedPlace:
     city: str
     citycode: str
     adcode: str
+    district: str = ""
     is_coord: bool = False
 
 
@@ -106,6 +115,45 @@ def _put(target: dict[str, Any], key: str, val: Any) -> None:
 
 def _city_from_obj(obj: dict[str, Any]) -> str:
     return _non_empty_str(obj.get("city")) or _non_empty_str(obj.get("province")) or ""
+
+
+def _poi_city(poi: dict[str, Any]) -> str:
+    return _non_empty_str(poi.get("cityname")) or _non_empty_str(poi.get("pname")) or ""
+
+
+def _place_ref(place: _ResolvedPlace) -> dict[str, str]:
+    obj: dict[str, str] = {"name": place.name, "location": place.location}
+    if place.district:
+        obj["district"] = place.district
+    return obj
+
+
+def _strip_trailing_parens(name: str) -> str:
+    s = name.strip()
+    while s and s[-1] in ")）":
+        close_ch = s[-1]
+        open_ch = "(" if close_ch == ")" else "（"
+        depth = 0
+        idx = -1
+        for i in range(len(s) - 1, -1, -1):
+            if s[i] == close_ch:
+                depth += 1
+            elif s[i] == open_ch:
+                depth -= 1
+                if depth == 0:
+                    idx = i
+                    break
+        if idx == -1:
+            break
+        s = s[:idx].strip()
+    return s
+
+
+def _is_same_poi_name(poi: dict[str, Any], target: str) -> bool:
+    raw = _non_empty_str(poi.get("name")) or ""
+    if not raw:
+        return False
+    return _strip_trailing_parens(raw) == target
 
 
 def _extract_open_hours(poi: dict[str, Any], biz_ext: dict[str, Any]) -> str | None:
@@ -185,8 +233,100 @@ def _extract_poi(
     return item
 
 
-async def _resolve_place(val: str, city: str | None, label: str) -> tuple[_ResolvedPlace | None, str | None]:
-    """解析地点：坐标直接规整；文字地址调 impl.maps_geo，跨城歧义返回 ambiguous_place + candidates。"""
+async def _resolve_place_via_poi(
+    text: str, city_clean: str | None, label: str
+) -> tuple[_ResolvedPlace | None, str | None, bool]:
+    """用 /v3/place/text 解析地点名。返回 (place, err_json, should_fallback_to_geo)。"""
+    params: dict[str, str] = {
+        "keywords": text,
+        "offset": str(_POI_RESOLVE_OFFSET),
+        "page": "1",
+        "extensions": "all",
+    }
+    if city_clean is not None:
+        params["city"] = city_clean
+        params["citylimit"] = "true"
+    data, http_err = await client.get("/v3/place/text", params)
+    if data is None:
+        logger.warning("[amap] POI 解析 %s '%s' 请求失败，退回地理编码: %s", label, text, http_err)
+        return None, None, True
+    if data.get("status") != "1":
+        logger.warning(
+            "[amap] POI 解析 %s '%s' 接口返回失败，退回地理编码: %s",
+            label,
+            text,
+            data.get("info") or data.get("infocode") or "unknown",
+        )
+        return None, None, True
+
+    valid_pois = [p for p in _as_list(data.get("pois")) if isinstance(p, dict) and _non_empty_str(p.get("location"))]
+    if not valid_pois:
+        if city_clean is None:
+            sug_raw = _as_list(_as_dict(data.get("suggestion")).get("cities"))
+            sug_cities = list(
+                dict.fromkeys(name for c in sug_raw if isinstance(c, dict) and (name := _non_empty_str(c.get("name"))))
+            )
+            if sug_cities:
+                shown = sug_cities[:_MAX_POI_CANDIDATES]
+                names = "、".join(shown)
+                return (
+                    None,
+                    _err(
+                        f"{label} '{text}' 有歧义：匹配到多个城市（{names}），请补充城市后重试。",
+                        "ambiguous_place",
+                        candidates=shown,
+                    ),
+                    False,
+                )
+        return None, None, True
+
+    exact = [p for p in valid_pois if _is_same_poi_name(p, text)]
+    if city_clean is None:
+        pool = exact if exact else valid_pois[:_POI_AMBIGUITY_POOL_SIZE]
+        seen_cities: list[str] = []
+        cand_labels: list[str] = []
+        for p in pool:
+            c = _poi_city(p)
+            if not c or c in seen_cities:
+                continue
+            seen_cities.append(c)
+            p_name = _non_empty_str(p.get("name")) or text
+            cand_labels.append(f"{c} {p_name}")
+        if len(seen_cities) > 1:
+            shown = cand_labels[:_MAX_POI_CANDIDATES]
+            names = "、".join(shown)
+            return (
+                None,
+                _err(
+                    f"{label} '{text}' 有歧义：匹配到多个城市（{names}），请补充城市后重试。",
+                    "ambiguous_place",
+                    candidates=shown,
+                ),
+                False,
+            )
+
+    chosen = exact[0] if exact else valid_pois[0]
+    loc = _non_empty_str(chosen.get("location"))
+    if loc is None:
+        return None, None, True
+    return (
+        _ResolvedPlace(
+            name=_non_empty_str(chosen.get("name")) or text,
+            location=loc,
+            city=_poi_city(chosen) or (city_clean or ""),
+            citycode=_non_empty_str(chosen.get("citycode")) or "",
+            adcode=_non_empty_str(chosen.get("adcode")) or "",
+            district=_non_empty_str(chosen.get("adname")) or "",
+        ),
+        None,
+        False,
+    )
+
+
+async def _resolve_place(
+    val: str, city: str | None, label: str, *, prefer_poi: bool = True
+) -> tuple[_ResolvedPlace | None, str | None]:
+    """解析地点：坐标直接规整；非门牌名且 prefer_poi 时先查 /v3/place/text，失败或空则退回地理编码。"""
     coord = impl.normalize_coordinates(val)
     if coord is not None:
         return _ResolvedPlace(name=coord, location=coord, city="", citycode="", adcode="", is_coord=True), None
@@ -194,6 +334,10 @@ async def _resolve_place(val: str, city: str | None, label: str) -> tuple[_Resol
     if not text:
         return None, _err(f"{label} 不能为空", "bad_request")
     city_clean = (city or "").strip() or None
+    if prefer_poi and not _STREET_ADDR_RE.search(text):
+        place, err_json, fallback = await _resolve_place_via_poi(text, city_clean, label)
+        if not fallback:
+            return place, err_json
     geo = await impl.maps_geo(text, city_clean)
     if "error" in geo:
         return None, _err(f"解析 {label} '{text}' 失败：{geo['error']}", "upstream_error")
@@ -221,6 +365,7 @@ async def _resolve_place(val: str, city: str | None, label: str) -> tuple[_Resol
             city=_city_from_obj(first) or (city_clean or ""),
             citycode=_non_empty_str(first.get("citycode")) or "",
             adcode=_non_empty_str(first.get("adcode")) or "",
+            district=_non_empty_str(first.get("district")) or "",
         ),
         None,
     )
@@ -278,14 +423,21 @@ def _summarize_transit(transit: dict[str, Any]) -> tuple[list[str], int | None, 
             arr_name = _non_empty_str(arr.get("name"))
             via_stops = _as_list(first_line.get("via_stops"))
             detail_parts: list[str] = []
+            m_dir = _BUSLINE_DIR_RE.match(line_name)
+            if m_dir is not None:
+                display_line = m_dir.group(1).strip()
+                terminus = m_dir.group(3).strip()
+                detail_parts.append(f"开往{terminus}方向")
+            else:
+                display_line = line_name
             if dep_name and arr_name:
                 detail_parts.append(f"{dep_name}→{arr_name}")
             if via_stops:
                 detail_parts.append(f"{len(via_stops) + 1}站")
             if detail_parts:
-                steps.append(f"乘{line_name}（{'，'.join(detail_parts)}）")
+                steps.append(f"乘{display_line}（{'，'.join(detail_parts)}）")
             else:
-                steps.append(f"乘{line_name}")
+                steps.append(f"乘{display_line}")
             ride_legs += 1
             continue
 
@@ -364,10 +516,10 @@ async def _search_places(
     center_obj: dict[str, str] | None = None
 
     if near_text:
-        center, err_json = await _resolve_place(near_text, city_text or None, "near")
+        center, err_json = await _resolve_place(near_text, city_text or None, "near", prefer_poi=True)
         if center is None:
             return err_json or _err("无法解析中心位置", "not_found")
-        center_obj = {"name": center.name, "location": center.location}
+        center_obj = _place_ref(center)
         data, http_err = await client.get(
             "/v3/place/around",
             {
@@ -428,8 +580,8 @@ async def _plan_route(
     d_city_hint = (destination_city or "").strip() or o_city_hint
 
     o_res, d_res = await asyncio.gather(
-        _resolve_place(o_text, o_city_hint, "origin"),
-        _resolve_place(d_text, d_city_hint, "destination"),
+        _resolve_place(o_text, o_city_hint, "origin", prefer_poi=True),
+        _resolve_place(d_text, d_city_hint, "destination", prefer_poi=True),
     )
     o_place, o_err = o_res
     if o_place is None:
@@ -467,8 +619,8 @@ async def _plan_route(
 
     out: dict[str, Any] = {
         "mode": clean_mode,
-        "origin": {"name": o_place.name, "location": o_place.location},
-        "destination": {"name": d_place.name, "location": d_place.location},
+        "origin": _place_ref(o_place),
+        "destination": _place_ref(d_place),
     }
 
     if clean_mode == "transit":
@@ -518,7 +670,7 @@ async def _weather(city: str) -> str:
     if re.fullmatch(r"\d{6}", clean_city):
         adcode = clean_city
     else:
-        place, err_json = await _resolve_place(clean_city, None, "city")
+        place, err_json = await _resolve_place(clean_city, None, "city", prefer_poi=False)
         if place is None:
             return err_json or _err(f"未找到城市：{clean_city}", "not_found")
         if not place.adcode:

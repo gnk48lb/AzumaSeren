@@ -439,6 +439,72 @@ def test_rag_image_hit_returns_text_only(tmp_path: Path, monkeypatch):
     assert "data:image" not in out
 
 
+def test_url_is_user_provided_strict_whole_url_match(monkeypatch):
+    def allowed_with(user_text: str, url: str) -> bool:
+        monkeypatch.setattr(knowledge_tools, "_collect_allowed_user_texts", lambda: [user_text])
+        return knowledge_tools._url_is_user_provided(url)
+
+    assert allowed_with("看看 https://example.com/ ，这是什么", "https://example.com/") is True
+    assert allowed_with("看看 https://example.com/ ，这是什么", "https://example.com") is True
+    assert allowed_with("https://example.com/post.", "https://example.com/post") is True
+    assert (
+        allowed_with("https://zh.wikipedia.org/wiki/上海", "https://zh.wikipedia.org/wiki/%E4%B8%8A%E6%B5%B7") is True
+    )
+    assert allowed_with("https://example.com/a", "https://example.com/a?x=1") is False
+    assert allowed_with("https://example.com/a", "https://example.com/a/b") is False
+    assert allowed_with("https://evil-example.com", "https://example.com") is False
+    assert allowed_with("https://evil.com/r/example.com", "https://example.com") is False
+
+
+def test_build_context_short_doc_returns_full_and_dedups_long_doc_keeps_chunks(tmp_path: Path, monkeypatch):
+    recipes_dir = tmp_path / "source" / "recipes"
+    recipes_dir.mkdir(parents=True)
+    short_file = recipes_dir / "tea_egg.md"
+    short_full = "# 茶叶蛋\n步骤：煮蛋、敲裂、卤制。\n计算：6 枚鸡蛋配 15 克茶叶。"
+    short_file.write_text(short_full, encoding="utf-8")
+
+    long_file = recipes_dir / "long_guide.md"
+    long_file.write_text("长" * 3001, encoding="utf-8")
+
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+
+    def mk_hit(rel: str, chunk_id: str, text: str):
+        return (
+            0.9,
+            {
+                "entity": {
+                    "text": text,
+                    "source_path": rel,
+                    "chunk_id": chunk_id,
+                    "content_type": "text",
+                    "image_path": "",
+                }
+            },
+        )
+
+    short_docs = knowledge_tools._build_context(
+        [
+            mk_hit(r"source\recipes\tea_egg.md", "c1", "片段1"),
+            mk_hit("source/recipes/tea_egg.md", "c2", "片段2"),
+            mk_hit(r"source\recipes\tea_egg.md", "c3", "片段3"),
+        ]
+    )
+    assert len(short_docs) == 1
+    assert short_docs[0] == f"[来源：tea_egg.md] {short_full}"
+    assert "计算：6 枚鸡蛋配 15 克茶叶。" in short_docs[0]
+
+    long_docs = knowledge_tools._build_context(
+        [
+            mk_hit(r"source\recipes\long_guide.md", "c1", "长文档片段1"),
+            mk_hit(r"source\recipes\long_guide.md", "c2", "长文档片段2"),
+        ]
+    )
+    assert long_docs == [
+        "[来源：long_guide.md] (c1): 长文档片段1",
+        "[来源：long_guide.md] (c2): 长文档片段2",
+    ]
+
+
 def test_tool_descriptions_updated():
     assert "每回合最多调用 2 次" in knowledge_tools.rag.description
     assert "每次委派最多只能调用本工具 1 次" not in knowledge_tools.rag.description

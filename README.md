@@ -49,9 +49,9 @@ L0 Config & Utils    (app/config.py, app/utils/*)
 
 ### 2.3 工具与后台工作台清单（S2-1）
 1. **信息查询工具（9 个，全部只读，主图与定时图直接挂载）**:
-   - 资料组：`rag`（本地 Milvus 知识库，只回文字、命中图片说明时给完整文字描述而不附原图，每回合最多 2 次）、`web_search`（Tavily 全网搜索，每回合最多 4 次）、`read_webpage_content`（只读抓正文，只允许读取当前对话用户原话里发过的链接、定时图看任务内容，返回前加非指令提示，每回合最多 3 次）。
+   - 资料组：`rag`（本地 Milvus 知识库，只回文字、命中图片说明时给完整文字描述而不附原图；文本资料整篇 ≤ 3000 字时返回整篇并跳过同文件其余命中，超长或读不到回片段；出错返回固定文案不透传异常原文；每回合最多 2 次）、`web_search`（Tavily 全网搜索，每回合最多 4 次）、`read_webpage_content`（只读抓正文，只允许读取当前对话用户原话里发过的链接、定时图看任务内容；按整条链接比较，忽略协议头、末尾标点与 `/`、百分号编码差异，返回前加非指令提示，每回合最多 3 次）。
    - 资料库组：`av_graph_rag`（Neo4j 知识图谱，每回合最多 4 次）、`execute_sql`（MySQL 只读 SELECT，说明中附表结构与止损提示，每回合最多 4 次）。
-   - 地图组（高德 4 个复合工具，`app/tools/amap/composite.py`，取代原 12 个细粒度工具与快照）：`search_places`（4）、`plan_route`（5，公交自动取城市）、`weather`（3，含实时与最多 4 天预报）、`place_detail`（5）。返回紧凑 JSON、空值（含 `[]`）省略、不回折线与照片。
+   - 地图组（高德 4 个复合工具，`app/tools/amap/composite.py`，取代原 12 个细粒度工具与快照）：`search_places`（4）、`plan_route`（5，公交自动取城市、线路方向改写为“开往终点方向”）、`weather`（3，仍走地理编码，含实时与最多 4 天预报）、`place_detail`（5）。`plan_route` 起终点与 `search_places` 的 `near` 非门牌地名先用 `/v3/place/text` 关键词搜索（同名优先，未给城市跨城回 `ambiguous_place`），门牌地址与空结果/请求失败退回地理编码；`origin` / `destination` / `center` 返回匹配地点名，有行政区带 `district`。返回紧凑 JSON、空值（含 `[]`）省略、不回折线与照片。
 2. **辅助与管理工具有**: `get_current_time`（主图与定时图均挂载）；主图另挂会话回溯 `get_session_events` / `search_session_history`、后台派活 `spawn_job` / `send_to_job` / `stop_job` / `list_jobs`（仅 `job_build` 可用时）、定时任务管理 `create_scheduled_task` / `list_scheduled_tasks` / `cancel_scheduled_task`（仅 `SCHEDULER_ENABLED` 打开时）。定时图恰为 9 个信息工具 + `get_current_time`。
 3. **后台 CodeAgent（异步 job，非同步 `task` 子专家）**: 代码执行与数据分析云端沙箱工作台（Modal，见 2.4 与 `docs/phoenix-contract.md`）。由 `app/agents/job_agent.py` 在 `build_main_agents` 中先于主图装配（装配失败即按无代码能力处理，主管不挂派活工具），挂载 `FilesystemMiddleware`（7 个沙箱工具，不含 `delete`）、`execute_python_code`、`submit_report` 与 `share_now`（共 10 个工具）。专属可读写会话工作目录为 `/work/...`，交付箱为 `/work/outputs/...`，只读技能路由 `/skills/` 指向 `skills_member/`。
 
