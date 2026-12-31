@@ -491,14 +491,16 @@ du -sh logs                                                   # 日志占用
 0 4 * * 1 /home/ubuntu/gnk48-agent/deploy/cloud/backup.sh >> /home/ubuntu/gnk48-data/backup.log 2>&1
 ```
 
-**升级云端沙箱镜像到 v2（文件成果交付，由你手动做）：** 代码里 `MODAL_IMAGE_NAME` 的默认值现在就是 `gnk48-python-ds:v2`，所以要**先发布镜像、再 `update.sh`**，否则更新之后第一次要沙箱时会因为镜像不存在而失败（用户只会看到“云端代码沙箱暂时不可用”）。在有 Modal 令牌的机器上（`.env` 里有 `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET`）：
+**升级云端沙箱镜像到 v3（matplotlib 3.11.2 修复中文字面解析，由你手动做）：** 代码里 `MODAL_IMAGE_NAME` 的默认值现在就是 `gnk48-python-ds:v3`，所以要**先发布镜像、再 `update.sh`**，否则更新之后第一次要沙箱时会因为镜像不存在而失败（用户只会看到“云端代码沙箱暂时不可用”）。在有 Modal 令牌的机器上（`.env` 里有 `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET`）：
 
 ```bash
-uv run python scripts/build_modal_image.py --name gnk48-python-ds:v2                  # 要几分钟，会产生少量费用，运行前会要求确认
-uv run python scripts/build_modal_image.py --name gnk48-python-ds:v2 --check-only     # 复验：逐项验收，并打印 pandoc 与 pymupdf / weasyprint 的实际版本
+uv run python scripts/build_modal_image.py --name gnk48-python-ds:v3                  # 要几分钟，会产生少量费用，运行前会要求确认
+uv run python scripts/build_modal_image.py --name gnk48-python-ds:v3 --check-only     # 复验：逐项验收，并打印 pandoc 与 pymupdf / weasyprint 的实际版本
 ```
 
-验收全部通过后，再在云主机上 `deploy/cloud/update.sh` 并重启服务。云主机 `.env` 里 `MODAL_IMAGE_NAME` 不写（取默认的 v2）或写成 `gnk48-python-ds:v2` 都行。
+验收全部通过后，再在云主机上 `deploy/cloud/update.sh` 并重启服务。云主机 `.env` 里 `MODAL_IMAGE_NAME` 不写（取默认的 v3）或写成 `gnk48-python-ds:v3` 都行。
+
+**回退到 v2（仅回退 matplotlib 升级，保留文件交付）：** 在 `.env` 里写 `MODAL_IMAGE_NAME=gnk48-python-ds:v2`，再 `sudo systemctl restart gnk48-bot`。
 
 **回退文件交付：** 在 `.env` 里写 `MODAL_IMAGE_NAME=gnk48-python-ds:v1` 与 `CLOUD_FILE_DELIVERY_ENABLED=false`，再 `sudo systemctl restart gnk48-bot`。两项要一起改：v1 镜像里没有 pandoc 与 `/opt/delivery/`，不关开关的话提示词会声称有这些能力。只想停掉文件交付、镜像不动，就只加 `CLOUD_FILE_DELIVERY_ENABLED=false`。开关关闭后，主管与 CodeAgent 的提示词、文件清单块都逐字回到引入文件交付之前的样子。
 

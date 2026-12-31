@@ -129,7 +129,7 @@ def test_b1_config_defaults():
         "MODAL_DISABLED": False,
         "MODAL_TOKENS_PRESENT": False,
         "MODAL_APP_NAME": "gnk48-code-sandbox",
-        "MODAL_IMAGE_NAME": "gnk48-python-ds:v2",
+        "MODAL_IMAGE_NAME": "gnk48-python-ds:v3",
         "MODAL_CPU_REQUEST": 0.25,
         "MODAL_CPU_LIMIT": 4.0,
         "MODAL_MEMORY_MB_REQUEST": 512,
@@ -187,7 +187,7 @@ def test_b2_config_clamping():
     assert _config_probe({"MODAL_INTERRUPT_MODE": "bogus"})["MODAL_INTERRUPT_MODE"] == "soft"
 
     c = _config_probe({"MODAL_APP_NAME": "   ", "MODAL_IMAGE_NAME": "   "})
-    assert (c["MODAL_APP_NAME"], c["MODAL_IMAGE_NAME"]) == ("gnk48-code-sandbox", "gnk48-python-ds:v2"), c
+    assert (c["MODAL_APP_NAME"], c["MODAL_IMAGE_NAME"]) == ("gnk48-code-sandbox", "gnk48-python-ds:v3"), c
     c = _config_probe({"MODAL_APP_NAME": " my-app ", "MODAL_IMAGE_NAME": " x:v2 "})
     assert (c["MODAL_APP_NAME"], c["MODAL_IMAGE_NAME"]) == ("my-app", "x:v2"), c
 
@@ -2257,6 +2257,8 @@ def test_m_image_definition_and_scripts():
         "HOME": "/work",
     }
     assert "Glyph" in modal_image.FONT_SELFCHECK_PY and "findfont" in modal_image.FONT_SELFCHECK_PY
+    assert 'findfont("Noto Sans CJK SC", fallback_to_default=False)' in modal_image.FONT_SELFCHECK_PY
+    assert '.family_name == "Noto Sans CJK SC"' in modal_image.FONT_SELFCHECK_PY
     assert 'savefig("/tmp/selftest.png")' in modal_image.FONT_SELFCHECK_PY
     assert 'savefig("/work/outputs/selftest.png")' in modal_image.font_selfcheck_py("/work/outputs/selftest.png")
 

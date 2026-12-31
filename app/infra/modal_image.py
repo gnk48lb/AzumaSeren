@@ -1,8 +1,9 @@
 """Modal 云端沙箱的命名镜像定义 (所在层: L1，纯定义，不导入 modal)
 
 镜像由用户手动运行 scripts/build_modal_image.py 构建并发布一次；运行时只用 Image.from_name(config.MODAL_IMAGE_NAME)，
-运行时代码里绝不构建镜像。镜像内容变了就升 tag（如 :v2）并改 .env 里的 MODAL_IMAGE_NAME，不要原地覆盖旧 tag。
+运行时代码里绝不构建镜像。镜像内容变了就升 tag（如 :v3）并改 .env 里的 MODAL_IMAGE_NAME，不要原地覆盖旧 tag。
 v2 在 v1 之上加了“文件成果交付”要用的 pandoc / WeasyPrint / pymupdf 与 /opt/delivery 下的预置脚本（见 deploy/sandbox/delivery/）。
+v3 在 v2 之上将 matplotlib 升至 3.11.2（完整识别 Noto Sans CJK .ttc 里的简体字面），并加强了字体自检断言。
 
 build_image() 接收**已经导入的 modal 模块**（构建脚本通过 modal_sandbox.load_modal() 取得），返回未构建的 modal.Image，
 所以这个模块本身不依赖 modal 包，测试里传 FakeModal 就能离线检查整条操作链。
@@ -100,7 +101,12 @@ IMAGE_ENV = {
 # 构建期 / 验收期自检：渲染含中文与负号的图，断言没有 Glyph missing 警告与 findfont 噪声（内容取自 deploy/sandbox/Dockerfile）
 _FONT_SELFCHECK_TEMPLATE = """import sys, warnings, io
 import matplotlib
+import matplotlib.font_manager as fm
 import matplotlib.pyplot as plt
+
+assert (
+    fm.get_font(fm.findfont("Noto Sans CJK SC", fallback_to_default=False)).family_name == "Noto Sans CJK SC"
+), "Noto Sans CJK SC font not resolved cleanly"
 
 stderr_capture = io.StringIO()
 old_stderr = sys.stderr

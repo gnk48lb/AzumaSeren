@@ -175,7 +175,7 @@ def test_a1_config_defaults():
         "DELIVERY_MAX_FILES_PER_TURN": 3,
         "DELIVERY_MAX_TOTAL_MB": 15,
         "QQ_PASSIVE_REPLY_LIMIT": 4,
-        "MODAL_IMAGE_NAME": "gnk48-python-ds:v2",
+        "MODAL_IMAGE_NAME": "gnk48-python-ds:v3",
         "MODAL_CPU_LIMIT": 4.0,
         "MODAL_CPU_REQUEST": 0.25,
         "MODAL_MEMORY_MB_LIMIT": 4096,

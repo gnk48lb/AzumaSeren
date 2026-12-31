@@ -187,7 +187,7 @@ MODAL_TOKENS_PRESENT = bool(os.getenv("MODAL_TOKEN_ID")) and bool(os.getenv("MOD
 MODAL_APP_NAME = (os.getenv("MODAL_APP_NAME") or "").strip() or "gnk48-code-sandbox"
 MODAL_IMAGE_NAME = (
     os.getenv("MODAL_IMAGE_NAME") or ""
-).strip() or "gnk48-python-ds:v2"  # v2 带文件交付用的 pandoc / WeasyPrint / pymupdf 与 /opt/delivery 脚本
+).strip() or "gnk48-python-ds:v3"  # v3 升 matplotlib 到 3.11.2 以识别 Noto Sans CJK SC；v2 带文件交付脚本
 MODAL_CPU_LIMIT = _env_float("MODAL_CPU_LIMIT", 4.0)
 MODAL_CPU_REQUEST = min(_env_float("MODAL_CPU_REQUEST", 0.25), MODAL_CPU_LIMIT)
 MODAL_MEMORY_MB_LIMIT = max(

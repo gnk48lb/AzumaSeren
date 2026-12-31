@@ -1,7 +1,7 @@
 """构建并发布 Modal 云端沙箱镜像（member 的 CodeAgent 用），随后在一个临时沙箱里做验收
 
 运行时代码只用 Image.from_name(MODAL_IMAGE_NAME)，绝不在运行时构建镜像；镜像由你手动运行本脚本构建并发布一次。
-构建会在 Modal 上产生少量费用，可能需要几分钟。镜像内容变了就升 tag（如 :v2）并改 .env 里的 MODAL_IMAGE_NAME，不要原地覆盖。
+构建会在 Modal 上产生少量费用，可能需要几分钟。镜像内容变了就升 tag（如 :v3）并改 .env 里的 MODAL_IMAGE_NAME，不要原地覆盖。
 
 用法：
     uv run python scripts/build_modal_image.py [--name NAME[:TAG]] [--with-optional] [--force] [--check-only] [--yes]

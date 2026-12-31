@@ -7,6 +7,8 @@ description: 在云端沙箱里用 matplotlib 绘制图表（折线图、柱状�
 
 ## 运行环境与执行方式
 - 镜像已预置中文字体（Noto Sans CJK）与统一主题样式，直接 `import matplotlib.pyplot as plt` 即可正常显示中文和负号，无需手动设置 rcParams 或字体探测。
+- 字体已配好，不要检查、安装或提取字体。
+- 出图后最多读图复核一次，只改重叠、截断、缺字和数据错误，不做美化微调。
 - 支持两种执行方式：
   1. 一次性绘图任务：直接调用 `execute_python_code` 一步完成准备数据、绘图与保存；
   2. 复杂脚本或多文件依赖：用 `write_file` 写脚本到 `/work/<name>.py`，再用 `execute("python3 /work/<name>.py")` 运行，局部调整用 `edit_file`。
