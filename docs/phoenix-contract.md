@@ -1,6 +1,6 @@
-# Phoenix-Muse 全局接口契约 v1.8
+# Phoenix-Muse 全局接口契约 v1.9
 
-> 日期：2026-12-31（v1.8）。起始代码基线：`AzumaSeren@8cdfa70`。
+> 日期：2026-12-31（v1.9）。起始代码基线：`AzumaSeren@8cdfa70`。
 > v1.1：§19 补充 Windows 本机已知失败。
 > v1.2：按 S1-2 对账修订 §4–§6、§8–§12、§14、§15，改动处标〔v1.2〕。
 > v1.3：按 S1-3 计划评审修订 §4、§8、§10–§13，改动处标〔v1.3〕。
@@ -9,6 +9,7 @@
 > v1.6：按 S1-6 计划评审修订 §4、§6、§14、§15，改动处标〔v1.6〕。
 > v1.7：按 S1-6 对账修订 §6、§14，改动处标〔v1.7〕。
 > v1.8：按 S1-7 实测修订 §6、§14、§20，改动处标〔v1.8〕。
+> v1.9：修订 §6、§13、§14，新增 §21（第 2 步接口），改动处标〔v1.9〕。
 > 地位：重构期间唯一的接口基线。与方向稿、补充说明、Muse 参考冲突时，以本文为准；任务卡与本文冲突时也以本文为准，并停下汇报。
 > 修改权：coding agent 不改本文。必须偏离时写进完成汇报的“偏差”一节，由架构师修订。
 
@@ -17,7 +18,7 @@
 - 只保留 cloud 形态（QQ + Web）。desktop / owner 本机路径删除。不设新旧双路径开关；回滚 = 切回旧仓库部署。
 - owner 与 member 同一张图、同一套工具，区别只在管理命令。配额按同一套默认值。
 - 不做按请求动态组装工具；子 agent 不嵌套。
-- 第 1 步只把 Code 能力改为异步 job。Knowledge / Media / Map 暂时仍走同步 `task`。
+- 第 1 步只把 Code 能力改为异步 job。Knowledge / Media / Map 暂时仍走同步 `task`。〔v1.9〕第 2 步起见 §21。
 - 同一会话最多 1 个沙箱 job 在跑，后来的排队，前一个结束后自动开始。
 
 ## 1. 术语
@@ -153,7 +154,7 @@ class TurnInfo:
    其余情况允许：派出后没有新消息、`title/brief` 不同的第二次 `spawn_job`，是模型在拆任务。〔v1.6〕`request_text` = 本回合各条原话**原样保留**（只去首尾空白，换行和缩进不动，用户贴的代码和表格照原样交给 job），内容相同的消息只留一条（比较时合并空白），多条之间空一行。超过 20000 字时截断，末尾注明后面部分没带上（含注明不超上限）。判重时两边都先合并空白再比较。派活时把 `turn_info.forwarded[job_id]` 记为当时的 `len(inputs)`。
 2. 排队满：该用户进行中（`queued + running`）的 job 数 ≥ 用户并发实际值（§17）+ `JOB_MAX_QUEUED_PER_USER`。按总数判断，不受调度时机影响。
 3. 每日分钟数：`JOB_DAILY_MINUTES_PER_MEMBER > 0` 且成员今日累计已达上限（默认 0，即不限制）。
-4. 〔v1.8〕上传文件核对（建任务前，先等本用户在途的下载）：模型还没在清单里看到过（本轮送入的最后一条消息之后才落地）、`brief` 也没提到路径的文件 → 拒绝一次并给出路径；`brief` 里的 `/work/uploads/…` 不是上次 `/reset` 之后上传的，或沙箱代次不符 → 拒绝，让用户重发。（QQ 同时发文件和文字时，文字常常先到。）
+4. 〔v1.8〕上传文件核对（建任务前，先等本用户在途的下载）：模型还没在清单里看到过（本轮送入的最后一条消息之后才落地）、`brief` 也没提到的文件 → 拒绝一次并给出路径；`brief` 提到的已上传文件早于上次 `/reset` 或沙箱代次不符 → 拒绝，让用户重发。“提到”按磁盘文件名是否出现在 `brief` 里判断，不从 `brief` 里抽路径〔v1.9〕。（QQ 同时发文件和文字时，文字常常先到。）
 
 所有 job 工具只能操作本用户的 job。
 
@@ -327,7 +328,7 @@ class DeliveryAdapter(Protocol):
 
 ## 13. 结果回到会话上下文
 
-- **惰性注入**：下一条用户消息进来时，把本会话 `context_consumed_at IS NULL` 的终态 job 拼成 `<job_results>` 块，放进该 `HumanMessage`（做法同 `<scheduled_push_context>`）。内容：编号、标题、状态、`user_reply`、`key_points`、文件名，并注明结果有没有到用户手里〔v1.4〕：QQ 任务按投递记录写（已发给用户 / 还在发送 / 有内容没发出，可发 `/jobs resend n`；过程回执不算），网页任务写“已显示在网页对话里”，被停止的任务写“用户已停止，没有发送结果”。回合成功收尾后标记已消费，挂起等授权也算〔v1.4〕。不用事件日志边界推断，只用这个游标。
+- **惰性注入**：下一条用户消息进来时，把本会话 `context_consumed_at IS NULL` 的终态 job 拼成 `<job_results>` 块，放进该 `HumanMessage`（做法同 `<scheduled_push_context>`）。内容：编号、标题、状态、`user_reply`、`key_points`、文件名，并注明结果有没有到用户手里〔v1.4〕：QQ 任务按投递记录写（已发给用户 / 还在发送 / 有内容没发出，可发 `/jobs resend n`，成功的任务另注明结果还在、不要因此重做〔v1.9〕；过程回执不算），网页任务写“已显示在网页对话里”，被停止的任务写“用户已停止，没有发送结果”。回合成功收尾后标记已消费，挂起等授权也算〔v1.4〕。不用事件日志边界推断，只用这个游标。
 - **运行中清单**：`RunningJobsMiddleware` 在每次模型调用时，把 `<running_jobs>`（编号、状态、标题、已用时、最近步骤）拼到请求副本里最后一条 `HumanMessage` 上，**不写进 state**。只能用 `wrap_model_call` 类钩子；`before_* / after_*` 会新增图节点，挤占主图 60 步上限。
 - `trace_view` 剥离上下文标签的正则加上 `job_results`、`running_jobs`。
 - 会话导出与历史检索包含 `job_result` 事件。
@@ -341,7 +342,7 @@ class DeliveryAdapter(Protocol):
 5. 问进度、问为什么失败或没做完 → 依据 `<running_jobs>`、`<job_results>`、`list_jobs` 回答；用户没要求就不重做。
 6. 对任务结果做简单算术可以直接算，说明依据的数字。
 7. 用户要停某个任务 → `stop_job`。
-8. 〔v1.2，v1.6 扩充〕job 只看得到本回合原话、`brief`、最近几条对话（长消息只留开头）和上传文件清单；看不到聊天里发的图片〔v1.8〕、长期记忆、主管本回合向专家查到的结果，也没有搜索和读网页的工具。任务要用的数据不在本回合原话里时，主管先拿到，再把要用的部分如实抄进 `brief`（这不算扩写需求）；放不下就只抄关键数据，或请用户以文件发送。要先查资料再算的任务分两步：先 `task`，后 `spawn_job`。〔v1.8〕用户以文件方式上传的图片 job 能直接看，`brief` 不指定识别方法。
+8. 〔v1.2，v1.6 扩充〕job 只看得到本回合原话、`brief`、最近几条对话（长消息只留开头）和上传文件清单；看不到聊天里发的图片〔v1.8〕、长期记忆、主管本回合用工具查到的内容〔v1.9〕，也没有搜索和读网页的工具。任务要用的数据不在本回合原话里时，主管先拿到，再把要用的部分如实抄进 `brief`（这不算扩写需求）；放不下就只抄关键数据，或请用户以文件发送。要先查资料再算的任务分两步：先查，后 `spawn_job`。〔v1.8〕用户以文件方式上传的图片 job 能直接看，`brief` 不指定识别方法。
 9. 〔v1.6〕job 工具返回拒绝或失败时，如实说没有开始或没有转达。
 10. 〔v1.8〕本条消息没有上传清单、又看不出指哪个文件时问一句，不从更早的历史里挑文件顶替。
 
@@ -408,6 +409,27 @@ class DeliveryAdapter(Protocol):
 
 ## 20. 后续步骤（未冻结）
 
-第 2 步：Knowledge、Media 直调，Map 压成复合工具。第 3 步：通用 job 工厂、同会话真并行。第 4 步：定时任务变成 job 的触发源、只读工具清单。第 5–6 步：渠道收口与清理。接口到时再补进本文。
+第 2 步：见 §21。第 3 步：通用 job 工厂、同会话真并行。第 4 步：定时任务变成 job 的触发源、只读工具清单。第 5–6 步：渠道收口与清理。接口到时再补进本文。
 
 〔v1.8〕S1-8 合入后开始第 2 步。生产（VPS）在重构完成后一次更新。
+
+## 21. 第 2 步：主管直调〔v1.9〕
+
+- 取消同步子专家与 `task`。9 个信息工具，全部只读：`rag`、`web_search`、`read_webpage_content`、`av_graph_rag`、`execute_sql`、`search_places`、`plan_route`、`weather`、`place_detail`。定时图恰为这 9 个加 `get_current_time`；主图另加会话回溯、派活、定时工具。
+- 单回合有软上限。已结束问答里的长工具结果在请求副本里截断，不写 state。
+- `read_webpage_content` 只读用户自己发过的链接（定时任务看任务内容）。
+- `rag` 只回文字，不附知识库原图。
+- 进度提示由信息工具调用触发。
+
+### 地图复合工具
+
+返回紧凑 JSON 字符串；数字用数字类型；高德的空值（含 `[]`）省略；不回折线和照片。地点参数接受名称或 `经度,纬度`，歧义不猜。失败回 `{"error": 原因, "code": …, "candidates"?: […]}`，`code` 取 `ambiguous_place`、`not_found`、`bad_request`、`upstream_error`。
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `search_places` | `query`、`near=""`、`city=""`、`radius_m=3000`、`limit=5`（上限 10）。有 `near` 走周边搜，否则关键词搜（给了 `city` 就限定） | `center?`、`places[]{id,name,type,address,location,distance_m?,rating?,avg_cost_cny?,tel?,open_hours?}`。评分等从同一次搜索取，不逐个查详情 |
+| `plan_route` | `origin`、`destination`、`mode`（transit / driving / walking / bicycling，必填）、`city=""`、`destination_city=""`。公交要的城市从解析结果自动取 | `mode,origin{name,location},destination{name,location},distance_m,duration_s,toll_cny?,fare_cny?,walking_distance_m?,transfers?,steps[]`（≤10 句）`,alternatives?[]`（≤2 句） |
+| `weather` | `city` | `city,now?{weather,temp_c,wind,humidity_pct?,reported_at},forecast[]{date,day,night,temp_low_c,temp_high_c}`（≤4 天） |
+| `place_detail` | `id` | `id,name,type,address,location,tel?,open_hours?,rating?,avg_cost_cny?,business_area?` |
+
+体积参考：5 条搜索结果不超过 1500 字符，一条路线不超过 1200 字符。
