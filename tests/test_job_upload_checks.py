@@ -238,45 +238,62 @@ async def test_brief_path_checks_reset_gen_and_unknown_gen(upload_env):
     gen["value"] = "gen-cur"
     info, ti_tok = turn_info.begin("t-path", "chat", inputs=["处理文件"], last_user_seq=user_seq)
     try:
-        # /reset 之前的路径 -> 拒且不加回执
-        res_old = await job_tools.spawn_job.ainvoke({"title": "旧文件", "brief": "处理 /work/uploads/old_11111111.pdf"})
-        assert res_old == "old_11111111.pdf 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
+        # /reset 之前的路径（且后面紧跟中文）-> 拒、报原始文件名且不加回执
+        res_old = await job_tools.spawn_job.ainvoke(
+            {"title": "旧文件", "brief": "把/work/uploads/old_11111111.pdf转成 Markdown"}
+        )
+        assert res_old == "old.pdf 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
         assert info.receipts == []
 
-        # 从未上传过的路径 -> 拒且不加回执
+        # 从未上传过的路径 -> 不拦
         res_ghost = await job_tools.spawn_job.ainvoke(
             {"title": "不存在", "brief": "处理 /work/uploads/ghost_99999999.pdf。"}
         )
-        assert res_ghost == "ghost_99999999.pdf 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
-        assert info.receipts == []
+        assert "已创建后台任务 #1" in res_ghost
 
-        # 代次不符 -> 拒且不加回执
+        # 通配符路径 *.csv -> 不拦
+        res_glob = await job_tools.spawn_job.ainvoke({"title": "通配符", "brief": "汇总 /work/uploads/*.csv"})
+        assert "已创建后台任务 #2" in res_glob
+
+        # 代次不符 -> 拒、报原始文件名且不加回执
+        receipts_before_stale = len(info.receipts)
         res_stale = await job_tools.spawn_job.ainvoke(
             {"title": "旧代次", "brief": "处理 /work/uploads/stale_22222222.pdf"}
         )
-        assert res_stale == "stale_22222222.pdf 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
-        assert info.receipts == []
+        assert res_stale == "stale.pdf 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
+        assert len(info.receipts) == receipts_before_stale
+
+        # 路径后紧跟中文（有效文件）-> 放行
+        res_cjk = await job_tools.spawn_job.ainvoke(
+            {"title": "紧跟中文", "brief": "把/work/uploads/ok_33333333.pdf转成 Markdown"}
+        )
+        assert "已创建后台任务 #3" in res_cjk
 
         # 查不到当前代次（返回 None）时，只按“上次 /reset 之后上传过”判断 -> stale_22222222.pdf 放行，old 仍拒
         gen["value"] = None
         res_none = await job_tools.spawn_job.ainvoke(
             {"title": "代次未知", "brief": "处理 /work/uploads/stale_22222222.pdf"}
         )
-        assert "已创建后台任务 #1" in res_none
+        assert "已创建后台任务 #4" in res_none
+
+        res_none_old = await job_tools.spawn_job.ainvoke(
+            {"title": "代次未知但旧", "brief": "把/work/uploads/old_11111111.pdf转成文本"}
+        )
+        assert res_none_old == "old.pdf 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
 
         # 查询代次抛异常时同样视为查不到 -> 放行
         gen["error"] = RuntimeError("probe failed")
         res_err = await job_tools.spawn_job.ainvoke(
             {"title": "代次报错", "brief": "处理 /work/uploads/ok_33333333.pdf"}
         )
-        assert "已创建后台任务 #2" in res_err
+        assert "已创建后台任务 #5" in res_err
 
         # 仅提到目录名 /work/uploads/ 不误拒
         gen["error"] = None
         gen["value"] = "gen-cur"
         res_dir = await job_tools.spawn_job.ainvoke({"title": "看目录", "brief": "检查 /work/uploads/ 里有什么"})
-        assert "已创建后台任务 #3" in res_dir
-        assert len(jstore.list_session_jobs(sid)) == 3
+        assert "已创建后台任务 #6" in res_dir
+        assert len(jstore.list_session_jobs(sid)) == 6
     finally:
         turn_info.end(ti_tok)
 

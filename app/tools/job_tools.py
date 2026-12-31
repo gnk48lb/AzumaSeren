@@ -12,7 +12,6 @@
 import asyncio
 import datetime
 import logging
-import re
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
@@ -35,7 +34,6 @@ PendingFilesWaiter = Callable[[str], Awaitable[None]]
 _NOTE_MAX_CHARS = 4000
 _SHORT_REQUEST_DEDUPE_CHARS = 8
 _SANDBOX_GEN_TIMEOUT_SECONDS = 15.0
-_UPLOAD_PATH_RE = re.compile(r"/work/uploads/([^\s/\\,;:!?\"'`<>()\[\]{}，。；：！？、“”‘’（）【】《》]+)")
 _UNAVAILABLE_RECEIPT = "⚠️ 后台任务服务暂时不可用，这个任务没有开始。"
 _STOP_UNAVAILABLE_TEXT = "⚠️ 后台任务服务暂时不可用，暂时无法停止任务。"
 
@@ -222,19 +220,6 @@ def _local_midnight_ts() -> float:
     return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
-def _extract_upload_names(brief: str) -> list[str]:
-    """按出现顺序去重提取 brief 里引用的 /work/uploads/<文件名> 的文件名部分（去掉末尾句点）。"""
-    seen: set[str] = set()
-    names: list[str] = []
-    for m in _UPLOAD_PATH_RE.finditer(brief):
-        name = m.group(1).rstrip(".")
-        if not name or name in seen:
-            continue
-        seen.add(name)
-        names.append(name)
-    return names
-
-
 def _last_seen_user_seq(info: turn_info.TurnInfo) -> int:
     steer = steering.current()
     if steer is not None:
@@ -242,8 +227,9 @@ def _last_seen_user_seq(info: turn_info.TurnInfo) -> int:
     return info.last_user_seq
 
 
-def _read_post_reset_uploads(session_id: str) -> dict[str, session_store.SessionEvent]:
-    """读取上次 session_reset 之后的 file_uploaded 事件，按 path 保留最新一条（保序）。"""
+def _read_session_uploads(session_id: str) -> tuple[dict[str, session_store.SessionEvent], int]:
+    """读取本会话的 file_uploaded 与 session_reset 事件，按磁盘文件名（路径末段）保留最新一条（保序）。
+    返回 (所有已知上传记录, 最后一次 session_reset 的 seq)。"""
     limit = max(200, config.QQ_FILE_MAX_PER_SESSION * 2 + 50)
     events = session_store.get_store().get_last_events(
         session_id,
@@ -251,36 +237,42 @@ def _read_post_reset_uploads(session_id: str) -> dict[str, session_store.Session
         types=(session_store.EVENT_FILE_UPLOADED, "session_reset"),
     )
     last_reset_seq = 0
+    latest: dict[str, session_store.SessionEvent] = {}
     for ev in events:
         if ev.type == "session_reset":
             last_reset_seq = ev.seq
-    latest: dict[str, session_store.SessionEvent] = {}
-    for ev in events:
-        if ev.type != session_store.EVENT_FILE_UPLOADED or ev.seq <= last_reset_seq:
+            continue
+        if ev.type != session_store.EVENT_FILE_UPLOADED:
             continue
         payload = ev.payload if isinstance(ev.payload, dict) else {}
         path = payload.get("path")
-        if isinstance(path, str) and path:
-            latest.pop(path, None)
-            latest[path] = ev
-    return latest
+        if not isinstance(path, str) or not path:
+            continue
+        disk_name = path.rsplit("/", 1)[-1].strip()
+        if not disk_name:
+            continue
+        latest.pop(disk_name, None)
+        latest[disk_name] = ev
+    return latest, last_reset_seq
 
 
 async def _check_uploaded_files(ctx: RequestContext, info: turn_info.TurnInfo, clean_brief: str) -> str | None:
-    """按契约 §6〔v1.8〕核对上传文件：中途新上传未提及（同一回合同一文件只拒一次）及 brief 中的过期路径。
-    两种拒绝都不加用户回执。"""
+    """按契约 §6〔v1.8〕〔v1.9〕核对上传文件：按已知磁盘文件名子串匹配，不从 brief 用正则抽路径。
+    中途新上传未提及（同一回合同一文件只拒一次）及提到的已知文件早于 /reset 或代次不符时拒绝（不加回执）。"""
     seen_seq = _last_seen_user_seq(info)
-    brief_names = _extract_upload_names(clean_brief)
     try:
-        post_reset = await asyncio.to_thread(_read_post_reset_uploads, ctx.session_id)
+        all_uploads, last_reset_seq = await asyncio.to_thread(_read_session_uploads, ctx.session_id)
     except Exception as e:
         logger.warning(f"[job_tools] 读取上传文件记录失败（非致命，跳过核对）: {type(e).__name__}")
         return None
 
+    post_reset = {disk_name: ev for disk_name, ev in all_uploads.items() if ev.seq > last_reset_seq}
+    mentioned = [(disk_name, ev) for disk_name, ev in all_uploads.items() if disk_name in clean_brief]
+    mentioned_names = {disk_name for disk_name, _ in mentioned}
     unseen = [ev for ev in post_reset.values() if seen_seq > 0 and ev.seq > seen_seq]
-    referenced_existing = [name for name in brief_names if f"/work/uploads/{name}" in post_reset]
+    need_gen = bool(unseen) or any(ev.seq > last_reset_seq for _, ev in mentioned)
     current_gen: str | None = None
-    if unseen or referenced_existing:
+    if need_gen:
         try:
             current_gen = await asyncio.wait_for(
                 asyncio.to_thread(modal_sandbox.session_sandbox_generation, ctx.user_id, ctx.session_id),
@@ -291,31 +283,30 @@ async def _check_uploaded_files(ctx: RequestContext, info: turn_info.TurnInfo, c
             current_gen = None
 
     # 4a. 模型还没在清单里看到过的新上传文件（同一回合同一文件只拒一次）
-    brief_paths = {f"/work/uploads/{name}" for name in brief_names}
     for ev in reversed(unseen):
         payload = ev.payload if isinstance(ev.payload, dict) else {}
         path = str(payload.get("path") or "")
-        if not path or path in brief_paths or path in info.warned_upload_paths:
+        disk_name = path.rsplit("/", 1)[-1].strip() if path else ""
+        if not path or disk_name in mentioned_names or path in info.warned_upload_paths:
             continue
         if current_gen is not None:
             gen = payload.get("gen")
             if not gen or gen != current_gen:
                 continue
-        name = str(payload.get("name") or "").strip() or path.rsplit("/", 1)[-1]
+        name = str(payload.get("name") or "").strip() or disk_name
         info.warned_upload_paths.add(path)
         return f"本回合进行中用户又上传了 {name}（{path}）。要处理的是它，就用这个路径重新派活；不是就原样再派一次。"
 
-    # 4b. brief 里出现的 /work/uploads/<文件> 必须是本会话上次 /reset 之后上传过、且沙箱代次与当前一致
-    for name in brief_names:
-        path = f"/work/uploads/{name}"
-        ref_ev = post_reset.get(path)
-        if ref_ev is None:
-            return f"{name} 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
+    # 4b. brief 里提到的已知上传文件必须是本会话上次 /reset 之后上传过、且沙箱代次与当前一致；没上传过的路径不拦
+    for disk_name, ref_ev in mentioned:
+        payload = ref_ev.payload if isinstance(ref_ev.payload, dict) else {}
+        orig_name = str(payload.get("name") or "").strip() or disk_name
+        if ref_ev.seq <= last_reset_seq:
+            return f"{orig_name} 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
         if current_gen is not None:
-            payload = ref_ev.payload if isinstance(ref_ev.payload, dict) else {}
             gen = payload.get("gen")
             if not gen or gen != current_gen:
-                return f"{name} 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
+                return f"{orig_name} 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
 
     return None
 

@@ -840,12 +840,22 @@ def test_job_results_context_delivery_notes(env):
     jstore.transition_status(j_none.id, "running")
     jstore.finish_job(j_none.id, "succeeded")
 
+    j_failed_err = _make_job(jstore, sid, title="失败未发")
+    jstore.transition_status(j_failed_err.id, "running")
+    jstore.finish_job(j_failed_err.id, "failed", error_code="timeout")
+    jstore.enqueue_delivery(job_id=j_failed_err.id, dedupe_key="notice:timeout", kind="text", text="t", status="failed")
+
     block = chat_round._format_job_results_context(jstore, jstore.list_unconsumed_results(sid))
     assert "已经发给用户" not in block
     assert f"#{j_sent.number}「已发」（状态：succeeded；已发给用户）" in block
     assert f"#{j_pending.number}「发送中」（状态：succeeded；还在发送）" in block
     assert (
-        f"#{j_failed.number}「有失败」（状态：succeeded；有内容没发出，可发 /jobs resend {j_failed.number}）" in block
+        f"#{j_failed.number}「有失败」（状态：succeeded；结果已经做好但没发到用户手上，用户发 /jobs resend {j_failed.number} 可取回，不要为此重做）"
+        in block
+    )
+    assert (
+        f"#{j_failed_err.number}「失败未发」（状态：failed(timeout)；有内容没发出，可发 /jobs resend {j_failed_err.number}）"
+        in block
     )
     assert f"#{j_web.number}「网页」（状态：succeeded；已显示在网页对话里）" in block
     assert f"#{j_cancel.number}「已停止」（状态：cancelled(cancelled_by_user)；用户已停止，没有发送结果）" in block

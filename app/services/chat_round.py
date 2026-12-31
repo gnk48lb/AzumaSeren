@@ -565,6 +565,8 @@ def _delivery_status_note(job: job_store.Job, deliveries: Sequence[job_store.Job
     if not relevant:
         return "尚未发送"
     if any(d.status == "failed" for d in relevant):
+        if job.status == "succeeded":
+            return f"结果已经做好但没发到用户手上，用户发 /jobs resend {job.number} 可取回，不要为此重做"
         return f"有内容没发出，可发 /jobs resend {job.number}"
     if any(d.status == "pending" for d in relevant):
         return "还在发送"
