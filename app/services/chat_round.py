@@ -237,6 +237,7 @@ async def wake(session_id: str, *, turn_start: float | None = None, raw_id: str 
                     if steer is not None:
                         steer.consumed_seq = max(steer.consumed_seq, ev.seq)
                     if ev.type == "user_message":
+                        info.last_user_seq = max(info.last_user_seq, ev.seq)
                         if not reminded_failed_delivery:
                             reminded_failed_delivery = True
                             try:

@@ -1231,6 +1231,7 @@ def test_24_qq_push_error_mapping():
         ), sent[0]
         # 错误码表
         table = {
+            40034035: "permanent",
             40034105: "permanent",
             40054013: "permanent",
             40034100: "transient",

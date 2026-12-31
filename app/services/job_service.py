@@ -27,7 +27,7 @@ from app.agents import prompts
 from app.infra import job_store, modal_sandbox, session_store
 from app.infra.sandbox_types import SandboxUnavailable
 from app.runtime import cli_logger, job_context, outbox, trace_recorder
-from app.services import job_delivery
+from app.services import file_staging, job_delivery
 from app.tools import code_tools, job_report_tools, job_tools
 from app.utils import logctx, redact
 from app.utils.context import RequestContext, reset_request_context, set_request_context
@@ -698,6 +698,7 @@ class JobService:
         self._listener_store = store
         job_tools.set_cancel_handler(self.cancel_job_status)
         job_tools.set_scheduler_ready_check(self.is_scheduler_ready)
+        job_tools.set_pending_files_waiter(file_staging.wait_for_pending)
         if self._agent is not None:
             self._sched_task = asyncio.create_task(
                 self._schedule_loop(),
@@ -833,6 +834,7 @@ class JobService:
         self._stopping = True
         job_tools.set_cancel_handler(None)
         job_tools.set_scheduler_ready_check(None)
+        job_tools.set_pending_files_waiter(None)
         if self._listener_store is not None:
             self._listener_store.remove_change_listener(self.notify)
             self._listener_store = None
@@ -1367,6 +1369,7 @@ def reset_for_tests() -> None:
     global _service
     job_tools.set_cancel_handler(None)
     job_tools.set_scheduler_ready_check(None)
+    job_tools.set_pending_files_waiter(None)
     if _service._listener_store is not None:
         _service._listener_store.remove_change_listener(_service.notify)
     _service = JobService()

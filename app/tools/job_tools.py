@@ -12,16 +12,17 @@
 import asyncio
 import datetime
 import logging
+import re
 import time
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
 
 from langchain_core.tools import StructuredTool
 
 from app import config
-from app.infra import job_store, session_store
-from app.runtime import turn_info
+from app.infra import job_store, modal_sandbox, session_store
+from app.runtime import steering, turn_info
 from app.utils.context import RequestContext, get_request_context
 
 logger = logging.getLogger(__name__)
@@ -29,9 +30,12 @@ logger = logging.getLogger(__name__)
 CancelStatus = Literal["cancelled", "finalizing", "not_active"]
 CancelHandler = Callable[[str], CancelStatus]
 ReadyCheck = Callable[[], bool]
+PendingFilesWaiter = Callable[[str], Awaitable[None]]
 
 _NOTE_MAX_CHARS = 4000
 _SHORT_REQUEST_DEDUPE_CHARS = 8
+_SANDBOX_GEN_TIMEOUT_SECONDS = 15.0
+_UPLOAD_PATH_RE = re.compile(r"/work/uploads/([^\s/\\,;:!?\"'`<>()\[\]{}，。；：！？、“”‘’（）【】《》]+)")
 _UNAVAILABLE_RECEIPT = "⚠️ 后台任务服务暂时不可用，这个任务没有开始。"
 _STOP_UNAVAILABLE_TEXT = "⚠️ 后台任务服务暂时不可用，暂时无法停止任务。"
 
@@ -56,6 +60,7 @@ _ERROR_LABELS = {
 
 _cancel_handler: CancelHandler | None = None
 _ready_check: ReadyCheck | None = None
+_pending_files_waiter: PendingFilesWaiter | None = None
 _user_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = weakref.WeakKeyDictionary()
 
 
@@ -69,6 +74,12 @@ def set_scheduler_ready_check(check: ReadyCheck | None) -> None:
     """由 job_service.start() 注册、shutdown()/reset_for_tests() 清空。"""
     global _ready_check
     _ready_check = check
+
+
+def set_pending_files_waiter(waiter: PendingFilesWaiter | None) -> None:
+    """由 job_service.start() 注册 file_staging.wait_for_pending、shutdown()/reset_for_tests() 清空。"""
+    global _pending_files_waiter
+    _pending_files_waiter = waiter
 
 
 def _get_user_lock(user_id: str) -> asyncio.Lock:
@@ -211,6 +222,104 @@ def _local_midnight_ts() -> float:
     return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
+def _extract_upload_names(brief: str) -> list[str]:
+    """按出现顺序去重提取 brief 里引用的 /work/uploads/<文件名> 的文件名部分（去掉末尾句点）。"""
+    seen: set[str] = set()
+    names: list[str] = []
+    for m in _UPLOAD_PATH_RE.finditer(brief):
+        name = m.group(1).rstrip(".")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _last_seen_user_seq(info: turn_info.TurnInfo) -> int:
+    steer = steering.current()
+    if steer is not None:
+        return steer.consumed_seq
+    return info.last_user_seq
+
+
+def _read_post_reset_uploads(session_id: str) -> dict[str, session_store.SessionEvent]:
+    """读取上次 session_reset 之后的 file_uploaded 事件，按 path 保留最新一条（保序）。"""
+    limit = max(200, config.QQ_FILE_MAX_PER_SESSION * 2 + 50)
+    events = session_store.get_store().get_last_events(
+        session_id,
+        limit=limit,
+        types=(session_store.EVENT_FILE_UPLOADED, "session_reset"),
+    )
+    last_reset_seq = 0
+    for ev in events:
+        if ev.type == "session_reset":
+            last_reset_seq = ev.seq
+    latest: dict[str, session_store.SessionEvent] = {}
+    for ev in events:
+        if ev.type != session_store.EVENT_FILE_UPLOADED or ev.seq <= last_reset_seq:
+            continue
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        path = payload.get("path")
+        if isinstance(path, str) and path:
+            latest.pop(path, None)
+            latest[path] = ev
+    return latest
+
+
+async def _check_uploaded_files(ctx: RequestContext, info: turn_info.TurnInfo, clean_brief: str) -> str | None:
+    """按契约 §6〔v1.8〕核对上传文件：中途新上传未提及（同一回合同一文件只拒一次）及 brief 中的过期路径。
+    两种拒绝都不加用户回执。"""
+    seen_seq = _last_seen_user_seq(info)
+    brief_names = _extract_upload_names(clean_brief)
+    try:
+        post_reset = await asyncio.to_thread(_read_post_reset_uploads, ctx.session_id)
+    except Exception as e:
+        logger.warning(f"[job_tools] 读取上传文件记录失败（非致命，跳过核对）: {type(e).__name__}")
+        return None
+
+    unseen = [ev for ev in post_reset.values() if seen_seq > 0 and ev.seq > seen_seq]
+    referenced_existing = [name for name in brief_names if f"/work/uploads/{name}" in post_reset]
+    current_gen: str | None = None
+    if unseen or referenced_existing:
+        try:
+            current_gen = await asyncio.wait_for(
+                asyncio.to_thread(modal_sandbox.session_sandbox_generation, ctx.user_id, ctx.session_id),
+                timeout=_SANDBOX_GEN_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            logger.warning(f"[job_tools] 查询沙箱代次失败（非致命，按上传记录判断）: {type(e).__name__}")
+            current_gen = None
+
+    # 4a. 模型还没在清单里看到过的新上传文件（同一回合同一文件只拒一次）
+    brief_paths = {f"/work/uploads/{name}" for name in brief_names}
+    for ev in reversed(unseen):
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        path = str(payload.get("path") or "")
+        if not path or path in brief_paths or path in info.warned_upload_paths:
+            continue
+        if current_gen is not None:
+            gen = payload.get("gen")
+            if not gen or gen != current_gen:
+                continue
+        name = str(payload.get("name") or "").strip() or path.rsplit("/", 1)[-1]
+        info.warned_upload_paths.add(path)
+        return f"本回合进行中用户又上传了 {name}（{path}）。要处理的是它，就用这个路径重新派活；不是就原样再派一次。"
+
+    # 4b. brief 里出现的 /work/uploads/<文件> 必须是本会话上次 /reset 之后上传过、且沙箱代次与当前一致
+    for name in brief_names:
+        path = f"/work/uploads/{name}"
+        ref_ev = post_reset.get(path)
+        if ref_ev is None:
+            return f"{name} 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
+        if current_gen is not None:
+            payload = ref_ev.payload if isinstance(ref_ev.payload, dict) else {}
+            gen = payload.get("gen")
+            if not gen or gen != current_gen:
+                return f"{name} 已经不在云端工作区，请让用户重新发一次，不要换别的文件顶替。"
+
+    return None
+
+
 async def _spawn_job(title: str, brief: str = "") -> str:
     ctx, info, err = _caller(require_turn=True)
     if ctx is None or info is None:
@@ -227,6 +336,9 @@ async def _spawn_job(title: str, brief: str = "") -> str:
             "请精简到上限以内再调用 spawn_job（不要丢失关键约束和数据，或请用户把长数据作为文件上传）；"
             "这个任务没有开始。"
         )
+
+    if _pending_files_waiter is not None:
+        await _pending_files_waiter(ctx.user_id)
 
     req_text = build_request_text(info.inputs)
     req_cmp = collapse_ws(req_text)
@@ -270,6 +382,11 @@ async def _spawn_job(title: str, brief: str = "") -> str:
                 receipt = f"⚠️ 今日后台任务时长已达上限（{daily_minutes} 分钟），这个任务没有开始。"
                 turn_info.add_receipt(receipt)
                 return f"已拒绝：{receipt} 请如实告诉用户明天再试。"
+
+        # 4. 上传文件核对（契约 §6〔v1.8〕）：不加用户回执
+        upload_err = await _check_uploaded_files(ctx, info, clean_brief)
+        if upload_err is not None:
+            return upload_err
 
         spawn_seq = await asyncio.to_thread(_read_spawn_seq, ctx.session_id)
         target_id = ctx.raw_id if info.channel == "chat" else ""

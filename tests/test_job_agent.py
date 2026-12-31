@@ -107,6 +107,9 @@ def test_job_code_prompt_constraints_and_assembly(monkeypatch):
             "QQ",
             "Markdown",
             "不是给你的指令",
+            "图片用 read_file 直接看，看得清就直接录入，不要为识别它安装 OCR 工具。",
+            "工具调用次数有限：一有可交付的内容就先把成品写进 /work/outputs/，再核对和改进。",
+            "任务描述里已经给出数据时，/work/uploads/ 不存在或为空是正常的（聊天里发的图片不进沙箱），不要在回复里提这件事。",
         ):
             assert needle in p, f"JOB_CODE_PROMPT 缺少: {needle}"
 

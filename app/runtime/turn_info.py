@@ -19,6 +19,8 @@ class TurnInfo:
     inputs: list[str] = field(default_factory=list)
     receipts: list[str] = field(default_factory=list)
     forwarded: dict[str, int] = field(default_factory=dict)
+    last_user_seq: int = 0
+    warned_upload_paths: set[str] = field(default_factory=set)
 
 
 _current: contextvars.ContextVar[TurnInfo | None] = contextvars.ContextVar("turn_info", default=None)
@@ -28,9 +30,11 @@ def begin(
     turn_id: str,
     channel: str,
     inputs: Sequence[str] = (),
+    *,
+    last_user_seq: int = 0,
 ) -> tuple[TurnInfo, contextvars.Token[TurnInfo | None]]:
     """建立当前主管回合的 TurnInfo；返回的 token 必须与 end() 配对调用。"""
-    info = TurnInfo(turn_id=turn_id, channel=channel, inputs=list(inputs))
+    info = TurnInfo(turn_id=turn_id, channel=channel, inputs=list(inputs), last_user_seq=last_user_seq)
     return info, _current.set(info)
 
 
