@@ -115,7 +115,7 @@ def test_attach_channel_context_web_str_and_list():
         "代码围栏",
         "完整网址",
         "带后缀的完整名字",
-        "专家汇报里的 Markdown 无需去掉",
+        "工具结果里的 Markdown 无需去掉",
         "不要自己生成图片链接",
         "Base64",
         "Markdown 图片语法",

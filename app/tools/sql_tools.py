@@ -10,7 +10,7 @@ from app import config
 
 logger = logging.getLogger(__name__)
 
-# 系统库：member 现在也能驱动 MediaAgent 生成 SQL，不允许借 SELECT 去读 MySQL 的元数据 / 账号表。
+# 系统库：member 也能驱动 execute_sql 生成 SQL，不允许借 SELECT 去读 MySQL 的元数据 / 账号表。
 # 引用一个库只能写成 `库名.表名`，所以匹配“库名后面紧跟点”（允许反引号与空白，大小写不敏感）
 _SYSTEM_SCHEMA_RE = re.compile(r"(?<![\w$])`?(?:information_schema|mysql|performance_schema|sys)`?\s*\.", re.IGNORECASE)
 # 制造延迟 / 占用锁的函数：几条语句就能拖垮 MySQL 连接
@@ -52,7 +52,7 @@ def _prepare_select_sql(sql: str) -> str:
 
 @tool("execute_sql")
 def execute_sql(sql_query: str) -> str:
-    """执行 SQL SELECT 查询并返回结果。当需要精确过滤/多条件筛选/统计计算（如女优身高、罩杯统计、发行年份过滤等）本库 MySQL 数据时调用。数据库没有题材/标签字段，题材标签请改用 av_graph_rag。"""
+    """执行 SQL SELECT 查询并返回结果。当需要精确过滤/多条件筛选/统计计算（如女优身高、罩杯统计、发行年份过滤等）本库 MySQL 数据时调用。数据库没有题材/标签字段，题材标签请改用 av_graph_rag。表：actresses(name, birth_year, cup_size, height)、works(code, title, year)、work_actress(work_code, actress_name)。空结果最多做一次名字模糊放宽，不要为确认而重复查询。"""
     logger.debug(f"[Tool Call: execute_sql] SQL: {sql_query}")
 
     try:

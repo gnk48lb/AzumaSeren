@@ -10,7 +10,7 @@ from langgraph.errors import GraphRecursionError
 
 from app import config
 from app.infra import session_store
-from app.runtime import hitl, outbox, trace_recorder
+from app.runtime import hitl, outbox, trace_recorder, turn_info
 from app.services import (
     chat_state,
     file_staging,
@@ -76,7 +76,7 @@ async def run_scheduled_turn(
         trace_recorder.start_turn(sched_text, image_count=0, channel="scheduled")
         try:
             result = await _run_cancellable(
-                _scheduled_body(agent, user_id, target_openid, thread_id, sched_text),
+                _scheduled_body(agent, user_id, target_openid, thread_id, sched_text, prompt),
                 user_id,
                 thread_id,
                 turn_start,
@@ -144,9 +144,9 @@ async def run_scheduled_turn(
 
 
 async def _scheduled_body(
-    agent: Any, user_id: str, target_openid: str, thread_id: str, text: str
+    agent: Any, user_id: str, target_openid: str, thread_id: str, text: str, prompt: str = ""
 ) -> scheduler_service.AgentRunResult:
-    """在 _run_cancellable 起的独立 task 里跑：设请求上下文与发件箱（图片一律丢弃，只推文本）。"""
+    """在 _run_cancellable 起的独立 task 里跑：设请求上下文、回合上下文（供 read_webpage_content 核对链接）与发件箱。"""
     is_owner = user_id == OWNER_USER_ID
     token = set_request_context(
         RequestContext(
@@ -157,6 +157,7 @@ async def _scheduled_body(
             is_scheduled=True,
         )
     )
+    _info, ti_token = turn_info.begin(thread_id, "scheduled", inputs=[prompt or text])
     sem = None if is_owner else _member_semaphore()
     try:
         outbox.begin()
@@ -189,6 +190,7 @@ async def _scheduled_body(
                     return scheduler_service.AgentRunResult(True, final_text, "")
         return scheduler_service.AgentRunResult(False, "", "empty")
     finally:
+        turn_info.end(ti_token)
         reset_request_context(token)
 
 

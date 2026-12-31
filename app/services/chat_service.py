@@ -326,7 +326,7 @@ def _startup_notices() -> list[str]:
         )
     if str(config.MYSQL_USER).strip().lower() == "root":
         notices.append(
-            "⚠️ MYSQL_USER 是 root：MediaAgent 的 execute_sql 虽然只放行单条 SELECT，仍建议改用只读专用账号，"
+            "⚠️ MYSQL_USER 是 root：execute_sql 虽然只放行单条 SELECT，仍建议改用只读专用账号，"
             "member 现在也能驱动它生成 SQL。"
         )
     return notices

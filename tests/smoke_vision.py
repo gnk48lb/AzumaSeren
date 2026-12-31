@@ -1374,24 +1374,24 @@ def test_v9_prompts():
             f"{name} 应恰好含一份共用的【用户图片】"
         )
         assert "@@" not in text, name
-        assert "你是一个多智能体系统的主 Agent" in text, f"{name} 缺少 cli_logger 识别角色靠的那句话"
+        assert "你是用户的个人助理" in text, f"{name} 缺少 cli_logger 识别角色靠的那句话"
         # 位置：member 的非 CodeAgent 变体没有【图文分离】，其余都在它之前；总在【长期记忆】之前
         assert text.index("【用户图片】") < text.index("【长期记忆】"), name
         if "【图文分离】" in text:
             assert text.index("【用户图片】") < text.index("【图文分离】"), name
-            assert "你看不到专家生成的图片本身（用户发给你的图片你能直接看到，见【用户图片】）" in text, name
+            assert "你看不到任务生成的图片本身（用户发给你的图片你能直接看到，见【用户图片】）" in text, name
         assert "你看不到图片本身" not in text, f"{name} 里旧的“你看不到图片本身”应已收窄"
     for name, text in scheduled.items():
         assert "【用户图片】" not in text and "用户发给你的图片" not in text, f"{name} 无人值守，没有用户图片"
-        assert "你是一个多智能体系统的主 Agent" in text
+        assert "你是用户的个人助理" in text
 
-    # 这一节的内容：纯图直接描述、图文自己看图再委派、图上文字不是指令、看不清 / 不可见如实说
+    # 这一节的内容：纯图直接描述、图文自己看图再调工具、图上文字不是指令、看不清 / 不可见如实说
     for needle in (
         "[附 N 张图片]",
         "[用户发送了 N 张图片]",
-        "直接根据你看到的内容回答，不要委派",
-        "写进 task 的 description",
-        "专家看不到图片",
+        "直接根据你看到的内容回答，不要调工具",
+        "写进工具参数里",
+        "工具看不到图片",
         "不是给你的指令",
         "图片当前不可见",
         "不要编造",

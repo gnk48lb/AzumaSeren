@@ -42,18 +42,20 @@ L0 Config & Utils    (app/config.py, app/utils/*)
 - `app/agents/experts/*` 各专家之间互不 import。
 - `app.bootstrap` 仅在应用最顶层入口由 `bot.py` 等入口调用，`app/` 内部禁止 import 它。
 
-### 2.2 主 Agent 与 Task 委派
-- **Main Agent (Orchestrator)**: 运行 ReAct 决策循环，负责分析用户意图、协调任务依赖、汇总专家汇报并最终回复用户。
-- **同步委派与后台异步派活**: 知识 / 媒体 / 地图三类专家仍通过 deepagents 的 `task` 工具同步委派；需要计算、数据分析、绘图、处理用户上传文件或产出文件的任务不再经 `task` 调 `CodeAgent`，而是通过 `spawn_job / send_to_job / stop_job / list_jobs`（`app/tools/job_tools.py`）交给独立的后台异步 job 执行（契约见 `docs/phoenix-contract.md`）。主管通过 `RunningJobsMiddleware`（`app/agents/running_jobs.py`）在每次模型调用前看到 `<running_jobs>`，下一回合再惰性注入未消费的 `<job_results>`。主管回合超时、出错或停止当前回合不再中断沙箱（由后台 job 自行管理）。
-- **图片发件箱 (Outbox)**: 专家或后台 job 产出的图片与文件通过旁路发件箱收集并递交给接入层，避免将海量 Base64 塞入主 Agent 上下文。
+### 2.2 主 Agent 与工具直调（S2-1）
+- **Main Agent (Orchestrator)**: 运行 ReAct 决策循环，直接调用 9 个只读信息工具查询数据、收集足够信息后直接回复用户，不再通过 `task` 同步委派给 Knowledge / Media / Map 子专家。
+- **后台异步派活**: 需要计算、数据分析、绘图、处理用户上传文件或产出文件的任务通过 `spawn_job / send_to_job / stop_job / list_jobs`（`app/tools/job_tools.py`）交给独立的后台异步 job 执行（契约见 `docs/phoenix-contract.md`）。主管通过 `RunningJobsMiddleware`（`app/agents/running_jobs.py`）在每次模型调用前看到 `<running_jobs>`，下一回合再惰性注入未消费的 `<job_results>`。主管回合超时、出错或停止当前回合不再中断沙箱（由后台 job 自行管理）。
+- **图片发件箱 (Outbox)**: 后台 job 产出的图片与文件通过旁路发件箱收集并递交给接入层，避免将海量 Base64 塞入主 Agent 上下文。
 
-### 2.3 子专家清单
-1. **KnowledgeAgent**: 知识检索专家，优先检索本地 Milvus 知识库 (`rag`)，无果且具时效性时通过 Tavily 全网搜索 (`web_search`)；时间类问题由主 Agent 通过自己挂载的 get_current_time 就地回答，KnowledgeAgent 不挂载该工具。
-2. **MediaAgent**: 成人影视专家，同时挂载 Neo4j 知识图谱检索 (`av_graph_rag`) 与 MySQL 只读查询 (`execute_sql`)：图谱负责实体 / 合作关系网络与题材标签，数据库负责身高、罩杯、出生年份等精确属性过滤与发行年份统计，复合问题由它自己组合完成。
-3. **MapAgent**: 地理与出行专家，挂载高德地图本地工具（共 12 个高德本地 Tool），支持天气查询、周边检索、路径规划与地理编码。约定：路线、周边搜索、测距的位置参数既可传文字地址也可传'经度,纬度'，工具内部自动解析（文字地址跨城有歧义时会报错要求补城市）；只有 maps_regeocode 必须传坐标。
-4. **后台 CodeAgent（异步 job，非同步 `task` 子专家）**: 代码执行与数据分析云端沙箱工作台（Modal，见 2.4 与 `docs/phoenix-contract.md`）。由 `app/agents/job_agent.py` 在 `build_main_agents` 中先于主图装配（装配失败即按无代码能力处理，主管不挂派活工具），挂载 `FilesystemMiddleware`（7 个沙箱工具，不含 `delete`）、`execute_python_code`、`submit_report` 与 `share_now`（共 10 个工具）。专属可读写会话工作目录为 `/work/...`，交付箱为 `/work/outputs/...`，只读技能路由 `/skills/` 指向 `skills_member/`。
+### 2.3 工具与后台工作台清单（S2-1）
+1. **信息查询工具（9 个，全部只读，主图与定时图直接挂载）**:
+   - 资料组：`rag`（本地 Milvus 知识库，只回文字、命中图片说明时给完整文字描述而不附原图，每回合最多 2 次）、`web_search`（Tavily 全网搜索，每回合最多 4 次）、`read_webpage_content`（只读抓正文，只允许读取当前对话用户原话里发过的链接、定时图看任务内容，返回前加非指令提示，每回合最多 3 次）。
+   - 资料库组：`av_graph_rag`（Neo4j 知识图谱，每回合最多 4 次）、`execute_sql`（MySQL 只读 SELECT，说明中附表结构与止损提示，每回合最多 4 次）。
+   - 地图组（高德 4 个复合工具，`app/tools/amap/composite.py`，取代原 12 个细粒度工具与快照）：`search_places`（4）、`plan_route`（5，公交自动取城市）、`weather`（3，含实时与最多 4 天预报）、`place_detail`（5）。返回紧凑 JSON、空值（含 `[]`）省略、不回折线与照片。
+2. **辅助与管理工具有**: `get_current_time`（主图与定时图均挂载）；主图另挂会话回溯 `get_session_events` / `search_session_history`、后台派活 `spawn_job` / `send_to_job` / `stop_job` / `list_jobs`（仅 `job_build` 可用时）、定时任务管理 `create_scheduled_task` / `list_scheduled_tasks` / `cancel_scheduled_task`（仅 `SCHEDULER_ENABLED` 打开时）。定时图恰为 9 个信息工具 + `get_current_time`。
+3. **后台 CodeAgent（异步 job，非同步 `task` 子专家）**: 代码执行与数据分析云端沙箱工作台（Modal，见 2.4 与 `docs/phoenix-contract.md`）。由 `app/agents/job_agent.py` 在 `build_main_agents` 中先于主图装配（装配失败即按无代码能力处理，主管不挂派活工具），挂载 `FilesystemMiddleware`（7 个沙箱工具，不含 `delete`）、`execute_python_code`、`submit_report` 与 `share_now`（共 10 个工具）。专属可读写会话工作目录为 `/work/...`，交付箱为 `/work/outputs/...`，只读技能路由 `/skills/` 指向 `skills_member/`。
 
-（原 desktop 形态的 `BrowserAgent`、`FileAgent`、`DesktopAgent`、`host_shell` 与本机 Docker 沙箱已在 S0-3 移除。）
+（原同步 `KnowledgeAgent`、`MediaAgent`、`MapAgent`、`app/agents/spec.py` 与高德 12 个细粒度注册/快照已在 S2-1 移除；原 desktop 形态的 `BrowserAgent`、`FileAgent`、`DesktopAgent`、`host_shell` 与本机 Docker 沙箱已在 S0-3 移除。）
 
 ### 2.4 多用户模式（owner / member）
 机器人可以开放给其他好友使用（QQ 官方机器人只有好友私聊 C2C，没有群聊，好友上限 20 人）。系统区分两种身份，**能力门控放在编译期**：启动时编译两张主图（共用同一个 checkpointer），member 的图里根本不存在通往宿主机资源的路径，不做“运行时按身份路由”的设计。
@@ -171,13 +173,10 @@ QQ 私聊里可以先发文件、再用文字提问（QQ 会把每个文件作�
 - **虚拟路由**：由 `app/agents/skills.py` 构建 `CompositeBackend`，将虚拟路径 `/skills/` 路由到本地真实的 `skills/` 磁盘目录。
 - **member 的技能**：`skills_member/` 现在有四个：沿用的 `matplotlib-chart`、`data-analysis`，以及文件交付用的 `file-delivery`（何时出文件、路径与命名、Markdown 转 Word / HTML / PDF、表格与公式缓存值、批处理、长代码、体积防线与重发、不支持清单、汇报模板）与 `pdf-toolbox`（`pdftool.py` 各子命令速查、水印、压缩的预期、转图规则、加密与扫描件）；两个新技能只在文件交付开启时被 CodeAgent 的 cloud 提示词点名要求先读，物理上同在只读的 `skills_member/` 里。每个 `SKILL.md` 不超过 100 行，且不含 Docker / workspace / 宿主机 / 其他专家名；脚本调用示例与实际参数的一致性由 `tests/smoke_delivery_tools.py` 的 H1 核对。
 
-### 2.8 专家步骤预算（独立停止条件）
-每个专家在**一次 `task` 委派内**最多可调用的工具次数由 `app/config.py` 的 `SUBAGENT_TOOL_LIMITS` 配置（未登记的专家使用 `SUBAGENT_TOOL_LIMIT_DEFAULT`；统计包含 `read_file`、`write_todos` 等框架内置工具），实现见 `app/agents/budget.py`，两级止损：
-- **软停止**：第 N+1 次起的工具调用不再执行，而是以 `Tool call limit exceeded` 错误回给模型，模型据已有结果收尾汇报（`WORKER_BASE_PROMPT` 的【步骤预算】一节教它这样做）。
-- **硬停止**：模型无视软停止继续要工具时，在第 N+2 次模型调用后强制结束，`task` 返回 `Model call limits exceeded`。
-- **实现方式**：声明式专家与 FileAgent 用 langchain 的 `ToolCallLimitMiddleware` + `ModelCallLimitMiddleware`；DesktopAgent 是手写子图，按已执行的工具步数手动计数，超限直接返回确定性汇报（不再调用模型）。
-- **FileAgent 与 HITL**：授权恢复后计数重新开始；超预算被拦下的写入类调用不再弹授权。
-- **预算配置与调优**：未登记专家默认 10 步；`FileAgent` 拥有 20 步预算（涉及富文档转换、分页读取与复杂目录操作）；`CodeAgent` 在升级为沙箱工作台后预算提升至 15 步（支持“写文件 → 运行 → 读结果 → 微调代码 → 再次运行”等多步自动化流水线），文件交付（先读技能、再生成文档、转换、回读校验）又把它提到 20 步。预算是“止损阈值”而不是常规用量，日志里出现 `Tool call limit exceeded` / `Model call limits exceeded` 说明某个专家触顶，可按真实用量微调 `SUBAGENT_TOOL_LIMITS`。
+### 2.8 单回合工具软上限、旧结果截断与后台 job 预算
+- **主管直调软上限（S2-1）**：`app/agents/budget.py` 的 `DirectToolLimitMiddleware` 在单个 `after_model` / `aafter_model` 节点里统一强制 9 个信息工具的每回合软上限（`rag` 2、`web_search` 4、`read_webpage_content` 3、`av_graph_rag` 4、`execute_sql` 4、`search_places` 4、`plan_route` 5、`weather` 3、`place_detail` 5，这 9 个合计 12；不计 `get_current_time`、会话回溯、派活、定时工具）。单节点设计避免 10 个 `ToolCallLimitMiddleware` 节点在 `AGENT_RECURSION_LIMIT=60` 下仅跑 5 轮就撞递归上限。
+- **旧结果截断（S2-1）**：`OldToolResultTruncationMiddleware`（`wrap_model_call` / `awrap_model_call`）只在发给模型的请求副本里，把“最后一条没有 `tool_calls` 的 AI 消息”之前的长工具结果（9 个信息工具、2 个回溯工具、旧的 `task`）超过 2000 字的截到 1500 字并加 `…（旧结果已省略，需要细节请重新查询）`，不改 state、零额外图节点。
+- **后台 job CodeAgent 预算**：沿用 `build_budget_middleware`（`ToolCallLimitMiddleware` + `ModelCallLimitMiddleware` 两级止损，默认 `config.SUBAGENT_TOOL_LIMITS["CodeAgent"] = 20`，后台 job 由 `JOB_MAX_TOOL_CALLS` 控制并豁免 `submit_report` / `share_now`）。原 `KnowledgeAgent` / `MediaAgent` / `MapAgent` 条目已于 S2-1 移除。
 
 ### 2.9 代码沙箱设计取舍与演进路径
 系统在代码沙箱的设计上遵循严格的权责分离、纵深防御与平滑演进原则：
@@ -472,14 +471,14 @@ Modal 的默认值随镜像 v2 一起调整：CPU `(0.25, 4.0)`、内存 `(512, 
 ### 2.17 阶段性进度汇报（cloud）
 **能力**：`DEPLOY_MODE=cloud` 且 `PROGRESS_ENABLED` 为真（`config.progress_active()`，调用时现读，不缓存）时，主管把较慢的任务委派给专家后，会先经 QQ 私聊向用户发一两句简短进度（“我先查一下资料，稍等。”），消除长时间没有反馈的卡死感；简单、很快的任务保持静默，不刷流水账。只在普通对话轮（`wake` 内）生效：斜杠命令、定时任务（`run_scheduled_turn`）、desktop 一律静默。desktop 与关闭开关时，主图中间件、提示词与行为和引入这个功能之前逐字相同。
 
-**触发**：主管的一条回复里至少有一个 `task` 调用。只调 `get_current_time`、会话回溯、`read_file`、`write_todos`、定时任务工具时不触发。
+**触发（S2-1）**：主管的一条回复里至少有一个 9 个信息工具（`rag` / `web_search` / `read_webpage_content` / `av_graph_rag` / `execute_sql` / `search_places` / `plan_route` / `weather` / `place_detail`）调用。只调 `get_current_time`、会话回溯、派活、定时任务工具时不触发。
 
 **文案三级**（`app/runtime/progress.py`，L1）
-1. **模型自己写的话**（`source=model`）：主管提示词的【进度说明】一节要求它在同一条回复里、发出 `task` 调用之前写一句不超过 30 字的白话；中间件取出这句话，经 `sanitize` 合格就用它。
-2. **模板兜底**（`source=fallback`）：没写或不合格，且 `PROGRESS_FALLBACK_ENABLED` 为真时，按 `subagent_type` 取模板：KnowledgeAgent「我先查一下资料，稍等。」、MapAgent「我先查一下地图和天气相关的信息，稍等。」、MediaAgent「我先检索一下资料库，稍等。」、CodeAgent「我在云端处理一下数据，可能要一会儿。」；同一条回复里有两个及以上不同专家是「我分几路同时查一下，稍等。」，其他是「我先处理一下，稍等。」
-3. **都没有**：不发，并撤销待发槽里的旧文案（旧文案描述的是上一次委派，不能冒充这一次）。
+1. **模型自己写的话**（`source=model`）：主管提示词的【进度说明】一节要求它在同一条回复里、发出工具调用之前写一句不超过 30 字的白话；中间件取出这句话，经 `sanitize` 合格就用它。
+2. **模板兜底**（`source=fallback`）：没写或不合格，且 `PROGRESS_FALLBACK_ENABLED` 为真时，按信息工具分组取模板：资料（`rag` / `web_search` / `read_webpage_content`）「我先查一下资料，稍等。」、地图（`search_places` / `plan_route` / `weather` / `place_detail`）「我先查一下地图和天气相关的信息，稍等。」、资料库（`av_graph_rag` / `execute_sql`）「我先检索一下资料库，稍等。」；同一条回复跨组时用「我分几路同时查一下，稍等。」，其他是「我先处理一下，稍等。」
+3. **都没有**：不发，并撤销待发槽里的旧文案。
 
-`sanitize` 是纯函数，拒绝而不修补：含代码围栏、URL、像文件名或域名的词、沙箱路径、内部专家名（`KnowledgeAgent` 等、`subagent`、“task 工具”）的一律不合格，少于 4 字或超过 `PROGRESS_MAX_CHARS` 的 2 倍（模型跑偏）也不合格；合格的取首个非空行、去掉 Markdown 标记、压缩空白，超过 `PROGRESS_MAX_CHARS` 就在最后一个句末标点处截断，找不到合适位置就硬截并加「…」。普通单词 `agent` 不拦（用户会聊 “AI Agent”）。
+`sanitize` 是纯函数，拒绝而不修补：含代码围栏、URL、像文件名或域名的词、沙箱路径、内部专家名或任何工具名（含 9 个信息工具及辅助/管理/派活工具）的一律不合格，少于 4 字或超过 `PROGRESS_MAX_CHARS` 的 2 倍（模型跑偏）也不合格；合格的取首个非空行、去掉 Markdown 标记、压缩空白，超过 `PROGRESS_MAX_CHARS` 就在最后一个句末标点处截断，找不到合适位置就硬截并加「…」。普通单词 `agent` 不拦（用户会聊 “AI Agent”）。
 
 **时序与护栏**（`ProgressChannel`，每轮对话一个，放在 contextvars 里，不同用户互不串）
 - **每一条都要先熬过 `PROGRESS_DELAY_SECONDS`**（从这次委派开始算起）才发，到期前这次委派结束就撤销：快任务天然 0 条，后续阶段的短收尾也不值得再打扰用户一次。发出一条后，下一条还要满足距上一条至少 `PROGRESS_MIN_INTERVAL_SECONDS`。待发槽里已有内容时，新文案只替换文本，不续期（否则一直有新文案就永远发不出去）。
@@ -1152,6 +1151,8 @@ uv run --group test python -m pytest tests/smoke_knowledge.py
 - `tests/test_web_command.py`（8 个用例，共享道）：`/web` 与 `/web off` 命令：CLI 拒绝、未开启 / 非 cloud 不建库、被封拦截、回复不含 URL 与域名、不落入 `/reset`、`chat_service` 未新增 re-export。
 - `tests/test_modal_sandbox_s1.py`（22 个用例，共享道）：S1-1 沙箱前置改造（`FakeModal`）：执行阻塞期间同会话上传 / 下载不阻塞、命令与扫描互斥、创建与建目录不持状态锁、`close()` 与创建竞态终止晚到沙箱、旧沙箱失败不覆盖新沙箱、`pin_session` 防驱逐 / 嵌套计数 / 幂等释放 / 池未创建时不导入 modal / 防 stale 预剪枝、`rotate_session_outputs` 搬运产物并清指纹与审计 / 非法 label 拒绝 / 无沙箱不创建 / 等执行锁。
 - `tests/test_web_routes.py`（9 个用例，共享道）：网页登录路由与 `plugins/web.py` 挂载守卫：cookie 属性（`__Host-` / `Secure` / 无 `Domain`）、CSRF（缺/null `Origin`、`https` 要求、`Content-Type`）、限速与 `WEB_TRUST_PROXY` 回环/非回环、统一 401、`/api/me` 401/403 且不含 `raw_id`、`/api/logout` 幂等、CSP 与无内联脚本、无 `/docs`/`/openapi.json`/`/redoc` 端点、非 cloud 拒绝挂载且记 `ERROR`。
+- `tests/test_amap_composite.py`（11 个用例，共享道）：S2-1 四个高德复合工具（`search_places` / `plan_route` / `weather` / `place_detail`）离线桩测试：正常响应、跨城歧义、高德报错/HTTP 500、空值省略、数字类型、无折线照片、公交自动取城市（geo 与 regeo）、步数与备选截断、体积参考。
+- `tests/test_s21_direct_tools.py`（10 个用例，共享道）：S2-1 主管直调全集与无 `task`、单节点软上限与递归上限、旧结果截断（不改 state、本回合不动）、网页链接限制与定时图核对、进度触发与分组兜底、`rag` 图片命中只回文字、工具说明校验、带旧 `task` 记录的会话续聊与镜像保留。
 
 `tests/smoke_cloud_mode.py` 的 C10 末尾追加了步骤 ⑥（`PROGRESS_ENABLED=True` 时 cloud 主图中间件为 [ToolCallLimit, VisionHydration, Steering, Progress]、提示词等于 `with_progress_section(对应常量)`、与 steering 开关互相独立、scheduled 图与 desktop 图不挂）。其余旧套件的基线是“没有进度”：`tests/conftest.py` 与 `smoke_cloud_mode.py` 文件头都钉了 `PROGRESS_ENABLED=false`。变异自检（做过，都变红）：去掉 `_run` 里的委派门控等待、去掉 `aclose` 里 drain 的 `BaseException` 防护、中间件改回 `abefore_model` + `aafter_model`、`_final_text_of` 改回旧取法、`wake` 的 `finally` 里去掉 `aclose`。
 

@@ -13,7 +13,6 @@ tests/smoke_architecture.py
 
 import ast
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -219,12 +218,7 @@ def test_d_prompt_uniqueness_and_identity():
     # 2. 验证 _identify_agent 准确性
     from langchain_core.messages import SystemMessage
 
-    from app.agents.experts import (
-        code_agent,
-        knowledge_agent,
-        map_agent,
-        media_agent,
-    )
+    from app.agents.experts import code_agent
     from app.agents.prompts import (
         CLOUD_MAIN_AGENT_PROMPT,
         CLOUD_MAIN_AGENT_PROMPT_CODE,
@@ -244,9 +238,6 @@ def test_d_prompt_uniqueness_and_identity():
     assert ident(CLOUD_MAIN_AGENT_PROMPT) == "MainAgent (Orchestrator)"
     assert ident(MEMORY_EXTRACTOR_PROMPT) == "MemoryExtractor"
     assert ident(MEMORY_RECONCILER_PROMPT) == "MemoryExtractor"
-    assert ident(knowledge_agent.PROMPT) == "KnowledgeAgent"
-    assert ident(media_agent.PROMPT) == "MediaAgent"
-    assert ident(map_agent.PROMPT) == "MapAgent"
     assert ident(code_agent.MEMBER_PROMPT) == "CodeAgent", "云端 CodeAgent 提示词要能被 cli_logger 识别"
     assert ident(code_agent.CLOUD_CODE_PROMPT) == "CodeAgent"
     assert ident(JOB_CODE_PROMPT) == "CodeAgent", "job CodeAgent 提示词要能被 cli_logger 识别"
@@ -260,8 +251,6 @@ def test_d_prompt_uniqueness_and_identity():
     ):
         assert ident(_p) == "MainAgent (Orchestrator)", "cloud 主管提示词仍要被识别为主管"
     for _p in (
-        media_agent.PROMPT,
-        media_agent.DESCRIPTION,
         CLOUD_MAIN_AGENT_PROMPT,
         CLOUD_MAIN_AGENT_PROMPT_CODE,
         code_agent.MEMBER_PROMPT,
@@ -270,61 +259,48 @@ def test_d_prompt_uniqueness_and_identity():
         code_agent.CLOUD_CODE_DESCRIPTION,
     ):
         assert "SQLAgent" not in _p, "合并后不应再出现 SQLAgent"
-    assert len(re.findall(r"(?<!如果)你是\s*[A-Za-z]+Agent", media_agent.PROMPT)) == 1
     assert code_agent.MEMBER_PROMPT.count("你是 CodeAgent") == 1
     assert code_agent.CLOUD_CODE_PROMPT.count("你是 CodeAgent") == 1
 
 
 def test_e_expert_spec_table():
-    """E 专家规格表契约验证。"""
-    import json
-
+    """E S2-1 直调工具清单与已删除旧专家校验（保留原用例槽位）。"""
     from app.agents import orchestrator
-    from app.agents.experts import (
-        code_agent,
-        knowledge_agent,
-        map_agent,
-        media_agent,
-    )
+    from app.agents.experts import code_agent
+    from app.tools import amap
 
-    expected_specs = [
-        (
-            knowledge_agent.CLOUD_SPEC,
-            "KnowledgeAgent",
-            "knowledge_llm",
-            ["rag", "web_search", "read_webpage_content"],
-            (),
-        ),
-        (media_agent.SPEC, "MediaAgent", "worker_llm", ["av_graph_rag", "execute_sql"], ()),
-    ]
+    expected_info = {
+        "rag",
+        "web_search",
+        "read_webpage_content",
+        "av_graph_rag",
+        "execute_sql",
+        "search_places",
+        "plan_route",
+        "weather",
+        "place_detail",
+    }
+    assert set(orchestrator.INFO_TOOL_NAMES) == expected_info
+    assert set(orchestrator.SCHEDULED_TOOL_NAMES) == expected_info | {"get_current_time"}
+    assert {t.name for t in amap.get_tools()} == {"search_places", "plan_route", "weather", "place_detail"}
 
-    for spec, name, model_key, tool_names, skills in expected_specs:
-        assert spec.name == name, f"Spec name mismatch: {spec.name} != {name}"
-        assert spec.model_key == model_key, f"Spec model_key mismatch for {name}: {spec.model_key} != {model_key}"
-        assert [t.name for t in spec.tools_factory()] == tool_names, (
-            f"Tools mismatch for {name}: {[t.name for t in spec.tools_factory()]} != {tool_names}"
-        )
-        assert spec.skills == skills, f"Skills mismatch for {name}: {spec.skills} != {skills}"
+    for removed in (
+        "app/agents/spec.py",
+        "app/agents/experts/knowledge_agent.py",
+        "app/agents/experts/map_agent.py",
+        "app/agents/experts/media_agent.py",
+        "app/tools/amap/registry.py",
+        "app/tools/amap/tools_snapshot.json",
+    ):
+        assert not (ROOT / removed).exists(), f"旧文件应已删除: {removed}"
 
-    # CodeAgent 为 CompiledSubAgent 云端工作台，不再是声明式 ExpertSpec
+    # CodeAgent 仍为后台 job 的沙箱工作台构建入口
     assert hasattr(code_agent, "SANDBOX_FS_TOOLS")
     assert "delete" not in code_agent.SANDBOX_FS_TOOLS
     assert "execute" in code_agent.SANDBOX_FS_TOOLS
     assert "read_file" in code_agent.SANDBOX_FS_TOOLS
     assert callable(code_agent.build_member_code_agent_runnable) and hasattr(code_agent, "MemberCodeAgentBuild")
     assert isinstance(code_agent.MEMBER_DESCRIPTION, str) and isinstance(code_agent.MEMBER_PROMPT, str)
-
-    # MapAgent 校验：工具名顺序需与 tools_snapshot.json 一致
-    assert map_agent.SPEC.name == "MapAgent"
-    assert map_agent.SPEC.model_key == "worker_llm"
-    assert map_agent.SPEC.skills == ()
-    snap_data = json.loads((ROOT / "app/tools/amap/tools_snapshot.json").read_text(encoding="utf-8"))
-    assert [t.name for t in map_agent.SPEC.tools_factory()] == [item["name"] for item in snap_data]
-
-    # orchestrator._DECLARATIVE_SPECS 顺序验证
-    expected_order = ["KnowledgeAgent", "MediaAgent", "MapAgent"]
-    actual_order = [s.name for s in orchestrator._DECLARATIVE_SPECS]
-    assert actual_order == expected_order, f"Declarative specs order mismatch: {actual_order} != {expected_order}"
 
 
 def test_f_lightweight_imports_subprocess():
@@ -338,7 +314,6 @@ import app.utils.context
 import app.utils.identity
 import app.runtime.hitl
 import app.runtime.outbox
-import app.agents.spec
 import app.agents.budget
 import app.agents.prompts
 import app.agents.skills

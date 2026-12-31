@@ -30,8 +30,7 @@ from typing import Any
 from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
-from langgraph.types import Command
+from langchain_core.messages import BaseMessage, SystemMessage
 
 from app import config
 from app.runtime import trace_recorder
@@ -270,24 +269,6 @@ def _texts(obj: Any, max_chars: int | None = None) -> tuple[str, str]:
     return _format_full(obj, None), _format_preview(obj, max_chars)
 
 
-def _report_of(output: Any) -> Any:
-    """子专家战报要记的内容：task 工具返回 Command(update={"messages": [...]}) 时只取最后一条 ToolMessage 的正文
-    （整个 Command 的 repr 与前一条「输出回复」重复）；content 不是 str（如内容块列表）时用 str() 兜底。
-    不是 Command、没有 ToolMessage、取值出错都原样返回。只读，不改 output。"""
-    try:
-        if not isinstance(output, Command) or not isinstance(output.update, dict):
-            return output
-        messages = output.update.get("messages")
-        if not isinstance(messages, (list, tuple)):
-            return output
-        for msg in reversed(messages):
-            if isinstance(msg, ToolMessage):
-                return msg.content if isinstance(msg.content, str) else str(msg.content)
-        return output
-    except Exception:
-        return output
-
-
 # ── 发记录：msg 给文件（标题 + 全文），ui 给终端（框线 / 颜色 / 预览）──
 
 
@@ -359,43 +340,22 @@ def _identify_agent(messages: Any, metadata: dict[str, Any] | None, serialized: 
 
         corpus = "\n".join(sys_texts) if sys_texts else "\n".join(all_texts[:3])
 
-        if "你是一个多智能体系统的主 Agent" in corpus:
+        if "你是用户的个人助理" in corpus or "你是一个多智能体系统的主 Agent" in corpus:
             return "MainAgent (Orchestrator)"
         if "个人隐私与偏好提取官" in corpus:
             return "MemoryExtractor"
 
-        # 精准匹配专家 Agent（使用否定后行断言 (?<!如果) 排除 WORKER_BASE_PROMPT 中的举例 "如果你是 MapAgent"）
-        agent_match = re.search(r"(?<!如果)你是\s*([A-Za-z]+Agent)", corpus)
+        # 后台异步 job 的 CodeAgent 仍独立运行，按系统提示识别
+        agent_match = re.search(r"(?<!如果)你是\s*(CodeAgent)\b", corpus)
         if agent_match:
-            candidate = agent_match.group(1)
-            if candidate in (
-                "KnowledgeAgent",
-                "FileAgent",
-                "MapAgent",
-                "CodeAgent",
-                "MediaAgent",
-                "BrowserAgent",
-                "DesktopAgent",
-            ):
-                return candidate
-        if "KnowledgeAgent" in corpus and "知识百科专家" in corpus:
-            return "KnowledgeAgent"
+            return agent_match.group(1)
 
-        # 2. 尝试从 metadata 中识别（langgraph / deepagents 命名空间）
+        # 2. 尝试从 metadata 中识别
         if metadata and isinstance(metadata, dict):
             checkpoint_ns = str(metadata.get("checkpoint_ns", ""))
             node = str(metadata.get("langgraph_node", ""))
-            for role in (
-                "FileAgent",
-                "DesktopAgent",
-                "BrowserAgent",
-                "KnowledgeAgent",
-                "MapAgent",
-                "CodeAgent",
-                "MediaAgent",
-            ):
-                if role in checkpoint_ns or role in node:
-                    return role
+            if "CodeAgent" in checkpoint_ns or "CodeAgent" in node:
+                return "CodeAgent"
 
             # 若 checkpoint_ns 为空，说明是顶层主图
             if not checkpoint_ns:
@@ -640,28 +600,22 @@ class CLIDebugCallbackHandler(BaseCallbackHandler):
                 full, shown = _texts("\n".join(thinking_texts))
                 _emit_box(_thinking_log, logging.DEBUG, f"💭 [{agent_name} 思考 / 推理]", full, shown, "gray")
 
-            # 3. 提取工具调用与委派决策
+            # 3. 提取工具调用决策
             tool_calls = getattr(message, "tool_calls", None) if message else None
             if tool_calls:
                 if _tool_log.isEnabledFor(_INFO):
                     for tc in tool_calls:
                         tc_name = tc.get("name", "tool")
                         tc_args = tc.get("args", {})
-                        if tc_name == "task":
-                            subagent = tc_args.get("subagent_type", "未知专家")
-                            desc = tc_args.get("description", "")
-                            body = f"目标专家: {subagent}\n任务指令: {desc}"
-                            _emit_box(_tool_log, _INFO, f"📡 [MainAgent 委派子专家] ➔ {subagent}", body, body, "cyan")
-                        else:
-                            full_args, shown_args = _texts(tc_args)
-                            _emit_box(
-                                _tool_log,
-                                _INFO,
-                                f"🎯 [{agent_name} 决定调用工具] {tc_name}",
-                                f"工具名称: {tc_name}\n调用参数: {full_args}",
-                                f"工具名称: {tc_name}\n调用参数: {shown_args}",
-                                "yellow",
-                            )
+                        full_args, shown_args = _texts(tc_args)
+                        _emit_box(
+                            _tool_log,
+                            _INFO,
+                            f"🎯 [{agent_name} 决定调用工具] {tc_name}",
+                            f"工具名称: {tc_name}\n调用参数: {full_args}",
+                            f"工具名称: {tc_name}\n调用参数: {shown_args}",
+                            "yellow",
+                        )
             elif _llm_log.isEnabledFor(_INFO):
                 # 无工具调用时的正文回复或子专家阶段汇报
                 reply_text = ""
@@ -730,26 +684,17 @@ class CLIDebugCallbackHandler(BaseCallbackHandler):
                 (serialized.get("name") if isinstance(serialized, dict) else None) or kwargs.get("name") or "Tool"
             )
             params = inputs if inputs is not None else input_str
-            subagent = None
-            if tool_name == "task" and isinstance(params, dict):
-                subagent = params.get("subagent_type")
 
             # 无条件登记：终端渲染关掉（CLI_DEBUG=0）时 on_tool_end 也要算得出工具耗时
             self._tool_runs[run_id] = {
                 "name": tool_name,
-                "subagent": subagent,
                 "start": time.perf_counter(),
             }
 
             if not _tool_log.isEnabledFor(_INFO):
                 return
-            if tool_name == "task":
-                target = f" -> {subagent}" if subagent else ""
-                text = f"🚀 [进入子专家执行{target}] ..."
-                _emit_line(_tool_log, _INFO, text, "blue", gap=True, shown=f"┌── {text}")
-            else:
-                full, shown = _texts(params)
-                _emit_box(_tool_log, _INFO, f"🔧 [工具执行] {tool_name}", f"参数: {full}", f"参数: {shown}", "yellow")
+            full, shown = _texts(params)
+            _emit_box(_tool_log, _INFO, f"🔧 [工具执行] {tool_name}", f"参数: {full}", f"参数: {shown}", "yellow")
         except Exception:
             pass
 
@@ -764,21 +709,13 @@ class CLIDebugCallbackHandler(BaseCallbackHandler):
         try:
             info = self._tool_runs.pop(run_id, {})
             name = info.get("name", "Tool")
-            subagent = info.get("subagent")
             start = info.get("start", time.perf_counter())
             elapsed = time.perf_counter() - start
 
             if not _tool_log.isEnabledFor(_INFO):
                 return
-            if name == "task":
-                full, shown = _texts(_report_of(output))
-                target = f" ({subagent})" if subagent else ""
-                text = f"🏁 [子专家执行完毕{target}] (耗时 {elapsed:.2f}s)"
-                _emit_line(_tool_log, _INFO, text, "blue", shown=f"└── {text}")
-                _emit_box(_tool_log, _INFO, f"📋 [子专家战报摘要{target}]", full, shown, "blue")
-            else:
-                full, shown = _texts(output)
-                _emit_box(_tool_log, _INFO, f"🟢 [工具返回] {name} (耗时 {elapsed:.2f}s)", full, shown, "green")
+            full, shown = _texts(output)
+            _emit_box(_tool_log, _INFO, f"🟢 [工具返回] {name} (耗时 {elapsed:.2f}s)", full, shown, "green")
         except Exception:
             pass
 

@@ -27,7 +27,15 @@ U1 = resolve_platform_user("OID0001S16")
 U2 = resolve_platform_user("OID0002S16")
 
 _EXPECTED_SUPERVISOR_TOOLS_CODE = {
-    "task",
+    "rag",
+    "web_search",
+    "read_webpage_content",
+    "av_graph_rag",
+    "execute_sql",
+    "search_places",
+    "plan_route",
+    "weather",
+    "place_detail",
     "get_current_time",
     "search_session_history",
     "get_session_events",

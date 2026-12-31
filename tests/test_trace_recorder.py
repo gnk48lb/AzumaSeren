@@ -205,11 +205,11 @@ def test_parallel_delegation_attribution_and_thinking_and_dedup(trace_env):
     assert "PREAMBLE_派活顺带说的话" in llm_ends[0]["content"]
     assert llm_ends[0]["stop_reason"] == "tool_use"
     assert llm_ends[0]["usage"]["cache_read"] == 10
-    assert {e["agent"] for e in llm_ends[1:]} == {"FileAgent#1", "CodeAgent#2"}
+    assert {e["agent"] for e in llm_ends[1:]} == {"主管"}
 
     tool_starts = {e["name"]: e for e in events if e["event"] == "tool_start" and e["name"] != "task"}
-    assert tool_starts["read_file"]["agent"] == "FileAgent#1"
-    assert tool_starts["execute_python"]["agent"] == "CodeAgent#2"
+    assert tool_starts["read_file"]["agent"] == "主管"
+    assert tool_starts["execute_python"]["agent"] == "主管"
 
     # 去重验证：第 2、3 次 llm_start 里的系统提示与 msg-u1 都只留 ref
     llm_starts = [e for e in events if e["event"] == "llm_start"]
@@ -298,7 +298,7 @@ async def test_timeout_and_next_turn_repaired_tool_message_in_traces(trace_env, 
     assert end1["unended"] == []
     cancelled_errors = [e for e in ev1_list if e["event"] == "tool_error" and e.get("error_type") == "CancelledError"]
     assert sorted(e["name"] for e in cancelled_errors) == ["slow_tool", "task"]
-    assert any(e["name"] == "slow_tool" and e["agent"] == "FileAgent#1" for e in cancelled_errors)
+    assert any(e["name"] == "slow_tool" and e["agent"] == "主管" for e in cancelled_errors)
 
     llm_starts_2 = [e for e in ev2_list if e["event"] == "llm_start"]
     msgs_2 = llm_starts_2[0]["new_messages"]

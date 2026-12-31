@@ -55,7 +55,18 @@ from app.agents.prompts import (  # noqa: E402
 from app.agents.skills import SKILLS_MEMBER_DIR, ReadOnlyFilesystemBackend  # noqa: E402
 from app.infra import modal_sandbox, models  # noqa: E402
 
-MEMBER_ORDER = ["KnowledgeAgent", "MediaAgent", "MapAgent"]
+MEMBER_ORDER: list[str] = []
+INFO_TOOL_NAMES = [
+    "rag",
+    "web_search",
+    "read_webpage_content",
+    "av_graph_rag",
+    "execute_sql",
+    "search_places",
+    "plan_route",
+    "weather",
+    "place_detail",
+]
 FORBIDDEN_TOOLS = {
     "run_host_command",
     "move_file",
@@ -71,15 +82,11 @@ FORBIDDEN_TOOLS = {
     "write_file",
     "edit_file",
 }
-EXPECTED_TOOLS = {
-    "KnowledgeAgent": ["rag", "web_search", "read_webpage_content"],
-    "MediaAgent": ["av_graph_rag", "execute_sql"],
-}
 BANNED = {"write_file", "edit_file", "delete", "execute", "ls", "glob", "grep"}
 _CODE_TOOL_NAMES = {"execute_python_code", "ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute"}
 _CODE_FORBIDDEN_WORDS = ("FileAgent", "DesktopAgent", "BrowserAgent", "workspace", "宿主机", "Docker")
 _SCHEDULE_TOOL_NAMES = ["create_scheduled_task", "list_scheduled_tasks", "cancel_scheduled_task"]
-_SUPERVISOR_BASE_TOOLS = ["get_current_time", "get_session_events", "search_session_history"]
+_SUPERVISOR_BASE_TOOLS = [*INFO_TOOL_NAMES, "get_current_time", "get_session_events", "search_session_history"]
 _SCHED_BANNED_WORDS = (
     "FileAgent",
     "CodeAgent",
@@ -204,7 +211,7 @@ def _assert_sched_prompt(sched_prompt, base_prompt):
         "run_at",
         "cron",
         "自包含",
-        "不要委派给任何专家",
+        "不要转交",
         "首次创建",
         "资料库、媒体、地图",
     ):
@@ -252,17 +259,14 @@ def _build_member_capturing_plain():
 
 
 def test_a_order():
-    assert [_name(s) for s in _captured["subagents"]] == MEMBER_ORDER, [_name(s) for s in _captured["subagents"]]
+    assert _captured["subagents"] == [], _captured["subagents"]
+    assert "task" not in _agents.member.nodes["tools"].bound.tools_by_name
 
 
 def test_b_specs():
-    by_name = {_name(s): s for s in _captured["subagents"]}
-    for name, tools in EXPECTED_TOOLS.items():
-        got = [t.name for t in by_name[name]["tools"]]
-        assert got == tools, f"{name} 工具不一致: {got} != {tools}"
-    assert len(by_name["MapAgent"]["tools"]) == 12, "MapAgent 应挂载 12 个高德工具"
-    for name in MEMBER_ORDER:
-        assert not by_name[name].get("skills"), f"{name} 不应挂 skills"
+    got = [t.name for t in _captured["tools"]]
+    assert got == _SUPERVISOR_BASE_TOOLS, f"主图工具不一致: {got} != {_SUPERVISOR_BASE_TOOLS}"
+    assert set(got) == set(_SUPERVISOR_BASE_TOOLS)
 
 
 def test_c_harness_profile():
@@ -282,73 +286,57 @@ def test_c_harness_profile():
 
 
 def test_d_time_tool_and_budgets():
-    from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
-
+    from app.agents import budget
     from app.tools import session_tools
 
     assert [t.name for t in session_tools.TOOLS] == ["get_session_events", "search_session_history"]
     assert [t.name for t in _captured["tools"]] == _SUPERVISOR_BASE_TOOLS, _captured.get("tools")
-    by_name = {_name(s): s for s in _captured["subagents"]}
-    assert set(config.SUBAGENT_TOOL_LIMITS) == {*MEMBER_ORDER, "CodeAgent"}
-    _TOOL_LIMITS = {"KnowledgeAgent": [("rag", 1, "continue")], "MediaAgent": [("av_graph_rag", 4, "continue")]}
-    for name in MEMBER_ORDER:
-        mws = by_name[name]["middleware"]
-        limit = config.SUBAGENT_TOOL_LIMITS[name]
-        assert [type(m) for m in mws[:2]] == [ToolCallLimitMiddleware, ModelCallLimitMiddleware], name
-        assert mws[0].run_limit == limit and mws[0].tool_name is None and mws[1].run_limit == limit + 2, name
-        extra = [(m.tool_name, m.run_limit, m.exit_behavior) for m in mws[2:]]
-        assert extra == _TOOL_LIMITS.get(name, []), name
+    assert set(config.SUBAGENT_TOOL_LIMITS) == {"CodeAgent"}
+    mws = _captured["middleware"]
+    assert isinstance(mws[0], budget.DirectToolLimitMiddleware)
+    assert isinstance(mws[1], budget.OldToolResultTruncationMiddleware)
+    assert mws[0].total_limit == 12
 
 
 def test_e_owner_and_member_graphs():
     assert _agents.owner is _agents.member
-    assert _agents.owner_experts == _agents.member_experts == tuple(MEMBER_ORDER)
+    assert _agents.owner_experts == _agents.member_experts == ()
     assert _captured["system_prompt"] is CLOUD_MAIN_AGENT_PROMPT
-    subs = _captured["subagents"]
-    assert [_name(s) for s in subs] == MEMBER_ORDER
-    assert all("runnable" not in s for s in subs)
+    assert _captured["subagents"] == []
     names = {t.name for t in _captured["tools"]}
-    for s in subs:
-        names |= _tool_names_of(s)
     assert not (names & FORBIDDEN_TOOLS), names & FORBIDDEN_TOOLS
 
 
 def test_f_startup_assertion():
     check = orchestrator._assert_member_graph_safe
-    sup = [orchestrator.knowledge_tools.get_current_time, *orchestrator.session_tools.TOOLS]
-    check(sup, orchestrator._member_subagents())
+    sup = [
+        *orchestrator._info_tools(),
+        orchestrator.knowledge_tools.get_current_time,
+        *orchestrator.session_tools.TOOLS,
+    ]
+    check(sup, job_build=None, scheduler_enabled=False)
     assert set(orchestrator._MEMBER_FORBIDDEN_TOOL_NAMES) == FORBIDDEN_TOOLS
-    assert orchestrator._MEMBER_EXPERT_NAMES == tuple(MEMBER_ORDER)
 
     for name in sorted(FORBIDDEN_TOOLS):
         bad = _dummy_tool(name)
-        _expect_runtime_error(check, [*sup, bad], orchestrator._member_subagents())
-        for i in range(len(MEMBER_ORDER)):
-            subs = orchestrator._member_subagents()
-            subs[i]["tools"] = [*subs[i]["tools"], bad]
-            _expect_runtime_error(check, sup, subs)
+        _expect_runtime_error(lambda b=bad: check([*sup, b], job_build=None, scheduler_enabled=False))
 
-    subs = orchestrator._member_subagents()
-    subs.append({"name": "BrowserAgent", "description": "x", "system_prompt": "x", "tools": []})
-    _expect_runtime_error(check, sup, subs)
-    subs = orchestrator._member_subagents()
-    subs.append({"name": "KnowledgeAgent", "description": "x", "runnable": object()})
-    _expect_runtime_error(check, sup, subs)
+    _expect_runtime_error(lambda: check([*sup, _dummy_tool("task")], job_build=None, scheduler_enabled=False))
+    _expect_runtime_error(lambda: check(sup[:-1], job_build=None, scheduler_enabled=False))
+    _expect_runtime_error(lambda: check([*sup, _dummy_tool("extra")], job_build=None, scheduler_enabled=False))
 
     reached = []
-    real_subs, real_create = orchestrator._member_subagents, orchestrator.create_deep_agent
+    real_info, real_create = orchestrator._info_tools, orchestrator.create_deep_agent
 
     def poisoned():
-        subs = real_subs()
-        subs[0]["tools"] = [*subs[0]["tools"], _dummy_tool("run_host_command")]
-        return subs
+        return [*real_info(), _dummy_tool("run_host_command")]
 
-    orchestrator._member_subagents = poisoned
+    orchestrator._info_tools = poisoned
     orchestrator.create_deep_agent = lambda *a, **k: reached.append(1)
     try:
         _expect_runtime_error(orchestrator._build_member_agent, MemorySaver())
     finally:
-        orchestrator._member_subagents, orchestrator.create_deep_agent = real_subs, real_create
+        orchestrator._info_tools, orchestrator.create_deep_agent = real_info, real_create
     assert not reached, "断言失败后不应继续构建主图"
 
 
@@ -359,13 +347,12 @@ def test_i_member_graph_with_code():
     with _code_enabled():
         agent, experts, cap, build = _build_member_capturing()
         assert hasattr(agent, "ainvoke") and build is not None
-        assert experts == tuple(MEMBER_ORDER), experts
+        assert experts == (), experts
         assert cap["system_prompt"] is (
             CLOUD_MAIN_AGENT_PROMPT_CODE_FILES if config.file_delivery_active() else CLOUD_MAIN_AGENT_PROMPT_CODE
         )
         assert [t.name for t in cap["tools"]] == _SUPERVISOR_BASE_TOOLS + job_tool_names
-        subs = cap["subagents"]
-        assert [_name(s) for s in subs] == MEMBER_ORDER and all("runnable" not in s for s in subs)
+        assert cap["subagents"] == []
         assert build.tool_names == job_agent.JOB_CODE_TOOL_NAMES and "delete" not in build.tool_names
         skills_route = cap["backend"].routes["/skills/"]
         assert isinstance(skills_route, ReadOnlyFilesystemBackend) and os.path.realpath(
@@ -398,44 +385,43 @@ def test_i_member_graph_with_code():
                     importlib.metadata.version = version_patch
                 assert modal_sandbox.member_code_status()[0] is False, label
                 _agent, experts, cap, build = _build_member_capturing_plain()
-                assert experts == tuple(MEMBER_ORDER) and build is None, (label, experts)
+                assert experts == () and build is None, (label, experts)
                 assert [t.name for t in cap["tools"]] == _SUPERVISOR_BASE_TOOLS, label
-                assert cap["system_prompt"] is CLOUD_MAIN_AGENT_PROMPT and all(
-                    "runnable" not in s for s in cap["subagents"]
-                ), label
+                assert cap["system_prompt"] is CLOUD_MAIN_AGENT_PROMPT and cap["subagents"] == [], label
         assert boom_calls == []
     finally:
         job_agent.build_job_agent_runnable = real_build
 
 
 def test_f2_strict_exception_for_vetted_code():
-    """新结构下主图禁止任何预编译子专家；job agent 构建物单独经 _assert_job_code_build 校验。"""
+    """新结构下 job agent 构建物单独经 _assert_job_code_build 校验，且不得持有 read_webpage_content。"""
     from deepagents.backends import CompositeBackend, FilesystemBackend, StateBackend
 
     from app.agents import job_agent
 
     check = orchestrator._assert_member_graph_safe
-    sup = [orchestrator.knowledge_tools.get_current_time, *orchestrator.session_tools.TOOLS]
+    sup = [
+        *orchestrator._info_tools(),
+        orchestrator.knowledge_tools.get_current_time,
+        *orchestrator.session_tools.TOOLS,
+    ]
     sup_jobs = [*sup, *orchestrator.job_tools.TOOLS]
-    subs = orchestrator._member_subagents()
 
     with _code_enabled(), tempfile.TemporaryDirectory() as other_dir:
         build = job_agent.build_job_agent_runnable(llm=models.worker_llm)
-        check(sup_jobs, subs, job_build=build)
-        check(sup, subs, job_build=None)
+        check(sup_jobs, job_build=build, scheduler_enabled=False)
+        check(sup, job_build=None, scheduler_enabled=False)
         # 无 job_build 时挂派活工具 -> 拒绝
-        _expect_runtime_error(lambda: check(sup_jobs, subs, job_build=None))
-        # 主图里出现任何预编译子专家（含 CodeAgent）-> 拒绝
-        for bad_name in ("CodeAgent", "FileAgent"):
-            bad_subs = [*subs, {"name": bad_name, "description": "dup", "runnable": build.runnable}]
-            _expect_runtime_error(lambda: check(sup_jobs, bad_subs, job_build=build))
-            _expect_runtime_error(lambda: check(sup, bad_subs, job_build=None))
+        _expect_runtime_error(lambda: check(sup_jobs, job_build=None, scheduler_enabled=False))
 
         routes = dict(build.backend.routes)
         broken = {
             "tool_names 多出 delete": dataclasses.replace(build, tool_names=build.tool_names | {"delete"}),
             "tool_names 少一个": dataclasses.replace(build, tool_names=build.tool_names - {"grep"}),
             "tool_names 少 submit_report": dataclasses.replace(build, tool_names=build.tool_names - {"submit_report"}),
+            "tool_names 多出 read_webpage_content": dataclasses.replace(
+                build, tool_names=build.tool_names | {"read_webpage_content"}
+            ),
             "默认后端不是 ModalRoutedSandbox": dataclasses.replace(
                 build, backend=CompositeBackend(default=StateBackend(), routes=routes, artifacts_root="/_artifacts")
             ),
@@ -476,16 +462,12 @@ def test_f2_strict_exception_for_vetted_code():
             ),
         }
         for label, bad_build in broken.items():
-            _expect_runtime_error(lambda: check(sup_jobs, subs, job_build=bad_build))
+            _expect_runtime_error(lambda b=bad_build: check(sup_jobs, job_build=b, scheduler_enabled=False))
             assert label
 
         for name in sorted(FORBIDDEN_TOOLS):
             bad = _dummy_tool(name)
-            _expect_runtime_error(lambda: check([*sup_jobs, bad], subs, job_build=build))
-            for i in range(len(MEMBER_ORDER)):
-                subs_x = orchestrator._member_subagents()
-                subs_x[i]["tools"] = [*subs_x[i]["tools"], bad]
-                _expect_runtime_error(lambda: check(sup_jobs, subs_x, job_build=build))
+            _expect_runtime_error(lambda b=bad: check([*sup_jobs, b], job_build=build, scheduler_enabled=False))
 
 
 def test_k_member_graph_with_scheduler():
@@ -494,17 +476,16 @@ def test_k_member_graph_with_scheduler():
     job_tool_names = ["spawn_job", "send_to_job", "stop_job", "list_jobs"]
     with _scheduler_enabled():
         agent, experts, cap, build = _build_member_capturing()
-        assert hasattr(agent, "ainvoke") and build is None and experts == tuple(MEMBER_ORDER)
+        assert hasattr(agent, "ainvoke") and build is None and experts == ()
         assert cap["system_prompt"] is CLOUD_MAIN_AGENT_PROMPT_SCHED
         _assert_sched_prompt(cap["system_prompt"], CLOUD_MAIN_AGENT_PROMPT)
         for word in ("FileAgent", "CodeAgent", "DesktopAgent", "BrowserAgent", "workspace", "宿主机", "Docker", "沙箱"):
             assert word not in cap["system_prompt"]
         assert [t.name for t in cap["tools"]] == _SUPERVISOR_BASE_TOOLS + _SCHEDULE_TOOL_NAMES
-        assert [_name(s) for s in cap["subagents"]] == MEMBER_ORDER
-        assert all("runnable" not in s for s in cap["subagents"])
+        assert cap["subagents"] == []
         with _code_enabled():
             agent, experts, cap, build = _build_member_capturing()
-            assert build is not None and experts == tuple(MEMBER_ORDER)
+            assert build is not None and experts == ()
             want = (
                 CLOUD_MAIN_AGENT_PROMPT_CODE_FILES_SCHED
                 if config.file_delivery_active()
@@ -532,53 +513,44 @@ def test_k2_scheduler_prompt_constants():
 
 
 def test_l_scheduled_graph():
-    from langchain.agents.middleware import ToolCallLimitMiddleware
-
+    from app.agents import budget
     from app.tools import knowledge_tools, session_tools
 
     _captured_sched.clear()
     with _scheduler_enabled():
         agent, experts = orchestrator._build_scheduled_agent(MemorySaver())
-    assert hasattr(agent, "ainvoke") and experts == tuple(MEMBER_ORDER)
+    assert hasattr(agent, "ainvoke") and experts == ()
     cap = _captured_sched["scheduled"]
     assert cap["system_prompt"] is CLOUD_SCHEDULED_MAIN_AGENT_PROMPT
-    assert [t.name for t in cap["tools"]] == ["get_current_time"]
-    assert [_name(s) for s in cap["subagents"]] == MEMBER_ORDER and all("runnable" not in s for s in cap["subagents"])
-    for s in cap["subagents"]:
-        assert not (
-            _tool_names_of(s)
-            & (set(_SCHEDULE_TOOL_NAMES) | {"get_session_events", "search_session_history"} | FORBIDDEN_TOOLS)
-        )
+    assert [t.name for t in cap["tools"]] == [*INFO_TOOL_NAMES, "get_current_time"]
+    assert cap["subagents"] == []
+    assert "task" not in agent.nodes["tools"].bound.tools_by_name
     mws = cap["middleware"]
-    assert len(mws) == 1 and isinstance(mws[0], ToolCallLimitMiddleware)
-    assert mws[0].tool_name == "task" and mws[0].run_limit == 6 and mws[0].exit_behavior == "continue"
+    assert len(mws) == 2
+    assert isinstance(mws[0], budget.DirectToolLimitMiddleware) and mws[0].total_limit == 12
+    assert isinstance(mws[1], budget.OldToolResultTruncationMiddleware)
     skills_route = cap["backend"].routes["/skills/"]
     assert isinstance(skills_route, ReadOnlyFilesystemBackend) and os.path.realpath(
         str(skills_route.cwd)
     ) == os.path.realpath(SKILLS_MEMBER_DIR)
 
     p = CLOUD_SCHEDULED_MAIN_AGENT_PROMPT
-    assert p.startswith("你是一个多智能体系统的主 Agent")
+    assert p.startswith("你是用户的个人助理")
     for word in _SCHED_BANNED_WORDS:
         assert word not in p, word
 
     check = orchestrator._assert_scheduled_graph_safe
-    base_tools, subs = [knowledge_tools.get_current_time], orchestrator._member_subagents()
-    check(base_tools, subs)
+    base_tools = [*orchestrator._info_tools(), knowledge_tools.get_current_time]
+    check(base_tools)
     for bad_tools in (
         [],
         [*base_tools, *session_tools.TOOLS],
         [*base_tools, *orchestrator.schedule_tools.TOOLS],
         [*base_tools, _dummy_tool("anything")],
-        [_dummy_tool("get_current_time_2")],
+        [*base_tools, _dummy_tool("task")],
+        base_tools[:-1],
     ):
-        _expect_runtime_error(check, bad_tools, subs)
-    _expect_runtime_error(check, base_tools, subs[:2])
-    _expect_runtime_error(
-        check, base_tools, [*subs, {"name": "BrowserAgent", "description": "x", "system_prompt": "x", "tools": []}]
-    )
-    _expect_runtime_error(check, base_tools, [subs[1], subs[0], subs[2]])
-    _expect_runtime_error(check, base_tools, [*subs, {"name": "CodeAgent", "description": "x", "runnable": object()}])
+        _expect_runtime_error(check, bad_tools)
 
     assert [f.name for f in dataclasses.fields(orchestrator.MainAgents)] == [
         "owner",
@@ -594,7 +566,7 @@ def test_l_scheduled_graph():
     assert _agents.scheduled is None and _agents.scheduled_experts == () and _agents.job_build is None
     with _scheduler_enabled():
         built = asyncio.run(orchestrator.build_main_agents())
-    assert built.scheduled is not None and built.scheduled_experts == tuple(MEMBER_ORDER)
+    assert built.scheduled is not None and built.scheduled_experts == ()
     assert built.owner is built.member and built.scheduled is not built.member
 
 

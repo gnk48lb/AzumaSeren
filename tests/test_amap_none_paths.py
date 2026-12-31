@@ -7,13 +7,11 @@ app/tools/amap/client.get 的约定：成功返回 (dict, None)，失败返回 (
 离线：httpx.MockTransport，不发真实请求，不需要真实 AMAP_API_KEY。
 """
 
-import json
-
 import httpx
 import pytest
 
-import app.tools.amap as amap
 import app.tools.amap.client as amap_client
+import app.tools.amap.impl as amap_impl
 from app import config
 
 _NOT_OBJECT = "Request failed: unexpected response (expected a JSON object, got {})"
@@ -60,8 +58,7 @@ async def test_client_get_object_ok(install_handler):
 
 async def test_tool_null_body_returns_error_json(install_handler):
     install_handler(lambda request: _json_response(b"null"))
-    tools = {t.name: t for t in amap.get_tools()}
-    res = json.loads(await tools["maps_ip_location"].ainvoke({"ip": "1.1.1.1"}))
+    res = await amap_impl.maps_ip_location("1.1.1.1")
     assert res == {"error": _NOT_OBJECT.format("NoneType")}
 
 
@@ -74,8 +71,7 @@ async def test_route_geocode_null_body(install_handler):
         return _json_response(b"null")
 
     install_handler(handler)
-    tools = {t.name: t for t in amap.get_tools()}
-    res = json.loads(await tools["maps_route_walking"].ainvoke({"origin": "起点文字", "destination": "116.48,39.99"}))
+    res = await amap_impl.maps_route_walking("起点文字", "116.48,39.99")
     assert res == {"error": "Failed to geocode origin '起点文字': " + _NOT_OBJECT.format("NoneType")}
     assert paths == ["/v3/geocode/geo"]
 
@@ -89,7 +85,6 @@ async def test_weather_name_geocode_list_body(install_handler):
         return _json_response(b"[]")
 
     install_handler(handler)
-    tools = {t.name: t for t in amap.get_tools()}
-    res = json.loads(await tools["maps_weather"].ainvoke({"city": "北京"}))
+    res = await amap_impl.maps_weather("北京")
     assert res == {"error": "Failed to geocode city '北京': " + _NOT_OBJECT.format("list")}
     assert paths == ["/v3/geocode/geo"]

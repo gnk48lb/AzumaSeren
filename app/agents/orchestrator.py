@@ -1,11 +1,12 @@
-"""主管智能体构建与多专家编排 (所在层: L4)
+"""主管智能体构建与工具直调装配 (所在层: L4)
 
-只保留 cloud 形态的主图与定时任务图（共用同一个 checkpointer）：
-- 同步子专家固定为 KnowledgeAgent（knowledge_agent.CLOUD_SPEC，含 read_webpage_content）/ MediaAgent / MapAgent；
-- Modal 令牌齐全时先装配后台异步 job agent（job_agent.build_job_agent_runnable），再给主管挂载 spawn_job / send_to_job / stop_job / list_jobs；
-  job agent 装配失败即按无代码能力处理（不挂派活工具、用无代码提示词）；
-- 提示词用 prompts.CLOUD_MAIN_AGENT_PROMPT*（定时任务图用 CLOUD_SCHEDULED_MAIN_AGENT_PROMPT）；
-- 启动期安全断言 _assert_member_graph_safe / _assert_scheduled_graph_safe / _assert_cloud_graph_safe 全部保留。
+只保留 cloud 形态的主图与定时任务图（共用同一个 checkpointer），不再装配任何同步子专家或 task 工具：
+- 9 个只读信息工具（契约 §21）：rag / web_search / read_webpage_content / av_graph_rag / execute_sql /
+  search_places / plan_route / weather / place_detail；
+- 定时图恰为这 9 个 + get_current_time（10 个工具）；
+- 主图另加会话回溯、派活（仅 job_build 可用时）、定时工具（仅 SCHEDULER_ENABLED 打开时）；
+- 两张图都挂单节点 DirectToolLimitMiddleware（单工具软上限与 9 个合计 12）与 OldToolResultTruncationMiddleware；
+- 编译后断言两张图里均不存在 task 工具；保留宿主机工具黑名单与 job 构建物断言。
 """
 
 import logging
@@ -23,12 +24,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 
 from app import config
-from app.agents import job_agent, running_jobs
-from app.agents.experts import (
-    knowledge_agent,
-    map_agent,
-    media_agent,
-)
+from app.agents import budget, job_agent, running_jobs
 from app.agents.prompts import (
     CLOUD_MAIN_AGENT_PROMPT,
     CLOUD_MAIN_AGENT_PROMPT_CODE,
@@ -46,16 +42,15 @@ from app.tools import (
     amap,
     job_tools,
     knowledge_tools,
+    media_tools,
     schedule_tools,
     session_tools,
+    sql_tools,
 )
 
 logger = logging.getLogger(__name__)
 
 # 与 provider 无关的第二道保险:主管永远不写文件。
-# HarnessProfile.excluded_tools 按 provider 名字注册(google_genai/openai/anthropic),
-# 换成没注册的 provider 时写工具会静默回来;permissions 是工具层的硬拒绝,与 provider 无关。
-# 语义差异:excluded_tools 让工具"不可见",permissions 让工具"可见但调用报错"——两者并存。
 _SUPERVISOR_PERMISSIONS = [
     FilesystemPermission(operations=["write"], paths=["/**"], mode="deny"),
 ]
@@ -67,7 +62,6 @@ def _register_harness_profiles():
             register_harness_profile(
                 _provider,
                 HarnessProfile(
-                    # 禁用框架内置 general-purpose（它会继承主管的全部工具）；本项目不再提供兜底子专家。
                     general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
                     excluded_tools=frozenset({"write_file", "edit_file", "delete", "execute", "ls", "glob", "grep"}),
                 ),
@@ -78,19 +72,7 @@ def _register_harness_profiles():
 
 _register_harness_profiles()
 
-from langchain.agents.middleware import ToolCallLimitMiddleware
-
-_DECLARATIVE_SPECS = [
-    knowledge_agent.CLOUD_SPEC,
-    media_agent.SPEC,
-    map_agent.SPEC,
-]
-
-
-# member 图允许的专家：按名字从 _DECLARATIVE_SPECS 里挑（_DECLARATIVE_SPECS 本身保持不变）
-_MEMBER_EXPERT_NAMES = ("KnowledgeAgent", "MediaAgent", "MapAgent")
-
-# member 图里显式传入的工具（主管 tools 与各声明式子专家 tools）不得出现的宿主机相关工具名：启动期断言
+# 主管 tools 不得出现的宿主机相关工具名：启动期断言
 _MEMBER_FORBIDDEN_TOOL_NAMES = frozenset(
     {
         "run_host_command",
@@ -109,32 +91,51 @@ _MEMBER_FORBIDDEN_TOOL_NAMES = frozenset(
     }
 )
 
+_CLOUD_WEB_TOOL_NAME = "read_webpage_content"
+
 
 @dataclass(frozen=True)
 class MainAgents:
-    """两张编译好的主图、各自挂了哪些同步专家，以及后台 job agent 构建物（若有）。"""
+    """编译好的主图、定时任务图（若有）与后台 job agent 构建物（若有）。"""
 
     owner: Any
     member: Any
     owner_experts: tuple
     member_experts: tuple
-    # 无人值守的定时任务专用图（只有 SCHEDULER_ENABLED 打开时才编译）；新字段只能加在末尾并带默认值
     scheduled: Any = None
     scheduled_experts: tuple = ()
     job_build: Any = None
 
 
-def _tool_names(tools) -> set:
+def _tool_names(tools) -> set[str]:
     return {getattr(t, "name", str(t)) for t in (tools or [])}
 
 
 _JOB_TOOL_NAMES = frozenset(_tool_names(job_tools.TOOLS))
+_SESSION_TOOL_NAMES = frozenset(_tool_names(session_tools.TOOLS))
+_SCHEDULE_TOOL_NAMES = frozenset(_tool_names(schedule_tools.TOOLS))
+INFO_TOOL_NAMES = budget.INFO_TOOL_NAMES
+SCHEDULED_TOOL_NAMES = INFO_TOOL_NAMES | frozenset({"get_current_time"})
 
 
-def _member_subagents() -> list:
-    """云端主图的同步子专家：固定为 KnowledgeAgent（CLOUD_SPEC） / MediaAgent / MapAgent。"""
-    by_name = {spec.name: spec for spec in _DECLARATIVE_SPECS}
-    return [by_name[name].to_subagent(models) for name in _MEMBER_EXPERT_NAMES]
+def _info_tools() -> list[Any]:
+    return [
+        knowledge_tools.rag,
+        knowledge_tools.web_search,
+        knowledge_tools.read_webpage_content,
+        media_tools.av_graph_rag,
+        sql_tools.execute_sql,
+        *amap.get_tools(),
+    ]
+
+
+def _expected_member_tool_names(*, code_enabled: bool, scheduler_enabled: bool) -> frozenset[str]:
+    expected = set(SCHEDULED_TOOL_NAMES) | set(_SESSION_TOOL_NAMES)
+    if code_enabled:
+        expected |= set(_JOB_TOOL_NAMES)
+    if scheduler_enabled:
+        expected |= set(_SCHEDULE_TOOL_NAMES)
+    return frozenset(expected)
 
 
 def _assert_vetted_code_build(vetted_code) -> None:
@@ -142,105 +143,91 @@ def _assert_vetted_code_build(vetted_code) -> None:
     job_agent._assert_job_code_build(vetted_code)
 
 
-def _assert_member_graph_safe(supervisor_tools: list, subagents: list, *, job_build: Any = None) -> None:
+def _assert_member_graph_safe(
+    supervisor_tools: list,
+    *,
+    job_build: Any = None,
+    scheduler_enabled: bool | None = None,
+) -> None:
     """启动期断言（失败即关闭，违反直接阻止启动）：
-    - member 图的同步专家名必须是 {KnowledgeAgent, MediaAgent, MapAgent} 的子集；
-    - 严禁任何预编译子专家（CompiledSubAgent，含 CodeAgent / FileAgent / DesktopAgent）；
-    - 主管 tools 与各声明式子专家 tools 不得包含任何宿主机/沙箱执行工具名；
-    - 仅当 job_build 不为 None 时才允许主管持有派活工具，且 job_build 必须通过工作台断言。
+    - 主管工具集合必须恰等于契约 §21 按开关组合的清单（含 read_webpage_content，不含 task）；
+    - 不得包含任何宿主机/沙箱执行工具名；
+    - 仅当 job_build 不为 None 时才允许主管持有派活工具，且 job_build 必须通过工作台断言且不含 read_webpage_content。
     """
-    names = [sa["name"] for sa in subagents]
-    allowed = set(_MEMBER_EXPERT_NAMES)
-    extra = sorted(set(names) - allowed)
-    if extra:
-        raise RuntimeError(f"member 图含有不允许的专家: {extra}")
     sup_names = _tool_names(supervisor_tools)
     bad = sorted(sup_names & _MEMBER_FORBIDDEN_TOOL_NAMES)
     if bad:
         raise RuntimeError(f"member 图的主管持有宿主机或沙箱执行工具: {bad}")
-    for sa in subagents:
-        if "runnable" in sa:
-            raise RuntimeError(f"member 图不允许预编译的子专家（无法检查其内部工具）: {sa['name']}")
-        bad = sorted(_tool_names(sa.get("tools")) & _MEMBER_FORBIDDEN_TOOL_NAMES)
-        if bad:
-            raise RuntimeError(f"member 图的子专家 '{sa['name']}' 持有宿主机相关工具: {bad}")
+    if "task" in sup_names:
+        raise RuntimeError("member 图的主管不得持有 task 工具")
+    sched_on = config.SCHEDULER_ENABLED if scheduler_enabled is None else bool(scheduler_enabled)
+    code_on = job_build is not None
+    expected = _expected_member_tool_names(code_enabled=code_on, scheduler_enabled=sched_on)
+    if sup_names != expected:
+        raise RuntimeError(f"member 图的主管工具集合与契约 §21 不符：期望 {sorted(expected)}，实际 {sorted(sup_names)}")
     if job_build is None:
         leaked = sorted(sup_names & _JOB_TOOL_NAMES)
         if leaked:
             raise RuntimeError(f"无代码能力时主管不得持有派活工具: {leaked}")
     else:
         job_agent._assert_job_code_build(job_build)
+        if _CLOUD_WEB_TOOL_NAME in job_build.tool_names:
+            raise RuntimeError(f"cloud 图的 job agent 不得持有 {_CLOUD_WEB_TOOL_NAME}")
 
 
-def _assert_scheduled_graph_safe(supervisor_tools: list, subagents: list) -> None:
-    """scheduled 图的启动期断言（失败即关闭）：监督者工具名恰为 {get_current_time}（没有任何 schedule / 会话回溯 / 派活工具）；
-    专家名恰为 Knowledge / Media / Map，没有任何预编译专家。"""
+def _assert_scheduled_graph_safe(supervisor_tools: list) -> None:
+    """scheduled 图的启动期断言（失败即关闭）：工具名恰为 9 个信息工具 + get_current_time（无 task / 派活 / 会话回溯 / schedule）。"""
     names = _tool_names(supervisor_tools)
-    if names != {"get_current_time"}:
-        raise RuntimeError(f"scheduled 图的主管工具必须恰为 get_current_time，实际是 {sorted(names)}")
+    bad = sorted(names & _MEMBER_FORBIDDEN_TOOL_NAMES)
+    if bad:
+        raise RuntimeError(f"scheduled 图持有宿主机或沙箱执行工具: {bad}")
+    if "task" in names:
+        raise RuntimeError("scheduled 图不得持有 task 工具")
     if names & _JOB_TOOL_NAMES:
         raise RuntimeError(f"scheduled 图不得持有派活工具: {sorted(names & _JOB_TOOL_NAMES)}")
-    expert_names = [sa["name"] for sa in subagents]
-    if expert_names != list(_MEMBER_EXPERT_NAMES):
-        raise RuntimeError(f"scheduled 图的专家必须恰为 {list(_MEMBER_EXPERT_NAMES)}，实际是 {expert_names}")
-    precompiled = [sa["name"] for sa in subagents if "runnable" in sa]
-    if precompiled:
-        raise RuntimeError(f"scheduled 图不允许预编译的子专家: {precompiled}")
+    if names != SCHEDULED_TOOL_NAMES:
+        raise RuntimeError(
+            f"scheduled 图的工具集合与契约 §21 不符：期望 {sorted(SCHEDULED_TOOL_NAMES)}，实际 {sorted(names)}"
+        )
 
 
-# cloud 图里读网页的工具：只有 KnowledgeAgent 能拿着它（它不是宿主机相关工具，不在上面的黑名单里，别加进去）
-_CLOUD_WEB_TOOL_NAME = "read_webpage_content"
-_CLOUD_KNOWLEDGE_TOOL_NAMES = ["rag", "web_search", _CLOUD_WEB_TOOL_NAME]
-
-
-def _assert_cloud_graph_safe(supervisor_tools: list, subagents: list, *, job_build: Any = None) -> None:
-    """cloud 图的启动期断言（失败即关闭，叠加在 _assert_member_graph_safe 之上，不替代它）：
-    KnowledgeAgent 的工具名恰为 [rag, web_search, read_webpage_content]；主管、其余专家与 job agent
-    都不得持有 read_webpage_content。"""
-    if _CLOUD_WEB_TOOL_NAME in _tool_names(supervisor_tools):
-        raise RuntimeError(f"cloud 图的主管不得持有 {_CLOUD_WEB_TOOL_NAME}")
-    knowledge = [sa for sa in subagents if sa["name"] == knowledge_agent.CLOUD_SPEC.name]
-    if len(knowledge) != 1:
-        raise RuntimeError(f"cloud 图里必须恰有一个 {knowledge_agent.CLOUD_SPEC.name}，实际 {len(knowledge)} 个")
-    got = [getattr(t, "name", str(t)) for t in (knowledge[0].get("tools") or [])]
-    if got != _CLOUD_KNOWLEDGE_TOOL_NAMES:
-        raise RuntimeError(f"cloud 图的 KnowledgeAgent 工具必须恰为 {_CLOUD_KNOWLEDGE_TOOL_NAMES}，实际是 {got}")
-    for sa in subagents:
-        if sa is not knowledge[0] and _CLOUD_WEB_TOOL_NAME in _tool_names(sa.get("tools")):
-            raise RuntimeError(f"cloud 图的子专家 '{sa['name']}' 不得持有 {_CLOUD_WEB_TOOL_NAME}")
-    if job_build is not None and _CLOUD_WEB_TOOL_NAME in job_build.tool_names:
-        raise RuntimeError(f"cloud 图的 job agent 不得持有 {_CLOUD_WEB_TOOL_NAME}")
+def _assert_no_task_tool(agent: Any, label: str) -> None:
+    """断言编译后的图里没有 task 工具。"""
+    nodes = getattr(agent, "nodes", None)
+    if not isinstance(nodes, dict) or "tools" not in nodes:
+        return
+    bound = getattr(nodes["tools"], "bound", None)
+    tools_by_name = getattr(bound, "tools_by_name", None)
+    if isinstance(tools_by_name, dict) and "task" in tools_by_name:
+        raise RuntimeError(f"{label} 编译后的图里不得存在 task 工具")
 
 
 def _build_scheduled_agent(checkpointer: BaseCheckpointSaver):
-    """无人值守的定时任务图：Knowledge（CLOUD_SPEC） / Media / Map 三个声明式专家，监督者工具只有 get_current_time。
-    图里不挂任何会产生 HITL 中断的工具，也没有会话回溯 / schedule / 派活工具。只在 config.SCHEDULER_ENABLED 为真时构建。"""
-    subagents = _member_subagents()
-    supervisor_tools = [knowledge_tools.get_current_time]
-    _assert_member_graph_safe(supervisor_tools, subagents)
-    _assert_scheduled_graph_safe(supervisor_tools, subagents)
-    _assert_cloud_graph_safe(supervisor_tools, subagents)
+    """无人值守的定时任务图：直调 9 个信息工具 + get_current_time，无 subagents、无 HITL、无派活 / 回溯 / schedule。"""
+    supervisor_tools = [*_info_tools(), knowledge_tools.get_current_time]
+    _assert_scheduled_graph_safe(supervisor_tools)
     agent = create_deep_agent(
         model=models.orchestrator_llm,
         tools=supervisor_tools,
         system_prompt=CLOUD_SCHEDULED_MAIN_AGENT_PROMPT,
-        subagents=subagents,
-        middleware=[ToolCallLimitMiddleware(tool_name="task", run_limit=6, exit_behavior="continue")],
+        subagents=[],
+        middleware=[
+            budget.build_direct_tool_limits(),
+            budget.build_old_tool_result_truncation_middleware(),
+        ],
         backend=build_member_skills_backend(),
         permissions=_SUPERVISOR_PERMISSIONS,
         checkpointer=checkpointer,
     )
-    return agent, tuple(sa["name"] for sa in subagents)
+    _assert_no_task_tool(agent, "scheduled 图")
+    return agent, ()
 
 
 def _build_member_agent(checkpointer: BaseCheckpointSaver, *, job_build: Any = None):
-    """cloud 主图（owner 与 member 共用）：Knowledge（CLOUD_SPEC） / Media / Map 三个同步专家 + 时间与会话回溯工具；
-    job_build 不为 None 时再给主管挂后台派活工具并切到派活版提示词。
-    提示词按“有无代码能力、文件交付开关、SCHEDULER_ENABLED 是否打开”在 CLOUD_MAIN_AGENT_PROMPT* 里选一个。"""
+    """cloud 主图（owner 与 member 共用）：直调 9 个信息工具 + 时间与会话回溯工具；按开关加派活与定时工具，无 subagents。"""
     files = config.file_delivery_active()
     code_enabled = job_build is not None
-    subagents = _member_subagents()
-    supervisor_tools = [knowledge_tools.get_current_time, *session_tools.TOOLS]
+    supervisor_tools = [*_info_tools(), knowledge_tools.get_current_time, *session_tools.TOOLS]
     if code_enabled:
         supervisor_tools = [*supervisor_tools, *job_tools.TOOLS]
     code_prompt = CLOUD_MAIN_AGENT_PROMPT_CODE_FILES if files else CLOUD_MAIN_AGENT_PROMPT_CODE
@@ -251,11 +238,11 @@ def _build_member_agent(checkpointer: BaseCheckpointSaver, *, job_build: Any = N
         system_prompt = code_sched if code_enabled else CLOUD_MAIN_AGENT_PROMPT_SCHED
     if config.PROGRESS_ENABLED:
         system_prompt = with_progress_section(system_prompt)
-    _assert_member_graph_safe(supervisor_tools, subagents, job_build=job_build)
-    _assert_cloud_graph_safe(supervisor_tools, subagents, job_build=job_build)
+    _assert_member_graph_safe(supervisor_tools, job_build=job_build, scheduler_enabled=config.SCHEDULER_ENABLED)
 
     middleware = [
-        ToolCallLimitMiddleware(tool_name="task", run_limit=12, exit_behavior="continue"),
+        budget.build_direct_tool_limits(),
+        budget.build_old_tool_result_truncation_middleware(),
         image_stash.build_vision_hydration_middleware(),  # 用户图片只在发给主管模型的瞬间还原；scheduled 图没有用户图片，不挂
         running_jobs.build_running_jobs_middleware(),  # 仅异步 wrap_model_call，不写 state；scheduled 图不挂
     ]
@@ -268,13 +255,14 @@ def _build_member_agent(checkpointer: BaseCheckpointSaver, *, job_build: Any = N
         model=models.orchestrator_llm,
         tools=supervisor_tools,
         system_prompt=system_prompt,
-        subagents=subagents,
+        subagents=[],
         middleware=middleware,
         backend=build_member_skills_backend(),
         permissions=_SUPERVISOR_PERMISSIONS,
         checkpointer=checkpointer,
     )
-    return agent, tuple(sa["name"] for sa in subagents)
+    _assert_no_task_tool(agent, "member 图")
+    return agent, ()
 
 
 async def build_main_agents(
@@ -283,8 +271,8 @@ async def build_main_agents(
     """编译 cloud 主图（owner 与 member 共用同一个对象）；先装配后台 job agent，失败即按无代码能力处理。"""
     amap.validate_config()
     amap_tools = amap.get_tools()
-    if not amap_tools:
-        logger.warning("⚠️ 警告：MapAgent 没有任何高德工具，地图/天气查询将不可用！")
+    if len(amap_tools) != 4:
+        logger.warning(f"⚠️ 警告：高德复合工具数量异常，预期 4 个，实际 {len(amap_tools)} 个！")
 
     if checkpointer is None:
         checkpointer = MemorySaver()

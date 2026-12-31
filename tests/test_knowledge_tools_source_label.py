@@ -29,9 +29,7 @@ def _hit(
 
 
 def test_build_context_shows_only_filename_for_backslash_source_path():
-    docs, _images = knowledge_tools._build_context(
-        [(0.9, _hit(r"source\recipes\茶叶蛋.md", text="五香茶叶蛋", chunk_id="c1"))]
-    )
+    docs = knowledge_tools._build_context([(0.9, _hit(r"source\recipes\茶叶蛋.md", text="五香茶叶蛋", chunk_id="c1"))])
     assert docs == ["[来源：茶叶蛋.md] (c1): 五香茶叶蛋"]
     assert "\\" not in docs[0]
     assert "source" not in docs[0]
@@ -45,7 +43,7 @@ def test_build_context_normalizes_various_source_path_formats():
         (0.7, _hit("dir/sub/", text="c", chunk_id="c3")),
         (0.6, _hit("", text="d", chunk_id="c4")),
     ]
-    docs, _images = knowledge_tools._build_context(hits)
+    docs = knowledge_tools._build_context(hits)
     assert docs == [
         "[来源：guide.md] (c1): a",
         "[来源：note.txt] (c2): b",

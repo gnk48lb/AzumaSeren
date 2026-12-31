@@ -6,30 +6,29 @@ from app import config
 from app.agents import prompts
 from app.agents.experts import code_agent
 
-# 以下基线均在删除 desktop 之前（基线提交 79ef2fa / 57dc162）从未经改动的生产代码算出。
-_CLOUD_MAIN_SHA256 = "56c7a56eee24d00f7b016718f039996d78b6167516f687074c0849f99e491dd3"
-_CLOUD_MAIN_SCHED_SHA256 = "98e2968677aa6ce03e5883f2d2ae741b1afe57194c4788892731d9e21036fe27"
-_CLOUD_SCHEDULED_SHA256 = "4aba4363a8961583922c7dd2bb19139eb37bfc6b5ee8c9619dcd3b25f865d79e"
+# S2-1（契约 v1.9）有意更新以下 7 组主管提示词基线：
+# 取消同步子专家与 task，主管直调 9 个信息工具；开头改为“你是用户的个人助理……”；
+# 重写【信息完整性】与【工具使用】；其余章节“委派/专家/task”改为“调工具/工具结果”；
+# 定时图同步改造；下面 2 组 CodeAgent 自身提示词基线逐字节未动。
+_CLOUD_MAIN_SHA256 = "9c84b6464e2203a642c8de2632bc59a4b7dc0e1b42abfd1d9868e2e86777c57f"
+_CLOUD_MAIN_SCHED_SHA256 = "fd371993ab0bcecad255350c65e607b76f2c26c4707775a9fd8829b590aa0371"
+_CLOUD_SCHEDULED_SHA256 = "c44d873c97672aa65d2a929cf795dc8ee58410b591759592ce6d76330c5da8a0"
 
-# 以下 4 组代码分支哈希在 S1-6、S1-6 对账修复（契约 v1.7）与 S1-8（契约 v1.8）有意更新：
-# S1-8 改动：规则 8 改为“它看不到聊天里发的图片和长期记忆”并补充文件方式上传的图片可直接看、勿指定 OCR 工具或安装步骤；
-# 规则 9 补充无 <uploaded_files> 清单时问一句勿从历史顶替、沙箱文件需派给任务；
-# 上面 3 组无代码分支与定时任务基线，以及下面 2 组 CodeAgent 自身提示词基线逐字节未动。
 _CLOUD_MAIN_CODE_SHA256 = {
-    False: "d96706b73f3820ab543f4034fecaf796b1aba5d04508756c586f76e071f684b8",
-    True: "a017720cea9180cd0658f6d9b223fe723494822f9efbf13cad76d225437f5f6c",
+    False: "db5520adf345361d19f7d38053ea7bcf424ba59547c2753e6a8c56157358ffe1",
+    True: "14bb03e0ede8d0093c834c6435ab772b8f8e912adbb8c6e038aa907db5898f55",
 }
 _CLOUD_MAIN_CODE_SCHED_SHA256 = {
-    False: "f39554895821d4319131979fbfc6aa13cb5ed7c9dd1304c529c46b26fe17d2a2",
-    True: "04b6e87f1c13d0058e7e2ca6a4d9ab29237671ff016915f15573586e2e1796c5",
+    False: "154a5ab1f60c1ca83434514c2504f0f4f564bfa1ecee247c6304612d877e1294",
+    True: "7c3889da98d7dc1976dd90a76b62c1f1ee985f16563eff3192ade4d34c793092",
 }
 _CLOUD_MAIN_CODE_FILES_SHA256 = {
-    False: "530391737ada86ec653ca5fe419ce87446c7e0be4fed436a1702eeb38fa69cd0",
-    True: "52801392c03ec21ada02bed9c12950c4261a7db2e7a9d314f5973dd8fc54be83",
+    False: "92fcce781bd9a2a90fb3c7ffc5da2424f167031547f144de09b1dca061f69f4c",
+    True: "ef9ead1b984db4494fb60889b23442fbe461274e44218c96369e98392028ae93",
 }
 _CLOUD_MAIN_CODE_FILES_SCHED_SHA256 = {
-    False: "ce9362e6a4c1e72af6cc37b837b7c534a2e85462e298dc3a7522ec7435561821",
-    True: "12fdb102e5b59f4f23d94776acf350921d9d5ae9d26a788e857cfc42339a1717",
+    False: "7cca4302ba319beb8feb1d24bff204a7a2a72a4c7a28a0c05d31b2dfe82ad6b2",
+    True: "0f465a96edaa9acf3532c4f4c163ef7f616ca06c14452307cfaa70462fd6bea7",
 }
 _CODE_MEMBER_PROMPT_SHA256 = {
     False: "186c22ed8e7d0df36550b6558f23ce70eeb3b69ed1c95f66f0f9d49661ef59b2",

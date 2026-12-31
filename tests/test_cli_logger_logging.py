@@ -36,8 +36,8 @@ from app.utils import logctx
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _RECORD_HEAD = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} [A-Z]+\s+\S+\s+sid=\S+ uid=\S+ turn=\S+ \| ")
 
-MAIN_SYSTEM = "你是一个多智能体系统的主 Agent，负责理解用户意图并委派专家。"
-MAP_SYSTEM = "你是 MapAgent，地图与路线专家，只回答路线与地点相关的问题。"
+MAIN_SYSTEM = "你是用户的个人助理：理解问题，需要数据时用自己的工具查，信息够了直接给答案。"
+CODE_SYSTEM = "你是 CodeAgent，正在后台独立执行一个异步代码与数据分析任务。"
 MAIN_MD = {"langgraph_checkpoint_ns": "model:11", "thread_id": "t-log", "user_id": "owner"}
 SUB_MD = {"langgraph_checkpoint_ns": "tools:22|model:33", "thread_id": "t-log", "user_id": "owner"}
 USAGE = {"input_tokens": 1830, "output_tokens": 96, "total_tokens": 1926, "input_token_details": {"cache_read": 1536}}
@@ -160,26 +160,21 @@ def numbered(n: int) -> str:
 
 
 def run_flow(h) -> None:
-    """督导 -> 委派 -> 子专家 -> 工具 -> HITL 挂起 -> 恢复 -> 工具返回 -> 子专家结束 -> 回复 -> 回合收尾。"""
+    """主管 -> 工具 -> HITL 挂起 -> 恢复 -> 工具返回 -> 回复 -> 回合收尾。"""
     with logctx.log_scope(session_id=SID, user_id="owner", turn=TURN):
         cli_logger.log_turn_start("帮我查台北到桃园机场的路线")
         cli_logger.log_memory_status(True, "用户常驻台北")
         main = start_llm(h, MAIN_SYSTEM, MAIN_MD)
-        task_args = {"subagent_type": "MapAgent", "description": "查询台北车站到桃园机场的路线"}
-        h.on_llm_end(result("", tool_calls=[call("task", task_args)]), run_id=main)
-        task = uuid.uuid4()
-        h.on_tool_start({"name": "task"}, str(task_args), run_id=task, inputs=task_args)
-        sub = start_llm(h, MAP_SYSTEM, SUB_MD)
-        h.on_llm_end(result("", tool_calls=[call("execute_python_code", {"code": "print(1)"})]), run_id=sub)
+        route_args = {"origin": "台北车站", "destination": "桃园机场", "mode": "transit"}
+        h.on_llm_end(result("", tool_calls=[call("plan_route", route_args)]), run_id=main)
         tool = uuid.uuid4()
-        h.on_tool_start({"name": "execute_python_code"}, "{}", run_id=tool, inputs={"code": "print(1)"})
+        h.on_tool_start({"name": "plan_route"}, str(route_args), run_id=tool, inputs=route_args)
         h.on_tool_error(GraphInterrupt(), run_id=tool)
-        cli_logger.log_hitl_status("SUSPEND", "即将执行：execute_python_code")
+        cli_logger.log_hitl_status("SUSPEND", "即将执行：plan_route")
         cli_logger.log_hitl_status("RESUMED", "y")
         tool2 = uuid.uuid4()
-        h.on_tool_start({"name": "execute_python_code"}, "{}", run_id=tool2, inputs={"code": "print(1)"})
-        h.on_tool_end("1", run_id=tool2)
-        h.on_tool_end(ToolMessage(content="机场捷运直达，约 38 分钟", tool_call_id="c2"), run_id=task)
+        h.on_tool_start({"name": "plan_route"}, str(route_args), run_id=tool2, inputs=route_args)
+        h.on_tool_end(ToolMessage(content="机场捷运直达，约 38 分钟", tool_call_id="c2"), run_id=tool2)
         final = start_llm(h, MAIN_SYSTEM, MAIN_MD)
         h.on_llm_end(result("坐机场捷运直达，约 38 分钟。"), run_id=final)
         cli_logger.log_turn_end("坐机场捷运直达，约 38 分钟。", 0, False, 6.5)
@@ -268,10 +263,11 @@ def test_delegation_instruction_is_not_clipped_anywhere(start_logging, handler, 
     logs = start_logging("cli")
     instruction = numbered(2000)
     run = start_llm(handler)
-    task = call("task", {"subagent_type": "MapAgent", "description": instruction})
-    handler.on_llm_end(result("", tool_calls=[task]), run_id=run)
-    assert f"任务指令: {instruction}" in logs.text
-    assert f"任务指令: {instruction}" in out_of(capsys)  # 和迁移前一样：委派指令终端上也不截断
+    tc = call("web_search", {"query": instruction})
+    handler.on_llm_end(result("", tool_calls=[tc]), run_id=run)
+    assert instruction in logs.text  # 文件里是全文
+    out = out_of(capsys)
+    assert instruction[:500] in out and "已截断" in out  # 终端按 CLI_DEBUG_MAX_CHARS 预览
 
 
 def test_the_limit_is_read_per_call(start_logging, handler, capsys, monkeypatch):
@@ -301,14 +297,12 @@ def test_the_file_is_single_line_plain_text_in_order(start_logging, handler):
     order = [
         "[新请求]",
         "[长期记忆检索]",
-        "委派子专家",
-        "[进入子专家执行 -> MapAgent]",
         "决定调用工具",
+        "[工具执行] plan_route",
         "[工具执行挂起]",
         "[HITL 敏感操作拦截]",
         "[HITL 恢复执行]",
-        "[工具返回] execute_python_code",
-        "[子专家执行完毕 (MapAgent)]",
+        "[工具返回] plan_route",
         "输出回复",
         "[回合收尾]",
     ]
@@ -379,7 +373,7 @@ def test_cli_debug_off_silences_the_terminal_but_not_the_file(start_logging, han
     run_flow(handler)
     captured = capsys.readouterr()
     assert captured.out == "" and captured.err == ""
-    assert "[新请求]" in logs.text and "[回合收尾]" in logs.text and "委派子专家" in logs.text
+    assert "[新请求]" in logs.text and "[回合收尾]" in logs.text and "决定调用工具" in logs.text
 
 
 def test_errors_still_reach_the_terminal_when_cli_debug_is_off(start_logging, handler, capsys):
@@ -474,10 +468,7 @@ def test_every_event_is_on_its_own_logger_at_its_own_level(start_logging, handle
     sub = uuid.uuid4()
     args = {"subagent_type": "MapAgent", "description": "查路线"}
     assert seen(lambda: handler.on_tool_start({"name": "task"}, "{}", run_id=sub, inputs=args)) == [("tool", "INFO")]
-    assert seen(lambda: handler.on_tool_end("战报", run_id=sub)) == [
-        ("tool", "INFO"),
-        ("tool", "INFO"),
-    ]  # 执行完毕 + 战报摘要
+    assert seen(lambda: handler.on_tool_end("战报", run_id=sub)) == [("tool", "INFO")]
 
     # 中断（HITL 挂起）不是错误
     run = start_llm(handler)
@@ -542,96 +533,7 @@ def test_server_mode_keeps_the_trace_in_the_file_and_off_stderr(start_logging, h
     assert "╭" not in err and "\x1b" not in err
 
 
-# ── 9 子专家战报摘要 ──
-
-
-def _finish_subagent(handler, output) -> None:
-    run = uuid.uuid4()
-    args = {"subagent_type": "MapAgent", "description": "查路线"}
-    handler.on_tool_start({"name": "task"}, str(args), run_id=run, inputs=args)
-    handler.on_tool_end(output, run_id=run)
-
-
-def _report_record(logs) -> logging.LogRecord:
-    (rec,) = [r for r in logs.records if "子专家战报摘要" in r.getMessage()]
-    return rec
-
-
-def _report_line(logs) -> str:
-    (line,) = [line for line in logs.lines if "子专家战报摘要" in line]
-    return line
-
-
-def test_subagent_report_of_a_command_is_only_the_last_tool_message(start_logging, handler, capsys):
-    logs = start_logging("cli")
-    messages = [
-        ToolMessage(content="早先的汇报 FIRST_x1", tool_call_id="a"),
-        AIMessage(content="中间的 AI 文本 MID_y2"),
-        ToolMessage(content="【内部专家汇报】最终战报 LAST_z3", tool_call_id="b"),
-    ]
-    cmd = Command(update={"files": {}, "messages": messages})
-    before = repr(cmd)
-    out_of(capsys)
-    _finish_subagent(handler, cmd)
-
-    assert repr(cmd) == before and cmd.update["messages"] is messages and len(messages) == 3, "不能改业务返回值"
-    assert _report_record(logs).getMessage().endswith(" | 【内部专家汇报】最终战报 LAST_z3")
-    assert _report_line(logs).endswith(" | 【内部专家汇报】最终战报 LAST_z3")
-    for absent in ("Command(", "FIRST_x1", "MID_y2"):
-        assert absent not in logs.text, absent
-    shown = out_of(capsys)
-    assert "子专家战报摘要" in shown and "LAST_z3" in shown
-    for absent in ("Command(", "FIRST_x1", "MID_y2"):
-        assert absent not in shown, absent
-
-
-def test_subagent_report_content_blocks_fall_back_to_str(start_logging, handler):
-    logs = start_logging("cli")
-    blocks = [{"type": "text", "text": "块状战报 BLOCK_q7"}]
-    _finish_subagent(handler, Command(update={"messages": [ToolMessage(content=blocks, tool_call_id="b")]}))
-    assert _report_record(logs).getMessage().endswith(" | " + str(blocks))
-    assert "Command(" not in logs.text
-
-
-class _BrokenUpdate(dict):
-    def get(self, *a, **k):
-        raise RuntimeError("broken update")
-
-
-class _LooksLikeCommand:
-    """有 update 字典、但不是 langgraph 的 Command：只认 Command，别的对象原样记录。"""
-
-    def __init__(self, update):
-        self.update = update
-
-    def __repr__(self) -> str:
-        return f"_LooksLikeCommand(update={self.update!r})"
-
-
-@pytest.mark.parametrize(
-    "output",
-    [
-        "路线：机场捷运直达",
-        Command(update={"messages": [AIMessage(content="只有 AI 消息")]}),
-        Command(goto="somewhere"),
-        Command(update=_BrokenUpdate(messages=[ToolMessage(content="不该被取出", tool_call_id="b")])),
-        _LooksLikeCommand(update={"messages": [ToolMessage(content="不是 Command 不该被取出", tool_call_id="b")]}),
-    ],
-    ids=[
-        "plain-string",
-        "command-without-tool-message",
-        "command-without-update",
-        "update-raises",
-        "not-a-command-but-has-update",
-    ],
-)
-def test_subagent_report_of_anything_else_is_recorded_as_before(start_logging, handler, output):
-    logs = start_logging("cli")
-    before = repr(output)
-    _finish_subagent(handler, output)
-    full, _shown = cli_logger._texts(output)
-    assert _report_record(logs).getMessage().endswith(" | " + full)
-    assert repr(output) == before
+# ── 9 普通工具返回 ──
 
 
 def test_plain_tool_returns_are_not_affected(start_logging, handler):

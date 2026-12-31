@@ -414,8 +414,6 @@ class _TurnTrace:
         self._lock = threading.Lock()
         self._seen_ids: set[str] = set()
         self._seen_hashes: set[str] = set()
-        self._ns_agents: dict[str, str] = {}
-        self._delegation_seq: int = 0
         self._active_calls: dict[str, dict[str, Any]] = {}
         self._ended: bool = False
 
@@ -432,31 +430,11 @@ class _TurnTrace:
     def _agent_for_ns_locked(self, ns: str, *, is_memory: bool = False) -> str:
         if not ns and is_memory:
             return "MemoryExtractor"
-        if ns:
-            best_prefix = ""
-            best_agent = ""
-            for prefix, label in self._ns_agents.items():
-                if ns.startswith(prefix) and len(prefix) > len(best_prefix):
-                    best_prefix = prefix
-                    best_agent = label
-            if best_agent:
-                return best_agent
-            if "|" in ns:
-                return "子专家"
         return "主管"
 
     def resolve_agent(self, ns: str, *, is_memory: bool = False) -> str:
         with self._lock:
             return self._agent_for_ns_locked(ns, is_memory=is_memory)
-
-    def register_delegation(self, ns: str, subagent_type: str) -> tuple[str, str]:
-        with self._lock:
-            caller = self._agent_for_ns_locked(ns)
-            self._delegation_seq += 1
-            target = f"{subagent_type}#{self._delegation_seq}"
-            if ns:
-                self._ns_agents[ns + "|"] = target
-            return caller, target
 
     def serialize_new_messages(self, messages: list[BaseMessage], max_chars: int) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -875,14 +853,7 @@ class TraceCallbackHandler(BaseCallbackHandler):
             params: Any = inputs if inputs is not None else input_str
             ns = _ns_of(metadata)
             tool_call_id = str(kwargs.get("tool_call_id") or "")
-            subagent_type = ""
-            target_agent = ""
-            if tool_name == "task" and isinstance(params, dict):
-                subagent_type = str(params.get("subagent_type") or "")
-            if subagent_type:
-                agent, target_agent = trace.register_delegation(ns, subagent_type)
-            else:
-                agent = trace.resolve_agent(ns)
+            agent = trace.resolve_agent(ns)
             rid = str(run_id)
             trace.start_call(
                 rid,
@@ -893,8 +864,6 @@ class TraceCallbackHandler(BaseCallbackHandler):
                     "agent": agent,
                     "ns": ns,
                     "tool_call_id": tool_call_id,
-                    "subagent_type": subagent_type,
-                    "target_agent": target_agent,
                     "start": time.perf_counter(),
                 },
             )
@@ -908,9 +877,6 @@ class TraceCallbackHandler(BaseCallbackHandler):
                 "tool_call_id": tool_call_id,
                 "args": _sanitize_value(params, _field_max_chars()),
             }
-            if subagent_type:
-                record["subagent_type"] = subagent_type
-                record["target_agent"] = target_agent
             trace.write(record)
         except Exception as e:
             _warn_once(e)
@@ -945,8 +911,6 @@ class TraceCallbackHandler(BaseCallbackHandler):
             }
             if exit_code is not None:
                 record["exit_code"] = exit_code
-            if info.get("target_agent"):
-                record["target_agent"] = str(info["target_agent"])
             trace.write(record)
         except Exception as e:
             _warn_once(e)
@@ -979,8 +943,6 @@ class TraceCallbackHandler(BaseCallbackHandler):
                 "is_interrupt": _is_interrupt(error),
                 "dur": round(max(0.0, elapsed), 3),
             }
-            if info.get("target_agent"):
-                record["target_agent"] = str(info["target_agent"])
             trace.write(record)
         except Exception as e:
             _warn_once(e)

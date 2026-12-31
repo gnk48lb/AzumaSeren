@@ -18,7 +18,7 @@ from deepagents import (
     create_deep_agent,
     register_harness_profile,
 )
-from langchain.agents.middleware import AgentMiddleware, ToolCallLimitMiddleware
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -132,15 +132,17 @@ def test_sanitize_truncates_at_sentence_end_or_hard_cut():
 
 
 def test_fallback_text():
-    call = lambda kind: {"name": "task", "args": {"description": "d", "subagent_type": kind}, "id": "x"}
-    assert progress.fallback_text([call("KnowledgeAgent")]) == "我先查一下资料，稍等。"
-    assert progress.fallback_text([call("CodeAgent")]) == "我在云端处理一下数据，可能要一会儿。"
-    assert progress.fallback_text([call("MapAgent")]) == "我先查一下地图和天气相关的信息，稍等。"
-    assert progress.fallback_text([call("MediaAgent")]) == "我先检索一下资料库，稍等。"
-    assert progress.fallback_text([call("MapAgent"), call("KnowledgeAgent")]) == progress.FALLBACK_MULTI
-    assert progress.fallback_text([call("KnowledgeAgent"), call("KnowledgeAgent")]) == "我先查一下资料，稍等。"
-    assert progress.fallback_text([call("Whatever")]) == progress.FALLBACK_DEFAULT
-    assert progress.fallback_text([{"name": "task", "args": None}]) == progress.FALLBACK_DEFAULT
+    call = lambda name: {"name": name, "args": {}, "id": "x"}
+    assert progress.fallback_text([call("rag")]) == "我先查一下资料，稍等。"
+    assert progress.fallback_text([call("web_search"), call("read_webpage_content")]) == "我先查一下资料，稍等。"
+    assert progress.fallback_text([call("search_places")]) == "我先查一下地图和天气相关的信息，稍等。"
+    assert progress.fallback_text([call("plan_route"), call("weather"), call("place_detail")]) == (
+        "我先查一下地图和天气相关的信息，稍等。"
+    )
+    assert progress.fallback_text([call("av_graph_rag"), call("execute_sql")]) == "我先检索一下资料库，稍等。"
+    assert progress.fallback_text([call("weather"), call("rag")]) == progress.FALLBACK_MULTI
+    assert progress.fallback_text([call("unknown_tool")]) == progress.FALLBACK_DEFAULT
+    assert progress.fallback_text([{"name": "", "args": None}]) == progress.FALLBACK_DEFAULT
     for text in (
         *progress.FALLBACK_TEXTS.values(),
         progress.FALLBACK_MULTI,
@@ -487,11 +489,8 @@ async def test_sinks_do_not_leak_between_concurrent_tasks():
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-def _task_ai(text, kinds=("KnowledgeAgent",)):
-    calls = [
-        {"name": "task", "args": {"description": "d", "subagent_type": k}, "id": f"c{i}", "type": "tool_call"}
-        for i, k in enumerate(kinds)
-    ]
+def _task_ai(text, names=("rag",)):
+    calls = [{"name": n, "args": {"query": "q"}, "id": f"c{i}", "type": "tool_call"} for i, n in enumerate(names)]
     content = [{"type": "thinking", "thinking": "内部推理不该外泄", "signature": "x"}]
     if text:
         content.append({"type": "text", "text": text})
@@ -542,15 +541,15 @@ async def test_middleware_model_text_is_used(bound_channel):
 async def test_middleware_falls_back_to_template(bound_channel, monkeypatch):
     ch, sent, clock = bound_channel
     mw = progress.build_progress_middleware()
-    await _drive(mw, _task_ai("", ("CodeAgent",)), ch)
-    assert ch._pending == ("我在云端处理一下数据，可能要一会儿。", "fallback")
+    await _drive(mw, _task_ai("", ("execute_sql",)), ch)
+    assert ch._pending == ("我先检索一下资料库，稍等。", "fallback")
     ch.cancel_pending()
-    await _drive(mw, _task_ai("我先让 KnowledgeAgent 去查", ("MapAgent",)), ch)  # 不合格 → 模板
+    await _drive(mw, _task_ai("我先用 web_search 去查", ("weather",)), ch)  # 带工具名不合格 → 模板
     assert ch._pending == ("我先查一下地图和天气相关的信息，稍等。", "fallback")
     ch.cancel_pending()
     monkeypatch.setattr(config, "PROGRESS_FALLBACK_ENABLED", False)
-    await _drive(mw, _task_ai("", ("CodeAgent",)), ch)
-    assert ch._pending is None and ch._delegating.is_set()  # 关了兜底：不发，但委派状态照常
+    await _drive(mw, _task_ai("", ("rag",)), ch)
+    assert ch._pending is None and ch._delegating.is_set()  # 关了兜底：不发，但状态照常
     await ch.aclose()
 
 
@@ -587,7 +586,7 @@ async def test_middleware_without_new_text_drops_stale_pending(bound_channel, mo
     mw = progress.build_progress_middleware()
     await _drive(mw, _task_ai("我先查一下资料，稍等。"), ch)
     monkeypatch.setattr(config, "PROGRESS_FALLBACK_ENABLED", False)
-    await _drive(mw, _task_ai("", ("CodeAgent",)), ch)  # 第二次委派没写文案、也没有兜底
+    await _drive(mw, _task_ai("", ("rag",)), ch)  # 第二次没写文案、也没有兜底
     assert ch._pending is None
     await ch.aclose()
 
@@ -678,31 +677,30 @@ class ProgressScriptedModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=step)])
 
 
-def _task_step(i, text="", kind="KnowledgeAgent"):
+def _task_step(i, text="", name="rag"):
     content = ([{"type": "text", "text": text}] if text else []) + [
-        {"type": "tool_use", "id": f"c{i}", "name": "task", "input": {"description": f"d{i}", "subagent_type": kind}}
+        {"type": "tool_use", "id": f"c{i}", "name": name, "input": {"query": f"d{i}"}}
     ]
     return AIMessage(
         content=content,
-        tool_calls=[
-            {
-                "name": "task",
-                "args": {"description": f"d{i}", "subagent_type": kind},
-                "id": f"c{i}",
-                "type": "tool_call",
-            }
-        ],
+        tool_calls=[{"name": name, "args": {"query": f"d{i}"}, "id": f"c{i}", "type": "tool_call"}],
     )
 
 
 def _graph(main_steps, main_pauses, sub_pause, extra_middleware, n_sub_calls=None):
-    sub_model = ProgressScriptedModel(
-        steps=["子专家汇报"] * (n_sub_calls or len(main_steps)), pauses=[sub_pause] * (n_sub_calls or len(main_steps))
-    )
-    sub = {"name": "KnowledgeAgent", "description": "查资料", "system_prompt": "x", "tools": [], "model": sub_model}
+    from langchain_core.tools import tool
+
+    @tool
+    async def rag(query: str) -> str:
+        """rag probe"""
+        if sub_pause:
+            await asyncio.sleep(sub_pause)
+        return f"rag:{query}"
+
     main = ProgressScriptedModel(steps=main_steps, pauses=main_pauses)
-    mws = [ToolCallLimitMiddleware(tool_name="task", run_limit=12, exit_behavior="continue"), *extra_middleware]
-    return create_deep_agent(model=main, tools=[], system_prompt="x", subagents=[sub], middleware=mws)
+    return create_deep_agent(
+        model=main, tools=[rag], system_prompt="x", subagents=[], middleware=list(extra_middleware)
+    )
 
 
 async def _run_turn(main_steps, main_pauses, sub_pause, *, delay=0.3, min_interval=5, fallback=True, monkeypatch=None):

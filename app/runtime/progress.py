@@ -1,19 +1,19 @@
-"""阶段性进度汇报：主管委派较慢的任务时，先给用户发一句简短进度 (所在层: L1)
+"""阶段性进度汇报：主管调用较慢的信息查询工具时，先给用户发一句简短进度 (所在层: L1)
 
 只在 cloud 形态且 config.PROGRESS_ENABLED 时由 chat_service 启用（两个条件都在调用时现读，不缓存）。
 
 三件事：
 - ProgressChannel：每轮对话一个，管“什么时候发、发不发”。快任务靠“延迟发送 + 提前结束就撤销”天然 0 条；
   条数 / 间隔 / 去重 / 熔断是兜底护栏。推送一律 best-effort：sink 抛什么都不能影响这一轮的回复。
-- ProgressMiddleware：只挂在 cloud 主图上，从主管每次模型调用的结果里取出“同轮 text + task 调用”里的那句话，
+- ProgressMiddleware：只挂在 cloud 主图上，从主管每次模型调用的结果里取出“同轮 text + 信息工具调用”里的那句话，
   交给 channel 排期。只实现 awrap_model_call，不实现 before_model / after_model：后两者会给主图每次循环多加图节点，
-  吃掉 AGENT_RECURSION_LIMIT（实测每次委派 4 步 → 6 步，连续委派 9 次就会 GraphRecursionError）；awrap_model_call 不产生节点，零额外步数。
+  吃掉 AGENT_RECURSION_LIMIT；awrap_model_call 不产生节点，零额外步数。
 - contextvars：sink 由接入层（QQ 插件 / CLI）绑定，channel 由 chat_service.wake 创建（同 steering / outbox 的范式）。
   process_message 的签名被测试钉死，所以不能用参数传 sink。
 
-“委派门控”：channel 只在主管**正在等 task 返回**时才会真的发。主管在想下一步或写最终回答期间（模型调用期间）到期的进度先扣着，
+“执行门控”：channel 只在主管**正在等工具返回**时才会真的发。主管在想下一步或写最终回答期间（模型调用期间）到期的进度先扣着，
 等这次模型调用返回——返回的是最终回答就撤销（否则用户会在答案前 1 秒收到一句过时的“我先查一下资料”），
-返回的是新的 task 调用就用新文案发出去（连续几个短任务也能让用户听到一声）。
+返回的是新的信息工具调用就用新文案发出去（连续几个短查询也能让用户听到一声）。
 """
 
 import asyncio
@@ -34,14 +34,24 @@ logger = logging.getLogger(__name__)
 
 ProgressSink = Callable[[str], Awaitable[None]]
 
-TRIGGER_TOOL = "task"
+# 触发进度的 9 个信息工具及分组：兜底文案按“资料 / 地图 / 资料库”分组，跨组用并行文案。
+INFO_TOOL_GROUPS: dict[str, str] = {
+    "rag": "资料",
+    "web_search": "资料",
+    "read_webpage_content": "资料",
+    "search_places": "地图",
+    "plan_route": "地图",
+    "weather": "地图",
+    "place_detail": "地图",
+    "av_graph_rag": "资料库",
+    "execute_sql": "资料库",
+}
+TRIGGER_TOOLS = frozenset(INFO_TOOL_GROUPS)
 
-# 模板兜底：模型没写、或写得不合格时按 subagent_type 选一句。不含点号 / 链接 / 内部名，所以不再过 sanitize。
 FALLBACK_TEXTS = {
-    "KnowledgeAgent": "我先查一下资料，稍等。",
-    "MapAgent": "我先查一下地图和天气相关的信息，稍等。",
-    "MediaAgent": "我先检索一下资料库，稍等。",
-    "CodeAgent": "我在云端处理一下数据，可能要一会儿。",
+    "资料": "我先查一下资料，稍等。",
+    "地图": "我先查一下地图和天气相关的信息，稍等。",
+    "资料库": "我先检索一下资料库，稍等。",
 }
 FALLBACK_MULTI = "我分几路同时查一下，稍等。"
 FALLBACK_DEFAULT = "我先处理一下，稍等。"
@@ -53,8 +63,32 @@ _MD_INLINE = re.compile(r"\*\*|__|`")
 # 拒绝而不修补：像文件名 / 域名、沙箱路径、内部专家名 / 工具名
 _FILELIKE = re.compile(r"\w\.[A-Za-z]{2,5}\b")
 _PATHLIKE = re.compile(r"(?:^|[\s(（])/(?:work|skills|_artifacts|tmp|home|mnt)\b")
+_TOOL_NAMES = (
+    "rag",
+    "web_search",
+    "read_webpage_content",
+    "av_graph_rag",
+    "execute_sql",
+    "search_places",
+    "plan_route",
+    "weather",
+    "place_detail",
+    "get_current_time",
+    "search_session_history",
+    "get_session_events",
+    "spawn_job",
+    "send_to_job",
+    "stop_job",
+    "list_jobs",
+    "create_scheduled_task",
+    "list_scheduled_tasks",
+    "cancel_scheduled_task",
+    "read_file",
+)
 _INTERNAL = re.compile(
-    r"(?:Knowledge|Map|Media|Code|File|Desktop|Browser|SQL)Agent|sub-?agent|task\s*工具|调用\s*task", re.IGNORECASE
+    r"(?:Knowledge|Map|Media|Code|File|Desktop|Browser|SQL)Agent|sub-?agent|task\s*工具|调用\s*task"
+    r"|(?<![A-Za-z0-9_])(?:" + "|".join(_TOOL_NAMES) + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
 )
 
 
@@ -81,17 +115,17 @@ def sanitize(text: str, max_chars: int) -> str | None:
     return first
 
 
-def fallback_text(task_calls: list) -> str:
-    """按本条回复里 task 调用的 subagent_type 选模板：两个及以上不同专家 → 并行文案；未知专家 → 通用文案。"""
-    kinds = []
-    for tc in task_calls:
-        args = tc.get("args") if isinstance(tc, dict) else None
-        kind = str((args or {}).get("subagent_type") or "")
-        if kind not in kinds:
-            kinds.append(kind)
-    if len(kinds) >= 2:
+def fallback_text(tool_calls: list) -> str:
+    """按本条回复里信息工具所属的分组（资料 / 地图 / 资料库）选模板：跨组 → 并行文案；未知工具 → 通用文案。"""
+    groups: list[str] = []
+    for tc in tool_calls:
+        name = str(tc.get("name") or "") if isinstance(tc, dict) else ""
+        group = INFO_TOOL_GROUPS.get(name)
+        if group and group not in groups:
+            groups.append(group)
+    if len(groups) >= 2:
         return FALLBACK_MULTI
-    return FALLBACK_TEXTS.get(kinds[0], FALLBACK_DEFAULT) if kinds else FALLBACK_DEFAULT
+    return FALLBACK_TEXTS.get(groups[0], FALLBACK_DEFAULT) if groups else FALLBACK_DEFAULT
 
 
 class ProgressChannel:
@@ -300,12 +334,12 @@ def _observe(channel: ProgressChannel, response: Any) -> None:
     if not calls:  # 最终回答：这一轮要收尾了，扣着的进度没必要再发
         channel.cancel_pending()
         return
-    task_calls = [tc for tc in calls if tc.get("name") == TRIGGER_TOOL]
-    if not task_calls:  # 只调了本地快工具（时间、回溯……）：既不排期，也不改变委派状态
+    info_calls = [tc for tc in calls if tc.get("name") in TRIGGER_TOOLS]
+    if not info_calls:  # 只调了本地快工具（时间、回溯、派活、定时……）：既不排期，也不改变状态
         return
     text, source = sanitize(extract_text(ai.content), channel.max_chars), "model"
     if text is None and config.PROGRESS_FALLBACK_ENABLED:
-        text, source = fallback_text(task_calls), "fallback"
+        text, source = fallback_text(info_calls), "fallback"
     if text:
         channel.offer(text, source=source)
     else:  # 没有新文案：待发槽里的旧文案描述的是上一次委派，不能拿来冒充这一次

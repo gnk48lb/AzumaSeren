@@ -59,7 +59,7 @@ def test_section_text_constraints():
         r"\w\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|png|jpe?g|zip|md|py)\b", section, re.IGNORECASE
     )  # 不裸写带后缀的文件名
     assert section.startswith("【进度说明】\n") and section.endswith("\n\n")
-    assert "唯一例外" in section and "task" in section and "30 字" in section and "不能只说不做" in section
+    assert "唯一例外" in section and "信息查询工具" in section and "30 字" in section and "不能只说不做" in section
 
 
 def test_anchor_is_unique_and_scheduled_prompt_is_rejected():

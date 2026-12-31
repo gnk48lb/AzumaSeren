@@ -19,7 +19,6 @@ tests/smoke_budget.py
 import asyncio
 import sys
 import traceback
-from types import SimpleNamespace
 
 # 保证在项目环境下统一 UTF-8 输出
 if hasattr(sys.stdout, "reconfigure"):
@@ -47,7 +46,6 @@ from langgraph.checkpoint.memory import MemorySaver  # noqa: E402
 from _support import owner_context  # noqa: E402
 from app import config  # noqa: E402
 from app.agents import budget  # noqa: E402
-from app.agents.spec import ExpertSpec  # noqa: E402
 
 # 给 ScriptedModel 注册生产同款 harness profile
 register_harness_profile(
@@ -178,49 +176,32 @@ def test_a1_build_budget_middleware():
 
 
 def test_a2_config_table():
-    """A2 预算表键恰好是 4 个云端专家；值是 >=1 的 int；tool_limit_for 读表/回落默认。"""
+    """A2 预算表键恰好是 CodeAgent（Knowledge / Media / Map 已改为直调）；值是 >=1 的 int；tool_limit_for 读表/回落默认。"""
     limits = config.SUBAGENT_TOOL_LIMITS
-    expected = {"KnowledgeAgent", "MediaAgent", "MapAgent", "CodeAgent"}
-    assert set(limits) == expected, set(limits) ^ expected
+    assert set(limits) == {"CodeAgent"}, set(limits)
     for name, v in [*limits.items(), ("DEFAULT", config.SUBAGENT_TOOL_LIMIT_DEFAULT)]:
         assert isinstance(v, int) and not isinstance(v, bool) and v >= 1, (name, v)
-    assert budget.tool_limit_for("KnowledgeAgent") == limits["KnowledgeAgent"]
+    assert budget.tool_limit_for("CodeAgent") == limits["CodeAgent"]
     assert budget.tool_limit_for("NoSuchAgent") == config.SUBAGENT_TOOL_LIMIT_DEFAULT
 
 
 def test_a3_expert_spec_wires_budget():
-    """A3 ExpertSpec.to_subagent 产出的字典带 "middleware"：登记过的名字用表值，未登记的用默认值；
-    tool_limits 里的单工具限次追加在通用预算之后，通用预算的 tool_name 仍是 None（两者各数各的）。"""
-    fake_models = SimpleNamespace(worker_llm=object())
-    spec = ExpertSpec(
-        name="MapAgent", description="d", system_prompt="p", tools_factory=lambda: [], model_key="worker_llm"
-    )
-    mws = spec.to_subagent(fake_models)["middleware"]
-    assert len(mws) == 2, mws
-    assert mws[0].run_limit == config.SUBAGENT_TOOL_LIMITS["MapAgent"]
-    assert mws[1].run_limit == config.SUBAGENT_TOOL_LIMITS["MapAgent"] + 2
-    other = ExpertSpec(
-        name="NoSuchAgent", description="d", system_prompt="p", tools_factory=lambda: [], model_key="worker_llm"
-    )
-    mws2 = other.to_subagent(fake_models)["middleware"]
-    assert mws2[0].run_limit == config.SUBAGENT_TOOL_LIMIT_DEFAULT
-    assert mws2[1].run_limit == config.SUBAGENT_TOOL_LIMIT_DEFAULT + 2
-    limited = ExpertSpec(
-        name="MapAgent",
-        description="d",
-        system_prompt="p",
-        tools_factory=lambda: [],
-        model_key="worker_llm",
-        tool_limits=(("rag", 1), ("web_search", 2)),
-    )
-    mws3 = limited.to_subagent(fake_models)["middleware"]
-    assert len(mws3) == 4, mws3
-    assert mws3[0].tool_name is None and mws3[0].run_limit == config.SUBAGENT_TOOL_LIMITS["MapAgent"]
-    assert [(m.tool_name, m.run_limit, m.exit_behavior) for m in mws3[2:]] == [
-        ("rag", 1, "continue"),
-        ("web_search", 2, "continue"),
-    ]
-    assert mws3[2] is not mws3[3], "每次调用都返回新实例"
+    """A3 主管直调软上限中间件配置与实例隔离校验（取代已删除的 ExpertSpec）。"""
+    mw1 = budget.build_direct_tool_limits()
+    mw2 = budget.build_direct_tool_limits()
+    assert mw1 is not mw2
+    assert mw1.total_limit == 12
+    assert mw1.limits == {
+        "rag": 2,
+        "web_search": 4,
+        "read_webpage_content": 3,
+        "av_graph_rag": 4,
+        "execute_sql": 4,
+        "search_places": 4,
+        "plan_route": 5,
+        "weather": 3,
+        "place_detail": 5,
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -300,9 +281,7 @@ def test_b4_declarative_runaway_under_production_recursion_limit():
 
 
 def test_b5_single_tool_limit_blocks_second_rag():
-    """B5 KnowledgeAgent 的真实规格：rag 限 1 次。第 2 次 rag 不执行（只执行 1 次），web_search 不受影响，模型仍能收尾汇报。"""
-    from app.agents.experts import knowledge_agent
-
+    """B5 主管直调：rag 限 2 次。第 3 次 rag 不执行，web_search 不受影响，模型仍能收尾汇报。"""
     rag_hits, web_hits = [], []
 
     @tool
@@ -317,35 +296,37 @@ def test_b5_single_tool_limit_blocks_second_rag():
         web_hits.append(query)
         return f"web:{query}"
 
-    sub_m = ScriptedModel(
+    main_m = ScriptedModel(
         script=[
             call("rag", {"query": "a"}, "r1"),
             call("rag", {"query": "b"}, "r2"),
-            call("web_search", {"query": "c"}, "w1"),
-            AIMessage(content="【内部专家汇报 - 来源：Probe】部分结果"),
+            call("rag", {"query": "c"}, "r3"),
+            call("web_search", {"query": "d"}, "w1"),
+            AIMessage(content="完成"),
         ]
     )
-    spec_mws = knowledge_agent.SPEC.to_subagent(SimpleNamespace(knowledge_llm=object()))["middleware"]
-    sub = {
-        "name": "Probe",
-        "description": "测试专家",
-        "system_prompt": "你是 Probe，用于测试。",
-        "tools": [rag, web_search],
-        "model": sub_m,
-        "middleware": spec_mws,  # 用生产规格产出的中间件列表，不手写
-    }
-    main_m, res = run_parent([task_call("Probe", "t1"), AIMessage(content="主任务完成")], [sub], "b5")
-    assert rag_hits == ["a"], f"rag 只应执行 1 次，实际 {rag_hits}"
-    assert web_hits == ["c"], f"web_search 不该被 rag 的限次连累，实际 {web_hits}"
-    assert sub_m.idx == 4, f"子模型调用数应为 4，实际 {sub_m.idx}"
-    assert len(task_results(res)) == 1 and "【内部专家汇报 - 来源：Probe】" in str(task_results(res)[0].content)
-    assert main_m.idx == 2, main_m.idx
+    agent = create_deep_agent(
+        model=main_m,
+        tools=[rag, web_search],
+        subagents=[],
+        middleware=[budget.build_direct_tool_limits()],
+        checkpointer=MemorySaver(),
+    )
+    res = asyncio.run(
+        agent.ainvoke(
+            {"messages": [HumanMessage(content="go")]},
+            config={"configurable": {"thread_id": "b5"}, "recursion_limit": config.AGENT_RECURSION_LIMIT},
+        )
+    )
+    assert rag_hits == ["a", "b"], f"rag 只应执行 2 次，实际 {rag_hits}"
+    assert web_hits == ["d"], f"web_search 不该被 rag 限次连累，实际 {web_hits}"
+    blocked = tool_msgs(res, "r3")
+    assert len(blocked) == 1 and LIMIT_ERR in str(blocked[0].content)
+    assert main_m.idx == 5
 
 
 def test_b6_media_agent_graph_limit():
-    """B6 MediaAgent 的真实规格：av_graph_rag 限 4 次。第 5 次不执行（只执行 4 次），execute_sql 不受影响，模型仍能收尾汇报。"""
-    from app.agents.experts import media_agent
-
+    """B6 主管直调：av_graph_rag 限 4 次。第 5 次不执行，execute_sql 不受影响，模型仍能收尾汇报。"""
     graph_hits, sql_hits = [], []
 
     @tool
@@ -360,28 +341,31 @@ def test_b6_media_agent_graph_limit():
         sql_hits.append(query)
         return f"sql:{query}"
 
-    sub_m = ScriptedModel(
+    main_m = ScriptedModel(
         script=[
             *[call("av_graph_rag", {"query": f"g{i}"}, f"g{i}") for i in range(5)],
             call("execute_sql", {"query": "s0"}, "s0"),
-            AIMessage(content="【内部专家汇报 - 来源：Probe】部分结果"),
+            AIMessage(content="完成"),
         ]
     )
-    spec_mws = media_agent.SPEC.to_subagent(SimpleNamespace(worker_llm=object()))["middleware"]
-    sub = {
-        "name": "Probe",
-        "description": "测试专家",
-        "system_prompt": "你是 Probe，用于测试。",
-        "tools": [av_graph_rag, execute_sql],
-        "model": sub_m,
-        "middleware": spec_mws,  # 用生产规格产出的中间件列表，不手写
-    }
-    main_m, res = run_parent([task_call("Probe", "t1"), AIMessage(content="主任务完成")], [sub], "b6")
+    agent = create_deep_agent(
+        model=main_m,
+        tools=[av_graph_rag, execute_sql],
+        subagents=[],
+        middleware=[budget.build_direct_tool_limits()],
+        checkpointer=MemorySaver(),
+    )
+    res = asyncio.run(
+        agent.ainvoke(
+            {"messages": [HumanMessage(content="go")]},
+            config={"configurable": {"thread_id": "b6"}, "recursion_limit": config.AGENT_RECURSION_LIMIT},
+        )
+    )
     assert graph_hits == ["g0", "g1", "g2", "g3"], f"av_graph_rag 只应执行 4 次，实际 {graph_hits}"
-    assert sql_hits == ["s0"], f"execute_sql 不该被图谱的限次连累，实际 {sql_hits}"
-    assert sub_m.idx == 7, f"子模型调用数应为 7，实际 {sub_m.idx}"
-    assert len(task_results(res)) == 1 and "【内部专家汇报 - 来源：Probe】" in str(task_results(res)[0].content)
-    assert main_m.idx == 2, main_m.idx
+    assert sql_hits == ["s0"], f"execute_sql 不该被图谱限次连累，实际 {sql_hits}"
+    blocked = tool_msgs(res, "g4")
+    assert len(blocked) == 1 and LIMIT_ERR in str(blocked[0].content)
+    assert main_m.idx == 7
 
 
 # ══════════════════════════════════════════════════════════════════════════════

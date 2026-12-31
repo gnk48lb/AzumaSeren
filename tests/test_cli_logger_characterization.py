@@ -29,8 +29,8 @@ from app.runtime import cli_logger
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _ELAPSED = re.compile(r"\d+\.\d{2}s")
 
-MAIN_SYSTEM = "你是一个多智能体系统的主 Agent，负责理解用户意图并委派专家。"
-MAP_SYSTEM = "你是 MapAgent，地图与路线专家，只回答路线与地点相关的问题。"
+MAIN_SYSTEM = "你是用户的个人助理：理解问题，需要数据时用自己的工具查，信息够了直接给答案。"
+CODE_SYSTEM = "你是 CodeAgent，正在后台独立执行一个异步代码与数据分析任务。"
 MAIN_MD = {"langgraph_checkpoint_ns": "model:11", "thread_id": "t-char", "user_id": "owner"}
 SUB_MD = {"langgraph_checkpoint_ns": "tools:22|model:33", "thread_id": "t-char", "user_id": "owner"}
 USAGE = {"input_tokens": 1830, "output_tokens": 96, "total_tokens": 1926, "input_token_details": {"cache_read": 1536}}
@@ -116,8 +116,8 @@ def test_hitl_events(capsys, handler):
 def test_llm_start_shows_agent_model_and_message_count(capsys, handler):
     start_llm(handler, MAIN_SYSTEM, MAIN_MD, model="gpt-x", messages=2)
     has(shown(capsys), "[LLM 调用开始]", MAIN, "model=gpt-x", "消息数=2")
-    start_llm(handler, MAP_SYSTEM, SUB_MD, model="claude-x", messages=1)  # 子专家靠系统提示里的"你是 MapAgent"识别
-    has(shown(capsys), "[LLM 调用开始]", "MapAgent", "model=claude-x", "消息数=1")
+    start_llm(handler, CODE_SYSTEM, SUB_MD, model="claude-x", messages=1)  # 后台 job 靠系统提示里的"你是 CodeAgent"识别
+    has(shown(capsys), "[LLM 调用开始]", "CodeAgent", "model=claude-x", "消息数=1")
 
 
 def test_llm_start_with_prompts_identifies_the_memory_extractor(capsys, handler):
@@ -155,10 +155,10 @@ def test_llm_end_with_a_tool_call_shows_thinking_and_the_decision(capsys, handle
 def test_llm_end_with_a_delegation_shows_target_and_instruction(capsys, handler):
     run = start_llm(handler)
     shown(capsys)
-    task = call("task", {"subagent_type": "MapAgent", "description": "查询台北车站到桃园机场的路线"}, "c2")
-    handler.on_llm_end(result("", tool_calls=[task]), run_id=run)
+    tc = call("plan_route", {"origin": "台北车站", "destination": "桃园机场", "mode": "transit"}, "c2")
+    handler.on_llm_end(result("", tool_calls=[tc]), run_id=run)
     out = shown(capsys)
-    has(out, "委派子专家", "MapAgent", "目标专家: MapAgent", "任务指令: 查询台北车站到桃园机场的路线")
+    has(out, "决定调用工具", "plan_route", "工具名称: plan_route", "台北车站", "桃园机场")
 
 
 def test_llm_end_without_tool_calls_shows_the_reply(capsys, handler):
@@ -215,12 +215,12 @@ def test_tool_start_without_structured_inputs_falls_back_to_the_input_string(cap
 
 def test_subagent_enter_and_exit_show_target_elapsed_and_report(capsys, handler):
     run = uuid.uuid4()
-    args = {"subagent_type": "MapAgent", "description": "查询路线"}
-    handler.on_tool_start({"name": "task"}, str(args), run_id=run, inputs=args)
-    has(shown(capsys), "进入子专家执行", "MapAgent")
+    args = {"origin": "台北车站", "destination": "桃园机场", "mode": "transit"}
+    handler.on_tool_start({"name": "plan_route"}, str(args), run_id=run, inputs=args)
+    has(shown(capsys), "[工具执行]", "plan_route")
     handler.on_tool_end(ToolMessage(content="路线：机场捷运直达，约 38 分钟", tool_call_id="c2"), run_id=run)
     out = shown(capsys)
-    has(out, "子专家执行完毕", "MapAgent", "子专家战报摘要", "路线：机场捷运直达，约 38 分钟")
+    has(out, "[工具返回]", "plan_route", "路线：机场捷运直达，约 38 分钟")
     assert _ELAPSED.search(out), out
 
 
@@ -266,14 +266,14 @@ def test_metrics_are_written_with_or_without_debug_output(handler, monkeypatch, 
     monkeypatch.setattr(config, "LLM_METRICS_PATH", str(path))
     monkeypatch.setattr(config, "CLI_METRICS", "1")
     monkeypatch.setattr(config, "CLI_DEBUG", debug)
-    run = start_llm(handler, MAP_SYSTEM, SUB_MD)
-    handler.on_llm_end(result("", tool_calls=[call("maps_direction", {"origin": "a"})]), run_id=run)
+    run = start_llm(handler, CODE_SYSTEM, SUB_MD)
+    handler.on_llm_end(result("", tool_calls=[call("plan_route", {"origin": "a"})]), run_id=run)
     cli_logger.log_turn_end("回复", 1, True, 3.21)
     llm, turn = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert llm["type"] == "llm" and llm["agent"] == "MapAgent" and llm["model"] == "gpt-x"
+    assert llm["type"] == "llm" and llm["agent"] == "CodeAgent" and llm["model"] == "gpt-x"
     assert llm["ns"] == "tools:22|model:33" and llm["thread"] == "t-char" and llm["user"] == "owner"
     assert llm["input_tokens"] == 1830 and llm["output_tokens"] == 96 and llm["cache_read"] == 1536
-    assert llm["has_tool_calls"] is True and llm["tool_names"] == ["maps_direction"]
+    assert llm["has_tool_calls"] is True and llm["tool_names"] == ["plan_route"]
     assert turn["type"] == "turn" and turn["dur"] == 3.21 and turn["image_count"] == 1
     assert turn["awaiting_approval"] is True and turn["reply_chars"] == 2
     assert turn["outcome"] == "ok" and turn["sid"] == "" and turn["turn"] == ""
@@ -287,7 +287,7 @@ def test_metrics_include_sid_turn_and_outcome(handler, monkeypatch, tmp_path):
     monkeypatch.setattr(config, "LLM_METRICS_PATH", str(path))
     monkeypatch.setattr(config, "CLI_METRICS", "1")
     with logctx.log_scope(session_id="sess-full-1234", user_id="owner", turn="a1b2c3"):
-        run = start_llm(handler, MAP_SYSTEM, SUB_MD)
+        run = start_llm(handler, CODE_SYSTEM, SUB_MD)
     # 模拟 on_llm_end 在另一个 context 回调：turn 已在 start 阶段捕获
     handler.on_llm_end(result("done"), run_id=run)
     with logctx.log_scope(session_id="sess-full-1234", user_id="owner", turn="a1b2c3"):

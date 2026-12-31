@@ -27,9 +27,32 @@ import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 
-import app.tools.amap as amap
 import app.tools.amap.client as amap_client
+import app.tools.amap.impl as amap_impl
 from app import config
+
+
+class _ImplTool:
+    def __init__(self, name):
+        self.name = name
+        self._fn = getattr(amap_impl, name)
+
+    async def ainvoke(self, kwargs):
+        try:
+            res = await self._fn(**kwargs)
+            return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+        except Exception as e:
+            return f"工具 '{self.name}' 执行出错: Error executing tool {self.name}: {e}"
+
+
+class _ImplMap:
+    def __getitem__(self, name):
+        return _ImplTool(name)
+
+
+def _impl_tools():
+    return _ImplMap()
+
 
 if not config.AMAP_API_KEY:  # 离线测试不需要真实 key:仅为通过 validate_config() 而占位
     config.AMAP_API_KEY = "TEST_KEY_FOR_OFFLINE_SMOKE"
@@ -62,7 +85,7 @@ async def test_success_case():
         )
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
     res_str = await tools["maps_ip_location"].ainvoke({"ip": "1.1.1.1"})
     data = json.loads(res_str)
     assert data.get("province") == "北京市"
@@ -82,7 +105,7 @@ async def test_business_error():
         )
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
     res_str = await tools["maps_geo"].ainvoke({"address": "测试地址"})
     data = json.loads(res_str)
     assert "error" in data
@@ -100,7 +123,7 @@ async def test_http_500_and_key_redaction():
             return httpx.Response(500, text="Internal Server Error")
 
         setup_mock_client(handler)
-        tools = {t.name: t for t in amap.get_tools()}
+        tools = _impl_tools()
         res_str = await tools["maps_regeocode"].ainvoke({"location": "116.48,39.99"})
         data = json.loads(res_str)
         assert "error" in data
@@ -117,7 +140,7 @@ async def test_timeout_error():
         raise httpx.ReadTimeout("The read operation timed out")
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
     res_str = await tools["maps_weather"].ainvoke({"city": "110100"})
     data = json.loads(res_str)
     assert "error" in data
@@ -129,7 +152,7 @@ async def test_invalid_json():
         return httpx.Response(200, text="<html>502 Bad Gateway</html>")
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
     res_str = await tools["maps_distance"].ainvoke(
         {
             "origins": "116.48,39.99",
@@ -146,7 +169,7 @@ async def test_missing_status_key_error():
         return httpx.Response(200, json={"unexpected_field": 123})
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
     res_str = await tools["maps_regeocode"].ainvoke({"location": "116.48,39.99"})
     expected_prefix = "工具 'maps_regeocode' 执行出错: Error executing tool maps_regeocode: 'status'"
     assert res_str == expected_prefix, f"KeyError 双层包装文案不匹配:\nExpected: {expected_prefix}\nActual: {res_str}"
@@ -191,7 +214,7 @@ async def test_route_both_addresses():
         return httpx.Response(404)
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
     res_str = await tools["maps_route_walking"].ainvoke({"origin": "起点文字", "destination": "终点文字"})
     data = json.loads(res_str)
     assert len(calls) == 3
@@ -234,7 +257,7 @@ async def test_route_coordinates_passthrough():
         return httpx.Response(404)
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
 
     # 纯坐标直通
     res1_str = await tools["maps_route_walking"].ainvoke({"origin": " 116.48, 39.99 ", "destination": "116.49,39.99"})
@@ -312,7 +335,7 @@ async def test_ambiguity_guard():
         return httpx.Response(404)
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
 
     # 1. 跨城歧义且未指定城市 -> 报错，不发 walking
     res1 = json.loads(await tools["maps_route_walking"].ainvoke({"origin": "歧义地址", "destination": "116.49,39.99"}))
@@ -361,7 +384,7 @@ async def test_route_transit_city():
         return httpx.Response(404)
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
 
     # 只给 origin_city="北京"
     await tools["maps_route_transit"].ainvoke(
@@ -426,7 +449,7 @@ async def test_around_search():
         return httpx.Response(404)
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
     res = json.loads(
         await tools["maps_around_search"].ainvoke(
             {"location": "北京市朝阳区阜通东大街6号", "radius": 500.0, "keywords": "咖啡"}
@@ -480,7 +503,7 @@ async def test_distance_multi_origin():
         return httpx.Response(404)
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
 
     # 1. 坐标与地址混传、type="3"、透传 info/code
     res = json.loads(
@@ -550,7 +573,7 @@ async def test_weather_name_resolution():
         return httpx.Response(404)
 
     setup_mock_client(handler)
-    tools = {t.name: t for t in amap.get_tools()}
+    tools = _impl_tools()
 
     # 中文地名 -> 先 geo 获取 adcode，再请求 weatherInfo
     res1 = json.loads(await tools["maps_weather"].ainvoke({"city": "北京市"}))

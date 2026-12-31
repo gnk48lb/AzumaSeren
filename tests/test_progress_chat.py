@@ -26,7 +26,6 @@ from deepagents import (
     create_deep_agent,
     register_harness_profile,
 )
-from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -110,15 +109,13 @@ class ProgressChatModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=msg.model_copy(deep=True, update={"id": None}))])
 
 
-def task_step(text: str = "", kind: str = "KnowledgeAgent", id_: str = "c1") -> AIMessage:
+def task_step(text: str = "", name: str = "rag", id_: str = "c1") -> AIMessage:
     content = ([{"type": "text", "text": text}] if text else []) + [
-        {"type": "tool_use", "id": id_, "name": "task", "input": {"description": "d", "subagent_type": kind}}
+        {"type": "tool_use", "id": id_, "name": name, "input": {"query": "d"}}
     ]
     return AIMessage(
         content=content,
-        tool_calls=[
-            {"name": "task", "args": {"description": "d", "subagent_type": kind}, "id": id_, "type": "tool_call"}
-        ],
+        tool_calls=[{"name": name, "args": {"query": "d"}, "id": id_, "type": "tool_call"}],
     )
 
 
@@ -154,17 +151,23 @@ async def stack(monkeypatch):
 
 
 def install(env, main_steps=None, *, main_pauses=(), handler=None, sub_pause=1.0) -> ProgressChatModel:
-    """装配与生产 cloud 主图一致的中间件顺序：ToolCallLimit、VisionHydration、Steering、Progress。"""
-    sub_model = ProgressChatModel(steps=["子专家汇报"], pauses=[sub_pause] * 8)
-    sub = {"name": "KnowledgeAgent", "description": "查资料", "system_prompt": "x", "tools": [], "model": sub_model}
+    """装配与生产 cloud 主图一致的中间件顺序：VisionHydration、Steering、Progress，直调信息工具 rag。"""
+    from langchain_core.tools import tool
+
+    @tool
+    async def rag(query: str) -> str:
+        """rag probe"""
+        if sub_pause:
+            await asyncio.sleep(sub_pause)
+        return "检索结果"
+
     main = ProgressChatModel(steps=list(main_steps or []), pauses=list(main_pauses), handler=handler)
     agent = create_deep_agent(
         model=main,
-        tools=[],
-        subagents=[sub],
+        tools=[rag],
+        subagents=[],
         checkpointer=env.saver,
         middleware=[
-            ToolCallLimitMiddleware(tool_name="task", run_limit=12, exit_behavior="continue"),
             image_stash.build_vision_hydration_middleware(),
             steering.build_steering_middleware(),
             progress.build_progress_middleware(),
