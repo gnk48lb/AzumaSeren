@@ -252,6 +252,7 @@ async def _driving_by_coordinates(origin: str, destination: str) -> dict[str, An
             {
                 "distance": path.get("distance"),
                 "duration": path.get("duration"),
+                "tolls": path.get("tolls"),
                 "steps": steps,
             }
         )
@@ -376,6 +377,7 @@ async def _transit_by_coordinates(origin: str, destination: str, city: str, city
             transits.append(
                 {
                     "duration": transit.get("duration"),
+                    "cost": transit.get("cost"),
                     "walking_distance": transit.get("walking_distance"),
                     "segments": segments,
                 }
