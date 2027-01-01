@@ -32,6 +32,7 @@ LEAK_MARK = "do-not-log-this-detail"
 EXPECTED = [
     ("knowledge_tools.py", "不是相对路径", "warning", False),
     ("knowledge_tools.py", "越出了数据目录", "warning", False),
+    ("knowledge_tools.py", "知识库原文件不存在", "warning", False),
     ("knowledge_tools.py", "Failed to read full summary", "warning", True),
     ("knowledge_tools.py", "Failed to read full text", "warning", True),
     ("knowledge_tools.py", "[Tool Call: rag]", "debug", False),
@@ -174,6 +175,64 @@ def test_absolute_metadata_path_is_a_plain_warning(logs):
     assert knowledge_tools._data_file("/etc/passwd") == ""
     assert logs.rows(KT) == [
         (logging.WARNING, "[Tool Warn] 知识库元数据里的路径不是相对路径，已忽略: '/etc/passwd'", False)
+    ]
+
+
+def test_build_context_warns_once_per_missing_source_and_returns_chunks(logs, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+    hits = [
+        (
+            0.9,
+            {
+                "entity": {
+                    "text": "片段一",
+                    "source_path": r"source\missing.md",
+                    "chunk_id": "c1",
+                    "content_type": "text",
+                }
+            },
+        ),
+        (
+            0.8,
+            {
+                "entity": {
+                    "text": "片段二",
+                    "source_path": "source/missing.md",
+                    "chunk_id": "c2",
+                    "content_type": "text",
+                }
+            },
+        ),
+        (
+            0.7,
+            {
+                "entity": {
+                    "text": "图说片段",
+                    "source_path": r"source\missing_img.md",
+                    "chunk_id": "c3",
+                    "content_type": "image_description",
+                }
+            },
+        ),
+        (
+            0.6,
+            {
+                "entity": {
+                    "text": "图说片段2",
+                    "source_path": "source/missing_img.md",
+                    "chunk_id": "c4",
+                    "content_type": "image_description",
+                }
+            },
+        ),
+    ]
+    docs = knowledge_tools._build_context(hits)
+    assert len(docs) == 4
+    assert "片段一" in docs[0] and "片段二" in docs[1] and "图说片段" in docs[2] and "图说片段2" in docs[3]
+    warnings = [row for row in logs.rows(KT) if row[0] == logging.WARNING]
+    assert warnings == [
+        (logging.WARNING, "[knowledge_tools] 知识库原文件不存在，退回片段: source/missing.md", False),
+        (logging.WARNING, "[knowledge_tools] 知识库原文件不存在，退回片段: source/missing_img.md", False),
     ]
 
 

@@ -380,6 +380,20 @@ def test_a4_script_static():
     if not bash:
         print("    （没有可用的 bash，已跳过 bash -n；其余静态检查照常做）")
 
+    # rollback.sh 切回旧提交后按 update.sh 同样方式重建前端，构建失败只告警、不阻断启动服务
+    rb = _text("rollback.sh")
+    assert "web/package-lock.json" in rb and "node:24-alpine" in rb, (
+        "rollback.sh 应在存在 lockfile 时用 Docker 重建前端"
+    )
+    assert "npm ci --ignore-scripts && npm run build" in rb, "rollback.sh 前端构建命令应与 update.sh 一致"
+    assert "web/dist/index.html" in rb, "rollback.sh 应检查 web/dist/index.html"
+    m_web = re.search(
+        r'(?ms)if \[\[ -f "\$REPO_ROOT/web/package-lock\.json" \]\]; then(.*?)(?=^if \(\( should_start)', rb
+    )
+    assert m_web, "rollback.sh 的前端重建块应位于启动服务之前"
+    web_block = m_web.group(1)
+    assert "exit " not in web_block and "⚠️" in web_block, "rollback.sh 前端重建失败只能告警，不能退出"
+
 
 # ───────────────────────── A5 git 属性 ─────────────────────────
 
@@ -466,6 +480,7 @@ class Sandbox:
             GIT_AUTHOR_EMAIL="t@example.com",
             GIT_COMMITTER_NAME="t",
             GIT_COMMITTER_EMAIL="t@example.com",
+            **self.env_extra,
         )
         self._make_repos()
 
@@ -501,6 +516,20 @@ class Sandbox:
                 f'exec "{self.real_git}" "$@"\n'
             ),
         )
+        _write_exec(
+            self.bin / "docker",
+            (
+                "#!/bin/sh\n"
+                'echo "docker $*" >> "$GNK48_FAKE_LOG"\n'
+                'if [ "${GNK48_FAKE_DOCKER_FAIL:-0}" = "1" ]; then exit 1; fi\n'
+                'if [ "${GNK48_FAKE_DOCKER_TOUCH_DIST:-0}" = "1" ]; then\n'
+                '  mkdir -p "$GNK48_DEPLOY_DIR/web/dist"\n'
+                '  echo ok > "$GNK48_DEPLOY_DIR/web/dist/index.html"\n'
+                "fi\n"
+                "exit 0\n"
+            ),
+        )
+        self.env_extra = {"GNK48_DEPLOY_DIR": str(self.deploy)}
         if tar_fails:
             _write_exec(
                 self.bin / "tar",
@@ -581,7 +610,7 @@ class Sandbox:
         return res.returncode, res.stdout + res.stderr, self.calls()
 
     def calls(self):
-        wanted = ("systemctl stop", "systemctl start", "tar ", "git merge", "git checkout", "uv sync")
+        wanted = ("systemctl stop", "systemctl start", "tar ", "git merge", "git checkout", "uv sync", "docker run ")
         return [ln for ln in self.log.read_text(encoding="utf-8").splitlines() if ln.startswith(wanted)]
 
     def all_calls(self):
@@ -758,6 +787,47 @@ def _a6_update_and_rollback(sb):
     # 不认识的提交：报错
     rc, out, calls = sb.run("rollback.sh", "deadbeefdeadbeef", "--yes")
     assert rc != 0 and not any(c.startswith("systemctl") for c in sb.all_calls()), out
+
+    # 7. 回退到含 web/package-lock.json 的提交：调用 docker 重建前端；成功与失败都启动服务
+    (sb.work / "web").mkdir(exist_ok=True)
+    (sb.work / "web" / "package-lock.json").write_text("{}\n", encoding="utf-8")
+    sb.git(sb.work, "add", "web/package-lock.json")
+    v6 = sb.commit_upstream("v6")
+    sb.git(sb.deploy, "fetch", "origin")
+    sb.env["GNK48_FAKE_DOCKER_TOUCH_DIST"] = "1"
+    rc, out, calls = sb.run("rollback.sh", v6, "--yes")
+    assert rc == 0, out
+    _assert_sequence(
+        calls,
+        [
+            "systemctl stop gnk48-bot",
+            "git checkout --detach",
+            "uv sync --locked",
+            "docker run ",
+            "systemctl start gnk48-bot",
+        ],
+        "rollback（含前端）",
+    )
+    assert "⚠️" not in out, out
+    assert sb.state.read_text(encoding="utf-8").strip() == "active"
+
+    sb.env["GNK48_FAKE_DOCKER_TOUCH_DIST"] = "0"
+    sb.env["GNK48_FAKE_DOCKER_FAIL"] = "1"
+    rc, out, calls = sb.run("rollback.sh", v6, "--yes")
+    assert rc == 0 and "⚠️" in out and "前端重建失败" in out, out
+    _assert_sequence(
+        calls,
+        [
+            "systemctl stop gnk48-bot",
+            "git checkout --detach",
+            "uv sync --locked",
+            "docker run ",
+            "systemctl start gnk48-bot",
+        ],
+        "rollback（前端构建失败仍启动）",
+    )
+    assert sb.state.read_text(encoding="utf-8").strip() == "active"
+    sb.env["GNK48_FAKE_DOCKER_FAIL"] = "0"
 
 
 def _a6_backup(base):

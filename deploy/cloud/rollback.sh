@@ -97,6 +97,19 @@ if (( was_active == 1 )); then
 fi
 git checkout --detach "$target"
 uv sync --locked
+if [[ -f "$REPO_ROOT/web/package-lock.json" ]]; then
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "⚠️ 找不到 docker，跳过重建前端 web/dist/；服务照样启动。"
+  else
+    echo "使用 Docker node:24-alpine 重建前端…"
+    if ! docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e npm_config_cache=/tmp/.npm \
+      -v "$REPO_ROOT/web:/app" -w /app node:24-alpine sh -c 'npm ci --ignore-scripts && npm run build'; then
+      echo "⚠️ 前端重建失败（node:24-alpine），web/dist/ 可能是旧版本或缺失；服务照样启动。"
+    elif [[ ! -f "$REPO_ROOT/web/dist/index.html" ]]; then
+      echo "⚠️ 前端重建完成但缺少 web/dist/index.html；服务照样启动。"
+    fi
+  fi
+fi
 if (( should_start == 1 )); then
   echo "启动 ${SERVICE}…"
   run_systemctl start "$SERVICE" || exit 1

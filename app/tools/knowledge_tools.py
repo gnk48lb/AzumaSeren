@@ -60,11 +60,20 @@ def _source_label(source_path: object) -> str:
 _RAG_FULL_DOC_MAX_CHARS = 3000
 
 
+def _warn_missing_source(full_path: str, source_path: str, warned: set[str]) -> None:
+    if full_path in warned:
+        return
+    warned.add(full_path)
+    rel = source_path.replace("\\", "/")
+    logger.warning(f"[knowledge_tools] 知识库原文件不存在，退回片段: {rel}")
+
+
 def _build_context(best_hits) -> list[str]:
     """拼装知识库命中文本；命中图片说明时读取完整文字描述，只回文字、不附原图；短文本资料返回整篇并去重。"""
     context_docs = []
     seen_summary_paths = set()
     seen_full_text_paths = set()
+    warned_missing_paths: set[str] = set()
 
     for _score, hit in best_hits:
         entity = hit.get("entity", {}) if isinstance(hit, dict) else hit.entity
@@ -85,6 +94,8 @@ def _build_context(best_hits) -> list[str]:
                     with open(full_summary_path, encoding="utf-8") as f:
                         text = f.read()
                         read_success = True
+                elif full_summary_path:
+                    _warn_missing_source(full_summary_path, source_path, warned_missing_paths)
             except Exception as e:
                 logger.warning(f"Failed to read full summary from {full_summary_path}: {e}", exc_info=True)
 
@@ -105,6 +116,8 @@ def _build_context(best_hits) -> list[str]:
                         text = full_text
                         seen_full_text_paths.add(full_text_path)
                         chunk_id = ""
+            elif full_text_path:
+                _warn_missing_source(full_text_path, source_path, warned_missing_paths)
 
         source_label = _source_label(source_path)
         meta_str = f"[来源：{source_label}] " if source_label else ""

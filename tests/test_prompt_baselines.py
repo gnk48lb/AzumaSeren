@@ -10,25 +10,28 @@ from app.agents.experts import code_agent
 # 取消同步子专家与 task，主管直调 9 个信息工具；开头改为“你是用户的个人助理……”；
 # 重写【信息完整性】与【工具使用】；其余章节“委派/专家/task”改为“调工具/工具结果”；
 # 定时图同步改造；下面 2 组 CodeAgent 自身提示词基线逐字节未动。
-_CLOUD_MAIN_SHA256 = "9c84b6464e2203a642c8de2632bc59a4b7dc0e1b42abfd1d9868e2e86777c57f"
-_CLOUD_MAIN_SCHED_SHA256 = "fd371993ab0bcecad255350c65e607b76f2c26c4707775a9fd8829b590aa0371"
+# R1（契约 v2.1 §14 第 11 条）有意更新 6 组交互主管提示词基线：
+# 在 _MEMBER_PROMPT_TEMPLATE【回复要求】追加“比较两个方案的时间、价钱或距离时，先写出两边的数字，再说哪个更快、更省或更近。”
+# 定时提示词（_CLOUD_SCHEDULED_SHA256）与 CodeAgent 自身提示词逐字节未动。
+_CLOUD_MAIN_SHA256 = "2730789b392c3e3012ac9e3c1971ed0f6640e453b4cc0805ac47f338911176ba"
+_CLOUD_MAIN_SCHED_SHA256 = "179f080d039645226e69f8423326cd7ac8d801300638107af2fbf817e956ca82"
 _CLOUD_SCHEDULED_SHA256 = "c44d873c97672aa65d2a929cf795dc8ee58410b591759592ce6d76330c5da8a0"
 
 _CLOUD_MAIN_CODE_SHA256 = {
-    False: "db5520adf345361d19f7d38053ea7bcf424ba59547c2753e6a8c56157358ffe1",
-    True: "14bb03e0ede8d0093c834c6435ab772b8f8e912adbb8c6e038aa907db5898f55",
+    False: "d4927192fbc423e95aa9ecd112d5977a94d054cd540904a6822f2c3cc2a192bf",
+    True: "a6a73c01939cffae175b7b054fb6f4003a68bc735b407782dfda9a4c6f92f0d0",
 }
 _CLOUD_MAIN_CODE_SCHED_SHA256 = {
-    False: "154a5ab1f60c1ca83434514c2504f0f4f564bfa1ecee247c6304612d877e1294",
-    True: "7c3889da98d7dc1976dd90a76b62c1f1ee985f16563eff3192ade4d34c793092",
+    False: "2e8187cbb84018e8a8a35f99685e5cd61c41ec0395001d8f0c6508fed3a80c91",
+    True: "8fc94cea028daaced37403c46b97fa2dfaebd6e8480772847b7a4336fa3d385e",
 }
 _CLOUD_MAIN_CODE_FILES_SHA256 = {
-    False: "92fcce781bd9a2a90fb3c7ffc5da2424f167031547f144de09b1dca061f69f4c",
-    True: "ef9ead1b984db4494fb60889b23442fbe461274e44218c96369e98392028ae93",
+    False: "fc9b02d7513494593e864cfd599f310370c140d1cf96c81edfe770ba916df595",
+    True: "4799bb3cdab943b04b8ac3b5c832f0ade568e3e806de74d1f32aac85f5bdd297",
 }
 _CLOUD_MAIN_CODE_FILES_SCHED_SHA256 = {
-    False: "7cca4302ba319beb8feb1d24bff204a7a2a72a4c7a28a0c05d31b2dfe82ad6b2",
-    True: "0f465a96edaa9acf3532c4f4c163ef7f616ca06c14452307cfaa70462fd6bea7",
+    False: "00aecff7e87d1f1676672ad99a4733fcd240b23d1d0a6d86e7815ce7879b18c1",
+    True: "14281817e99c5da91a5c5cc5c8ac13169030caf22815884962178f24a1299cd5",
 }
 _CODE_MEMBER_PROMPT_SHA256 = {
     False: "186c22ed8e7d0df36550b6558f23ce70eeb3b69ed1c95f66f0f9d49661ef59b2",
