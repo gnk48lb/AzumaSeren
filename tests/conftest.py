@@ -49,7 +49,7 @@ for _k, _fname in {
     "MILVUS_DB_PATH": "milvus.db",
 }.items():  # 双保险：这几个现在没有测试写，但以后新增写入也不会落到真实 storage/
     os.environ[_k] = os.path.join(_TEST_STORAGE_DIR, _fname)
-for _role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "KNOWLEDGE_LLM", "INGESTION_VLM"):
+for _role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "INGESTION_VLM"):
     os.environ[f"{_role}_PROVIDER"] = "magpie"
     os.environ.pop(f"{_role}_MODEL", None)
 

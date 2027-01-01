@@ -1388,8 +1388,6 @@ async def test_p14_init_and_shutdown_service():
         return types.SimpleNamespace(
             owner=mk("o"),
             member=mk("m"),
-            owner_experts=("FileAgent",),
-            member_experts=("KnowledgeAgent", "MediaAgent", "MapAgent"),
             job_build=None,
         )
 
@@ -1786,7 +1784,7 @@ async def test_r5_shutdown_order_and_isolation():
         await _teardown()
 
 
-async def _init_service_with_member_experts(member_experts, scheduled=None):
+async def _init_service_with_code(*, with_code: bool, scheduled=None):
     """照 P14 的做法：用假的 build_main_agents / open_checkpointer 跑真实的 init_service。"""
     global _env
     _env = _Env()
@@ -1808,17 +1806,11 @@ async def _init_service_with_member_experts(member_experts, scheduled=None):
                 model=ScriptedModel(script=[AIMessage(content=reply)]), subagents=[], checkpointer=checkpointer
             )
 
-        extra = (
-            {"scheduled": scheduled, "scheduled_experts": ("KnowledgeAgent", "MediaAgent", "MapAgent")}
-            if scheduled is not None
-            else {}
-        )
-        job_build = types.SimpleNamespace(runnable=object()) if "CodeAgent" in member_experts else None
+        extra = {"scheduled": scheduled} if scheduled is not None else {}
+        job_build = types.SimpleNamespace(runnable=object()) if with_code else None
         return types.SimpleNamespace(
             owner=mk("o"),
             member=mk("m"),
-            owner_experts=("FileAgent",),
-            member_experts=member_experts,
             job_build=job_build,
             **extra,
         )
@@ -1845,7 +1837,7 @@ async def _init_service_with_member_experts(member_experts, scheduled=None):
 async def test_r6_startup_banner_and_whoami():
     """R6 cloud 下启动横幅与 owner / member 的 /whoami 都反映云端沙箱（Modal）或未启用。"""
     with _ModalSpy():
-        banner = await _init_service_with_member_experts(("KnowledgeAgent", "MediaAgent", "MapAgent", "CodeAgent"))
+        banner = await _init_service_with_code(with_code=True)
         assert cs.chat_state._member_code_enabled is True
         assert "云端 CodeAgent（owner 与 member 共用）：已启用（Modal）" in banner, banner
         assert "云端沙箱（Modal）" in (await _say(MEMBER_A, "/whoami")).text
@@ -1855,7 +1847,7 @@ async def test_r6_startup_banner_and_whoami():
         await _teardown()
 
     with _ModalSpy(status=(False, "MODAL_DISABLED=true")) as spy:
-        banner = await _init_service_with_member_experts(("KnowledgeAgent", "MediaAgent", "MapAgent"))
+        banner = await _init_service_with_code(with_code=False)
         assert cs.chat_state._member_code_enabled is False
         assert "云端 CodeAgent（owner 与 member 共用）：未启用（MODAL_DISABLED=true）" in banner, banner
         assert len(spy.named("member_code_status")) == 1
@@ -1869,16 +1861,15 @@ async def test_r6_startup_banner_and_whoami():
 async def test_r8_scheduled_graph_wiring():
     """R8 init_service 只在 built.scheduled 非 None 时才把第三张图写进 _agents["scheduled"]（旧的假 build 没有这个属性也照常工作），
     启动横幅多一行“定时任务：已启用 / 未启用”；_agent_for 永远只按 owner / member 取图，绝不返回 scheduled 图。"""
-    members = ("KnowledgeAgent", "MediaAgent", "MapAgent")
     with _ModalSpy(status=(False, "MODAL_DISABLED=true")):
-        banner = await _init_service_with_member_experts(members)
+        banner = await _init_service_with_code(with_code=False)
         assert set(cs.chat_state._agents) == {"owner", "member"}, cs.chat_state._agents
         assert "⏰ [chat_service] 定时任务：未启用" in banner, banner
         await cs.shutdown_service()
         await _teardown()
 
         sentinel = object()
-        banner = await _init_service_with_member_experts(members, scheduled=sentinel)
+        banner = await _init_service_with_code(with_code=False, scheduled=sentinel)
         assert (
             set(cs.chat_state._agents) == {"owner", "member", "scheduled"}
             and cs.chat_state._agents["scheduled"] is sentinel

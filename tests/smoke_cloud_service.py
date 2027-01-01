@@ -736,11 +736,8 @@ def test_s3_receipts_and_notices():
 # S4 chat_service 的 cloud 行为
 # ══════════════════════════════════════════════════════════════════════════════
 
-EXPERTS_CODE = ("KnowledgeAgent", "MediaAgent", "MapAgent", "CodeAgent")
-EXPERTS_PLAIN = ("KnowledgeAgent", "MediaAgent", "MapAgent")
 
-
-async def _init_service(env, *, owner_experts, member_experts, shared: bool):
+async def _init_service(env, *, with_code: bool, shared: bool):
     """照 smoke_chat_service 的做法：用假的 build_main_agents / open_checkpointer 跑真实的 init_service，返回打印出来的文本。"""
     real_open, real_validate, real_build = (
         checkpointer.open_checkpointer,
@@ -754,12 +751,10 @@ async def _init_service(env, *, owner_experts, member_experts, shared: bool):
     async def fake_build(checkpointer):
         a = _FakeAgent("o")
         b = a if shared else _FakeAgent("m")
-        job_build = types.SimpleNamespace(runnable=object()) if "CodeAgent" in member_experts else None
+        job_build = types.SimpleNamespace(runnable=object()) if with_code else None
         return types.SimpleNamespace(
             owner=a,
             member=b,
-            owner_experts=owner_experts,
-            member_experts=member_experts,
             job_build=job_build,
         )
 
@@ -894,19 +889,15 @@ def test_s4_cloud_service():
     with _quiet(), _Env(cloud=True) as env, _Trips(env.log, strict=True), _ModalSpy(env.log):
         _run(block(env))
 
-    # init_service：cloud 下不清理宿主机 inbox，只打印一行专家清单，有部署形态行与 CodeAgent 横幅
+    # init_service：cloud 下不清理宿主机 inbox，不再打印主图专家行，有部署形态行与 CodeAgent 横幅
     async def init_cloud(env, with_code):
-        experts = EXPERTS_CODE if with_code else EXPERTS_PLAIN
-        banner = await _init_service(env, owner_experts=experts, member_experts=experts, shared=True)
+        banner = await _init_service(env, with_code=with_code, shared=True)
         try:
             assert env.calls("file.cleanup_expired_inbox") == [] and env.touched_forbidden() == [], env.log
             lines = banner.splitlines()
             assert "🌐 [chat_service] 部署形态: cloud" in lines, banner
-            expert_lines = [ln for ln in lines if ln.startswith("🧩")]
-            assert expert_lines == [
-                f"🧩 [chat_service] cloud 主图专家（owner 与 member 共用）: {', '.join(experts)}"
-            ], expert_lines
-            assert "owner 图专家" not in banner and "member 图专家" not in banner
+            assert not any(ln.startswith("🧩") for ln in lines), banner
+            assert "主图专家" not in banner and "owner 图专家" not in banner and "member 图专家" not in banner
             assert cs.chat_state._agents["owner"] is cs.chat_state._agents["member"], (
                 "cloud 下 owner 与 member 是同一张图"
             )

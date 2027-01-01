@@ -67,23 +67,20 @@ def _compiled_tool_names(agent: Any) -> set[str]:
 def test_both_graphs_have_exact_s21_tools_and_no_task(monkeypatch):
     monkeypatch.setattr(config, "AMAP_API_KEY", "dummy-key")
     monkeypatch.setattr(config, "SCHEDULER_ENABLED", False)
-    main_plain, ex1 = orchestrator._build_member_agent(MemorySaver(), job_build=None)
-    assert ex1 == ()
+    main_plain = orchestrator._build_member_agent(MemorySaver(), job_build=None)
     assert "task" not in _compiled_tool_names(main_plain)
     assert orchestrator._expected_member_tool_names(code_enabled=False, scheduler_enabled=False) == (
         EXPECTED_SCHEDULED_TOOLS | EXPECTED_SESSION_TOOLS
     )
 
     monkeypatch.setattr(config, "SCHEDULER_ENABLED", True)
-    main_sched, ex2 = orchestrator._build_member_agent(MemorySaver(), job_build=None)
-    assert ex2 == ()
+    main_sched = orchestrator._build_member_agent(MemorySaver(), job_build=None)
     assert "task" not in _compiled_tool_names(main_sched)
     assert orchestrator._expected_member_tool_names(code_enabled=True, scheduler_enabled=True) == (
         EXPECTED_SCHEDULED_TOOLS | EXPECTED_SESSION_TOOLS | EXPECTED_JOB_TOOLS | EXPECTED_SCHED_MGMT_TOOLS
     )
 
-    sched_graph, ex3 = orchestrator._build_scheduled_agent(MemorySaver())
-    assert ex3 == ()
+    sched_graph = orchestrator._build_scheduled_agent(MemorySaver())
     assert "task" not in _compiled_tool_names(sched_graph)
     assert orchestrator.SCHEDULED_TOOL_NAMES == EXPECTED_SCHEDULED_TOOLS
     assert orchestrator.INFO_TOOL_NAMES == EXPECTED_INFO_TOOLS

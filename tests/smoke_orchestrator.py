@@ -31,7 +31,7 @@ os.environ["MODAL_DISABLED"] = "true"
 os.environ["SCHEDULER_ENABLED"] = "false"
 os.environ["DEPLOY_MODE"] = "cloud"
 os.environ["PROGRESS_ENABLED"] = "false"
-for _role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "KNOWLEDGE_LLM", "INGESTION_VLM"):
+for _role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "INGESTION_VLM"):
     os.environ[f"{_role}_PROVIDER"] = "magpie"
     os.environ.pop(f"{_role}_MODEL", None)
 
@@ -238,7 +238,7 @@ def _build_member_capturing():
         main = asyncio.run(orchestrator.build_main_agents(checkpointer=MemorySaver()))
     finally:
         orchestrator.create_deep_agent, job_agent.build_job_agent_runnable = real_create, real_build
-    return main.member, main.member_experts, captured, (built[0] if built else None)
+    return main.member, captured, (built[0] if built else None)
 
 
 def _build_member_capturing_plain():
@@ -252,10 +252,10 @@ def _build_member_capturing_plain():
 
     orchestrator.create_deep_agent = spy_create
     try:
-        agent, experts = orchestrator._build_member_agent(MemorySaver())
+        agent = orchestrator._build_member_agent(MemorySaver())
     finally:
         orchestrator.create_deep_agent = real_create
-    return agent, experts, captured, None
+    return agent, captured, None
 
 
 def test_a_order():
@@ -274,7 +274,7 @@ def test_c_harness_profile():
         from deepagents.graph import _harness_profile_for_model
     except ImportError as e:
         raise AssertionError(f"deepagents 内部 API 已变化({e!r}):请人工复核 excluded_tools 是否仍然生效!")
-    for label in ("orchestrator_llm", "worker_llm", "knowledge_llm"):
+    for label in ("orchestrator_llm", "worker_llm"):
         llm = getattr(models, label)
         assert llm._get_ls_params()["ls_provider"] == "anthropic", f"{label} 应走 Anthropic 协议"
         prof = _harness_profile_for_model(llm, None)
@@ -300,7 +300,6 @@ def test_d_time_tool_and_budgets():
 
 def test_e_owner_and_member_graphs():
     assert _agents.owner is _agents.member
-    assert _agents.owner_experts == _agents.member_experts == ()
     assert _captured["system_prompt"] is CLOUD_MAIN_AGENT_PROMPT
     assert _captured["subagents"] == []
     names = {t.name for t in _captured["tools"]}
@@ -345,9 +344,8 @@ def test_i_member_graph_with_code():
 
     job_tool_names = ["spawn_job", "send_to_job", "stop_job", "list_jobs"]
     with _code_enabled():
-        agent, experts, cap, build = _build_member_capturing()
+        agent, cap, build = _build_member_capturing()
         assert hasattr(agent, "ainvoke") and build is not None
-        assert experts == (), experts
         assert cap["system_prompt"] is (
             CLOUD_MAIN_AGENT_PROMPT_CODE_FILES if config.file_delivery_active() else CLOUD_MAIN_AGENT_PROMPT_CODE
         )
@@ -384,8 +382,8 @@ def test_i_member_graph_with_code():
                 if version_patch:
                     importlib.metadata.version = version_patch
                 assert modal_sandbox.member_code_status()[0] is False, label
-                _agent, experts, cap, build = _build_member_capturing_plain()
-                assert experts == () and build is None, (label, experts)
+                _agent, cap, build = _build_member_capturing_plain()
+                assert build is None, label
                 assert [t.name for t in cap["tools"]] == _SUPERVISOR_BASE_TOOLS, label
                 assert cap["system_prompt"] is CLOUD_MAIN_AGENT_PROMPT and cap["subagents"] == [], label
         assert boom_calls == []
@@ -475,8 +473,8 @@ def test_k_member_graph_with_scheduler():
 
     job_tool_names = ["spawn_job", "send_to_job", "stop_job", "list_jobs"]
     with _scheduler_enabled():
-        agent, experts, cap, build = _build_member_capturing()
-        assert hasattr(agent, "ainvoke") and build is None and experts == ()
+        agent, cap, build = _build_member_capturing()
+        assert hasattr(agent, "ainvoke") and build is None
         assert cap["system_prompt"] is CLOUD_MAIN_AGENT_PROMPT_SCHED
         _assert_sched_prompt(cap["system_prompt"], CLOUD_MAIN_AGENT_PROMPT)
         for word in ("FileAgent", "CodeAgent", "DesktopAgent", "BrowserAgent", "workspace", "宿主机", "Docker", "沙箱"):
@@ -484,8 +482,8 @@ def test_k_member_graph_with_scheduler():
         assert [t.name for t in cap["tools"]] == _SUPERVISOR_BASE_TOOLS + _SCHEDULE_TOOL_NAMES
         assert cap["subagents"] == []
         with _code_enabled():
-            agent, experts, cap, build = _build_member_capturing()
-            assert build is not None and experts == ()
+            agent, cap, build = _build_member_capturing()
+            assert build is not None
             want = (
                 CLOUD_MAIN_AGENT_PROMPT_CODE_FILES_SCHED
                 if config.file_delivery_active()
@@ -518,8 +516,8 @@ def test_l_scheduled_graph():
 
     _captured_sched.clear()
     with _scheduler_enabled():
-        agent, experts = orchestrator._build_scheduled_agent(MemorySaver())
-    assert hasattr(agent, "ainvoke") and experts == ()
+        agent = orchestrator._build_scheduled_agent(MemorySaver())
+    assert hasattr(agent, "ainvoke")
     cap = _captured_sched["scheduled"]
     assert cap["system_prompt"] is CLOUD_SCHEDULED_MAIN_AGENT_PROMPT
     assert [t.name for t in cap["tools"]] == [*INFO_TOOL_NAMES, "get_current_time"]
@@ -555,18 +553,15 @@ def test_l_scheduled_graph():
     assert [f.name for f in dataclasses.fields(orchestrator.MainAgents)] == [
         "owner",
         "member",
-        "owner_experts",
-        "member_experts",
         "scheduled",
-        "scheduled_experts",
         "job_build",
     ]
-    legacy = orchestrator.MainAgents(1, 2, ("a",), ("b",))
-    assert legacy.scheduled is None and legacy.scheduled_experts == () and legacy.job_build is None
-    assert _agents.scheduled is None and _agents.scheduled_experts == () and _agents.job_build is None
+    legacy = orchestrator.MainAgents(1, 2)
+    assert legacy.scheduled is None and legacy.job_build is None
+    assert _agents.scheduled is None and _agents.job_build is None
     with _scheduler_enabled():
         built = asyncio.run(orchestrator.build_main_agents())
-    assert built.scheduled is not None and built.scheduled_experts == ()
+    assert built.scheduled is not None
     assert built.owner is built.member and built.scheduled is not built.member
 
 

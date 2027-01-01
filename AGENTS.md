@@ -4,7 +4,7 @@
 
 ## 1. 项目是什么
 
-GNK48-Agent 是基于 deepagents + LangGraph 的多智能体 QQ 机器人助理（现仅保留 `cloud` 运行形态，desktop / 本机路径已在 S0-3 移除）：声明式主 Agent 用 `task` 工具同步委派给知识 / 媒体 / 地图三类专家，并通过 `spawn_job` 等派活工具把云端代码（Modal）任务交给独立的后台异步 job。介绍见 README 第 1 节，架构总览见第 2 节（2.1–2.19 按功能分节）。
+GNK48-Agent 是基于 deepagents + LangGraph 的多智能体 QQ 机器人助理（现仅保留 `cloud` 运行形态，desktop / 本机路径已在 S0-3 移除）：主 Agent 直调 9 个只读信息工具（资料 / 媒体 / 地图），并通过 `spawn_job` 等派活工具把云端代码（Modal）任务交给独立的后台异步 job。介绍见 README 第 1 节，架构总览见第 2 节。
 
 ## 2. 目录地图与分层（只能向下 import）
 
@@ -13,7 +13,7 @@ GNK48-Agent 是基于 deepagents + LangGraph 的多智能体 QQ 机器人助理�
 | 层 | 目录 | 职责 |
 | --- | --- | --- |
 | L5 Services | `app/services/` | 业务流程：`startup` / `chat_service`（门面）及拆出的 `chat_types` / `chat_state` / `chat_commands` / `chat_scheduled` / `chat_round` / `chat_steering` / `session_log` / `scheduler_service` / `task_commands` / `job_service` / `job_delivery` / `job_commands` / `web_auth` / `web_chat` / `web_artifacts` / `web_hub` / `web_contract` / `image_intake` / `file_staging` |
-| L4 Agents | `app/agents/` | 编排与专家：`spec` / `prompts` / `orchestrator` / `budget` / `skills` / `job_agent` / `running_jobs` / `experts/*` |
+| L4 Agents | `app/agents/` | 编排与工作台：`prompts` / `orchestrator` / `budget` / `skills` / `job_agent` / `running_jobs` / `experts/code_agent` |
 | L3 Tools | `app/tools/` | `*_tools.py`（含 `job_tools` / `job_report_tools`）工具与适配器、`amap/` |
 | L2 Knowledge & Memory | `app/knowledge/`、`app/memory/` | 知识库检索与构建；跨会话长期记忆 |
 | L1 Runtime & Infra | `app/runtime/`、`app/infra/` | 运行时辅助（`outbox` / `hitl` / `steering` / `progress` / `image_stash` / `turn_info` / `job_context` / `cli_logger` / `trace_recorder`）；基础设施（`models` / `sandbox_types` / `modal_sandbox`（门面与池）及拆出的 `modal_support` / `modal_box` / `session_store` / `schedule_store` / `job_store` / `web_store` / `sqlite_base` / `checkpointer` / `browser_service`（仅保留网页抓取）） |
@@ -31,7 +31,7 @@ GNK48-Agent 是基于 deepagents + LangGraph 的多智能体 QQ 机器人助理�
 
 - `plugins/`：NoneBot2 接入层（`chat.py`、`web.py` 与纯 FastAPI 模块 `_web_app.py`）；`bot.py` 是 QQ + Web 生产入口（见 README 第 5 节）。
 - `web/`：网页聊天前端工程（React + Vite + TypeScript + Tailwind CSS + shadcn/ui，构建输出 `web/dist/`，见 README 2.19 与 `docs/web_api_v1.md`）。
-- `scripts/` 运维脚本（含知识库重建 `rebuild_knowledge.py`）；`deploy/` 部署与云端沙箱交付资产；`skills_member/` 云端专家技能（只读且物理分离，见 README 2.7）。
+- `scripts/` 运维脚本（含知识库重建 `rebuild_knowledge.py`）；`deploy/` 部署与云端沙箱交付资产；`skills_member/` 云端沙箱技能（只读且物理分离）。
 - `tests/` 离线测试（pytest；见下面第 3、4 节）。
 - `data/`、`storage/`、`workspace/`、`scratch/`、`logs/`：运行时数据，已被 git 忽略（`logs/` 是应用日志，见 README 2.18）。
 

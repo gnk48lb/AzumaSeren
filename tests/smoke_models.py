@@ -9,7 +9,6 @@ ROOT = Path(__file__).resolve().parents[1]
 MIGRATED_ROLES = (
     "WORKER_LLM",
     "ORCHESTRATOR_LLM",
-    "KNOWLEDGE_LLM",
     "INGESTION_VLM",
 )
 for _role in MIGRATED_ROLES:
@@ -31,7 +30,7 @@ from app.infra import models  # noqa: E402
 
 
 def test_default_magpie_roles():
-    for key in ("worker_llm", "orchestrator_llm", "knowledge_llm", "ingestion_vlm"):
+    for key in ("worker_llm", "orchestrator_llm", "ingestion_vlm"):
         llm = getattr(models, key)
         assert isinstance(llm, ChatAnthropic), (key, type(llm))
         assert llm.model == config.MAGPIE_MODEL
@@ -43,7 +42,7 @@ def test_default_magpie_roles():
         assert getattr(models, key) is llm, f"{key} 应保持惰性单例"
     assert models.worker_llm is not models.utility_llm
     assert not hasattr(models, "vlm"), "聊天 VLM（意图翻译）已随原生识图删除"
-    assert models.knowledge_llm is not models.ingestion_vlm
+    assert models.orchestrator_llm is not models.ingestion_vlm
     models.validate_required_keys()
 
 

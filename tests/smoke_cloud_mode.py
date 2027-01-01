@@ -55,7 +55,7 @@ os.environ["DEPLOY_MODE"] = "cloud"
 os.environ["PROGRESS_ENABLED"] = (
     "false"  # 本文件的基线是“没有进度汇报”；开启后的装配由 test_c10 里 monkeypatch 单独断言
 )
-for _role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "KNOWLEDGE_LLM", "INGESTION_VLM"):
+for _role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "INGESTION_VLM"):
     os.environ[f"{_role}_PROVIDER"] = "magpie"
     os.environ.pop(f"{_role}_MODEL", None)
 
@@ -594,8 +594,7 @@ def test_c6_cloud_build():
         built, graphs, builds, calls = _run_cloud_build()
     assert calls == [], f"cloud 构建碰到了禁区入口: {calls}"
     assert hasattr(built.owner, "ainvoke") and built.owner is built.member, "owner 与 member 必须是同一个对象"
-    assert built.owner_experts == built.member_experts == (), built.member_experts
-    assert built.scheduled is None and built.scheduled_experts == () and builds == []
+    assert built.scheduled is None and builds == []
     assert len(graphs) == 1, f"开关关闭时只编译一张图，实际 {len(graphs)}"
     g = graphs[0]
     assert (
@@ -618,7 +617,6 @@ def test_c6_cloud_build():
     with contextlib.redirect_stdout(quiet), _code_enabled(), _patched(config, CLOUD_FILE_DELIVERY_ENABLED=True):
         built, graphs, builds, calls = _run_cloud_build()
         assert calls == [] and built.owner is built.member
-        assert built.member_experts == (), built.member_experts
         assert built.job_build is not None and len(builds) == 1 and len(graphs) == 1
         g = graphs[0]
         assert g["system_prompt"] is prompts.CLOUD_MAIN_AGENT_PROMPT_CODE_FILES
@@ -644,7 +642,7 @@ def test_c6_cloud_build():
     assert isinstance(mws[0], budget.DirectToolLimitMiddleware) and mws[0].total_limit == 12
     assert isinstance(mws[1], budget.OldToolResultTruncationMiddleware)
     assert built.owner is built.member and built.scheduled is not None and built.scheduled is not built.member
-    assert built.scheduled_experts == () and hasattr(built.scheduled, "ainvoke")
+    assert hasattr(built.scheduled, "ainvoke")
 
     # ④ 两者同时：member 图带派活工具与调度说明；scheduled 图仍然只有 9 个信息工具 + get_current_time
     with (
@@ -661,7 +659,6 @@ def test_c6_cloud_build():
         assert member_g["subagents"] == []
         assert set(_tool_names(sched_g["tools"])) == set(orchestrator.SCHEDULED_TOOL_NAMES)
         assert sched_g["system_prompt"] is prompts.CLOUD_SCHEDULED_MAIN_AGENT_PROMPT
-        assert built.scheduled_experts == () and built.member_experts == ()
         assert built.job_build is builds[0]
 
 
@@ -768,8 +765,8 @@ def _build_desktop_member_graph():
         return real(*args, **kwargs)
 
     with _patched(orchestrator, create_deep_agent=spy):
-        agent, experts = orchestrator._build_member_agent(MemorySaver())
-    return agent, experts, captured
+        agent = orchestrator._build_member_agent(MemorySaver())
+    return agent, captured
 
 
 # ══════════════════════════════════════════════════════════════════════════════

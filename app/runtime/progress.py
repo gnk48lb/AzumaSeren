@@ -11,7 +11,7 @@
 - contextvars：sink 由接入层（QQ 插件 / CLI）绑定，channel 由 chat_service.wake 创建（同 steering / outbox 的范式）。
   process_message 的签名被测试钉死，所以不能用参数传 sink。
 
-“执行门控”：channel 只在主管**正在等工具返回**时才会真的发。主管在想下一步或写最终回答期间（模型调用期间）到期的进度先扣着，
+“执行门控”：channel 只在主管**正在等信息工具返回**时才会真的发。主管在想下一步或写最终回答期间（模型调用期间）到期的进度先扣着，
 等这次模型调用返回——返回的是最终回答就撤销（否则用户会在答案前 1 秒收到一句过时的“我先查一下资料”），
 返回的是新的信息工具调用就用新文案发出去（连续几个短查询也能让用户听到一声）。
 """
@@ -60,7 +60,7 @@ _MIN_CHARS = 4
 _SENTENCE_END = "。！？；!?;"
 _MD_PREFIX = re.compile(r"^(?:#{1,6}\s+|[-*+]\s+|\d+[.、)）]\s*|>\s*)+")
 _MD_INLINE = re.compile(r"\*\*|__|`")
-# 拒绝而不修补：像文件名 / 域名、沙箱路径、内部专家名 / 工具名
+# 拒绝而不修补：像文件名 / 域名、沙箱路径、历史内部 Agent 名 / 工具名
 _FILELIKE = re.compile(r"\w\.[A-Za-z]{2,5}\b")
 _PATHLIKE = re.compile(r"(?:^|[\s(（])/(?:work|skills|_artifacts|tmp|home|mnt)\b")
 _TOOL_NAMES = (
@@ -95,7 +95,7 @@ _INTERNAL = re.compile(
 def sanitize(text: str, max_chars: int) -> str | None:
     """把模型写的进度句整成可发的一行；不合格返回 None（调用方改用模板或不发）。纯函数。
 
-    只做无损整形（取首行、去 Markdown 标记、压空白、截断）；含泄露内容（代码围栏、URL、像文件名的词、沙箱路径、内部专家名）
+    只做无损整形（取首行、去 Markdown 标记、压空白、截断）；含泄露内容（代码围栏、URL、像文件名的词、沙箱路径、内部名称或工具名）
     一律判不合格而不是“修补”——修补会留下半截话。
     """
     if not text or "```" in text:
@@ -164,14 +164,14 @@ class ProgressChannel:
         self._closed = False
         self._broken = False
         self._lock = asyncio.Lock()
-        self._delegating = asyncio.Event()  # 置位 = 主管正在等 task 返回，此时才允许真的发
+        self._waiting_tools = asyncio.Event()  # 置位 = 主管正在等信息工具返回，此时才允许真的发
 
     # ── 排期 ──────────────────────────────────────────────
 
     def offer(self, text: str, *, source: str = "model") -> bool:
         """同步、不抛异常。返回这一条是否排上了待发槽。
 
-        每一条都要先熬过 delay（从“这次委派开始”算起）才发：后续阶段的短收尾同样不值得再打扰用户。
+        每一条都要先熬过 delay（从“这次信息工具调用开始”算起）才发：后续阶段的短收尾同样不值得再打扰用户。
         待发槽里已经有内容时只换文本、不改到期时间（覆盖不续期），否则一直有新文案就永远发不出去。
         """
         if self._closed or self._broken or not text or self.sent >= self.max_per_turn:
@@ -190,12 +190,12 @@ class ProgressChannel:
         task.add_done_callback(self._tasks.discard)
         return True
 
-    def set_delegating(self, flag: bool) -> None:
-        """主管开始（继续）调模型 → False；刚发出 task 调用 → True。"""
+    def set_waiting_tools(self, flag: bool) -> None:
+        """主管开始（继续）调模型 → False；刚发出信息工具调用 → True。"""
         if flag:
-            self._delegating.set()
+            self._waiting_tools.set()
         else:
-            self._delegating.clear()
+            self._waiting_tools.clear()
 
     def cancel_pending(self) -> None:
         """撤销还没开始推送的待发进度（不关闭 channel，之后仍可再 offer）。在途的那一条不动。"""
@@ -209,7 +209,7 @@ class ProgressChannel:
         wait = self._due - self.clock()
         if wait > 0:
             await self.sleep(wait)
-        await self._delegating.wait()  # 门控：主管在写下一步 / 最终回答时不发，等下一次委派开始（或被撤销）
+        await self._waiting_tools.wait()  # 门控：主管在写下一步 / 最终回答时不发，等下一次信息工具调用开始（或被撤销）
         async with self._lock:
             pending, self._pending = self._pending, None
             if pending is None or self._closed or self._broken:
@@ -342,9 +342,9 @@ def _observe(channel: ProgressChannel, response: Any) -> None:
         text, source = fallback_text(info_calls), "fallback"
     if text:
         channel.offer(text, source=source)
-    else:  # 没有新文案：待发槽里的旧文案描述的是上一次委派，不能拿来冒充这一次
+    else:  # 没有新文案：待发槽里的旧文案描述的是上一次信息工具调用，不能拿来冒充这一次
         channel.cancel_pending()
-    channel.set_delegating(True)
+    channel.set_waiting_tools(True)
 
 
 class ProgressMiddleware(AgentMiddleware):
@@ -355,7 +355,7 @@ class ProgressMiddleware(AgentMiddleware):
         channel = current()
         if channel is None:
             return await handler(request)
-        channel.set_delegating(False)  # 主管开始（继续）思考 / 写回答：此时不发进度
+        channel.set_waiting_tools(False)  # 主管开始（继续）思考 / 写回答：此时不发进度
         response = await handler(request)
         try:
             _observe(channel, response)

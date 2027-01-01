@@ -118,15 +118,12 @@ def _role_model(env_name: str, provider: str, gemini_default: str) -> str:
 # WORKER_LLM_MODEL = "gemini-3.5-flash-lite"
 # ORCHESTRATOR_LLM_MODEL = "gemini-3.5-flash-lite"
 
-# 重任务：主管与各工具型专家（Anthropic / Magpie，可逐角色回退 Gemini）
+# 重任务：主管与后台异步任务（Anthropic / Magpie，可逐角色回退 Gemini）
 WORKER_LLM_PROVIDER = _llm_provider("WORKER_LLM_PROVIDER")
 WORKER_LLM_MODEL = _role_model("WORKER_LLM_MODEL", WORKER_LLM_PROVIDER, "gemini-3.5-flash-lite")
 
 ORCHESTRATOR_LLM_PROVIDER = _llm_provider("ORCHESTRATOR_LLM_PROVIDER")
 ORCHESTRATOR_LLM_MODEL = _role_model("ORCHESTRATOR_LLM_MODEL", ORCHESTRATOR_LLM_PROVIDER, "gemini-3.5-flash-lite")
-
-KNOWLEDGE_LLM_PROVIDER = _llm_provider("KNOWLEDGE_LLM_PROVIDER")
-KNOWLEDGE_LLM_MODEL = _role_model("KNOWLEDGE_LLM_MODEL", KNOWLEDGE_LLM_PROVIDER, "gemini-3.5-flash-lite")
 
 INGESTION_VLM_PROVIDER = _llm_provider("INGESTION_VLM_PROVIDER")
 INGESTION_VLM_MODEL = _role_model("INGESTION_VLM_MODEL", INGESTION_VLM_PROVIDER, "gemini-3.5-flash-lite")
@@ -316,8 +313,8 @@ STEERING_MAX_FOLLOWUPS = min(max(0, _env_int("STEERING_MAX_FOLLOWUPS", 3)), 10)
 # 同一用户同时在等的补充条数上限，超过回原忙提示
 STEERING_MAX_QUEUED = min(max(1, _env_int("STEERING_MAX_QUEUED", 5)), 50)
 
-# 阶段性进度汇报（见 app/runtime/progress.py 与 README 2.17）：仅 cloud 形态生效，开关在调用时现读，不要缓存。
-# 主管委派较慢的任务时，经 QQ 主动消息先发一句简短进度；快任务静默。写错的数字回落默认值或夹紧。
+# 阶段性进度汇报（见 app/runtime/progress.py）：仅 cloud 形态生效，开关在调用时现读，不要缓存。
+# 主管调用较慢的信息工具时，经 QQ 主动消息先发一句简短进度；快任务静默。写错的数字回落默认值或夹紧。
 PROGRESS_ENABLED = (os.getenv("PROGRESS_ENABLED") or "true").strip().lower() in (
     "1",
     "true",
@@ -330,7 +327,7 @@ PROGRESS_FALLBACK_ENABLED = (os.getenv("PROGRESS_FALLBACK_ENABLED") or "true").s
 )  # 模型没写 / 写得不合格时用模板兜底
 PROGRESS_DELAY_SECONDS = min(
     max(0, _env_int("PROGRESS_DELAY_SECONDS", 8)), 60
-)  # 每一条都要先熬过这么久才发；到期前委派已结束就撤销（快任务 0 噪音）
+)  # 每一条都要先熬过这么久才发；到期前信息工具调用已结束就撤销（快任务 0 噪音）
 PROGRESS_MIN_INTERVAL_SECONDS = min(max(5, _env_int("PROGRESS_MIN_INTERVAL_SECONDS", 20)), 300)  # 相邻两条的最小间隔
 PROGRESS_MAX_PER_TURN = min(max(0, _env_int("PROGRESS_MAX_PER_TURN", 2)), 3)  # 单轮最多条数；0 = 等于关
 PROGRESS_MAX_CHARS = min(max(20, _env_int("PROGRESS_MAX_CHARS", 60)), 120)  # 单条最大字数
@@ -394,7 +391,7 @@ SESSION_TOOL_OUTPUT_MAX_CHARS = 6000  # 回溯工具返回给模型的总字符�
 SESSION_TOOL_EVENT_MAX_CHARS = 1500  # 回溯工具里单条事件的字符上限
 # /export 导出的 Markdown 文件大小上限（字节）。默认 2 MiB：QQ 真机只实测过 2 MB 的直传，更大的没验证过；写错的值回落默认，越界夹紧到 [64 KiB, 10 MiB]
 SESSION_EXPORT_MAX_BYTES = min(max(64 * 1024, _env_int("SESSION_EXPORT_MAX_BYTES", 2 * 1024 * 1024)), 10 * 1024 * 1024)
-# 每轮正常结束后清理子专家嵌套命名空间的 checkpoint（截图 base64 会让它们迅速膨胀；根命名空间永不清理）
+# 每轮正常结束后清理嵌套命名空间的 checkpoint（防止历史嵌套命名空间膨胀；根命名空间永不清理）
 CHECKPOINT_PRUNE_NESTED = os.getenv("CHECKPOINT_PRUNE_NESTED", "true").lower() in ("1", "true", "yes")
 
 # CodeAgent（后台 job 工作台）默认工具调用预算（Knowledge / Media / Map 已改为主管直调，不再登记子专家预算）。

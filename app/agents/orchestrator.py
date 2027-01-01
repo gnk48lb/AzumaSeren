@@ -100,10 +100,7 @@ class MainAgents:
 
     owner: Any
     member: Any
-    owner_experts: tuple
-    member_experts: tuple
     scheduled: Any = None
-    scheduled_experts: tuple = ()
     job_build: Any = None
 
 
@@ -220,7 +217,7 @@ def _build_scheduled_agent(checkpointer: BaseCheckpointSaver):
         checkpointer=checkpointer,
     )
     _assert_no_task_tool(agent, "scheduled 图")
-    return agent, ()
+    return agent
 
 
 def _build_member_agent(checkpointer: BaseCheckpointSaver, *, job_build: Any = None):
@@ -262,7 +259,7 @@ def _build_member_agent(checkpointer: BaseCheckpointSaver, *, job_build: Any = N
         checkpointer=checkpointer,
     )
     _assert_no_task_tool(agent, "member 图")
-    return agent, ()
+    return agent
 
 
 async def build_main_agents(
@@ -286,17 +283,12 @@ async def build_main_agents(
             logger.exception(f"[ERROR] 后台 job agent 装配失败，按无代码能力处理: {e}")
             job_build = None
 
-    member, member_experts = _build_member_agent(checkpointer, job_build=job_build)
-    owner, owner_experts = member, member_experts
-    scheduled, scheduled_experts = None, ()
-    if config.SCHEDULER_ENABLED:
-        scheduled, scheduled_experts = _build_scheduled_agent(checkpointer)
+    member = _build_member_agent(checkpointer, job_build=job_build)
+    owner = member
+    scheduled = _build_scheduled_agent(checkpointer) if config.SCHEDULER_ENABLED else None
     return MainAgents(
         owner=owner,
         member=member,
-        owner_experts=owner_experts,
-        member_experts=member_experts,
         scheduled=scheduled,
-        scheduled_experts=scheduled_experts,
         job_build=job_build,
     )

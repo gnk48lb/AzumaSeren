@@ -603,8 +603,6 @@ async def test_init_shutdown_restart_wiring_and_progress_sse(env, monkeypatch):
         return types.SimpleNamespace(
             owner=a,
             member=a,
-            owner_experts=("KnowledgeAgent", "MediaAgent", "MapAgent"),
-            member_experts=("KnowledgeAgent", "MediaAgent", "MapAgent"),
             job_build=types.SimpleNamespace(runnable=fake_runnable),
         )
 
@@ -613,8 +611,6 @@ async def test_init_shutdown_restart_wiring_and_progress_sse(env, monkeypatch):
         return types.SimpleNamespace(
             owner=a,
             member=a,
-            owner_experts=("KnowledgeAgent", "MediaAgent", "MapAgent"),
-            member_experts=("KnowledgeAgent", "MediaAgent", "MapAgent"),
             job_build=None,
         )
 

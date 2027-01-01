@@ -159,7 +159,7 @@ def test_fallback_text():
 async def test_fast_task_is_silent():
     c, sent = FakeClock(), []
     ch = make_channel(c, sent)
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     assert ch.offer("我先查一下资料，稍等。")
     await c.advance(5)  # 还没到期
     await ch.aclose()  # 委派 5 秒就结束
@@ -170,7 +170,7 @@ async def test_fast_task_is_silent():
 async def test_slow_task_sends_one_at_due_time():
     c, sent = FakeClock(), []
     ch = make_channel(c, sent)
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("我先查一下资料，稍等。")
     await c.advance(8)
     assert sent == [(8.0, "我先查一下资料，稍等。")]
@@ -180,7 +180,7 @@ async def test_slow_task_sends_one_at_due_time():
 async def test_override_replaces_text_without_extending_due():
     c, sent = FakeClock(), []
     ch = make_channel(c, sent)
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("A说明")
     await c.advance(5)
     assert ch.offer("B说明")  # 覆盖待发槽
@@ -192,7 +192,7 @@ async def test_override_replaces_text_without_extending_due():
 async def test_cap_interval_and_dedupe():
     c, sent = FakeClock(), []
     ch = make_channel(c, sent, max_per_turn=2)
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("A说明")
     await c.advance(8)
     assert not ch.offer("A说明")  # 与上一条已发相同
@@ -216,14 +216,14 @@ async def test_gate_holds_until_delegation_starts():
     """门控：到期时主管在调模型（门关着）就扣着；这次模型调用返回新的委派 → 放行并发出最新文案。"""
     c, sent = FakeClock(), []
     ch = make_channel(c, sent)
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("A说明")
     await c.advance(2)
-    ch.set_delegating(False)  # 委派结束，主管开始想下一步
+    ch.set_waiting_tools(False)  # 委派结束，主管开始想下一步
     await c.advance(8)  # t=10，已过期，但门关着
     assert sent == []
     ch.offer("B说明")  # 下一步又是委派：换文案
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     await c.advance(0)
     assert sent == [(10.0, "B说明")], sent
     await ch.aclose()
@@ -233,10 +233,10 @@ async def test_stale_progress_is_cancelled_when_final_answer_follows():
     """工具 5 秒返回、最终回答写了 4 秒、延迟 8 秒：用户不会在答案前 1 秒收到一句过时的“我先查一下”。"""
     c, sent = FakeClock(), []
     ch = make_channel(c, sent)
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("我先查一下资料，稍等。")
     await c.advance(5)
-    ch.set_delegating(False)  # 工具返回，主管开始写最终回答
+    ch.set_waiting_tools(False)  # 工具返回，主管开始写最终回答
     await c.advance(4)  # t=9，早过了到期时间
     assert sent == []
     ch.cancel_pending()  # 中间件在最终回答返回时撤销
@@ -248,7 +248,7 @@ async def test_stale_progress_is_cancelled_when_final_answer_follows():
 async def test_cancel_pending_allows_new_offers_later():
     c, sent = FakeClock(), []
     ch = make_channel(c, sent)
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("A说明")
     ch.cancel_pending()
     await c.advance(20)
@@ -273,7 +273,7 @@ async def test_sink_exception_is_swallowed_and_breaks_the_turn(capsys):
     ch = progress.ProgressChannel(
         bad, delay=8, min_interval=20, max_per_turn=2, max_chars=60, session_id="abcdef123456", clock=c, sleep=c.sleep
     )
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("A说明")
     await c.advance(8)
     assert calls == ["A说明"]
@@ -296,7 +296,7 @@ async def test_close_cancel_true_does_not_wait_for_inflight():
         sent.append(text)
 
     ch = progress.ProgressChannel(slow, delay=8, min_interval=20, max_per_turn=2, max_chars=60, clock=c, sleep=c.sleep)
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("A说明")
     await c.advance(8)
     await started.wait()
@@ -319,7 +319,7 @@ async def test_close_drains_inflight_so_progress_lands_before_final_reply():
     ch = progress.ProgressChannel(
         slowish, delay=8, min_interval=20, max_per_turn=2, max_chars=60, clock=c, sleep=c.sleep
     )
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("A说明")
     await c.advance(8)
     await started.wait()
@@ -339,7 +339,7 @@ async def test_drain_timeout_cancels_hanging_push():
     ch = progress.ProgressChannel(
         hang, delay=8, min_interval=20, max_per_turn=2, max_chars=60, drain_timeout=0.2, clock=c, sleep=c.sleep
     )
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("A说明")
     await c.advance(8)
     await started.wait()
@@ -363,7 +363,7 @@ async def test_closer_cancelled_during_drain_does_not_orphan_inflight():
     ch = progress.ProgressChannel(
         slow, delay=8, min_interval=20, max_per_turn=2, max_chars=60, drain_timeout=3.0, clock=c, sleep=c.sleep
     )
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("A说明")
     await c.advance(8)
     await started.wait()
@@ -389,7 +389,7 @@ async def test_offer_while_inflight_is_tracked_and_cancelled_on_close():
     ch = progress.ProgressChannel(
         slowish, delay=8, min_interval=20, max_per_turn=3, max_chars=60, clock=c, sleep=c.sleep
     )
-    ch.set_delegating(True)
+    ch.set_waiting_tools(True)
     ch.offer("A说明")
     await c.advance(8)
     await started.wait()
@@ -407,7 +407,7 @@ async def test_close_inside_cancelled_task_is_safe():
 
     async def turn():
         try:
-            ch.set_delegating(True)
+            ch.set_waiting_tools(True)
             ch.offer("A说明")
             await asyncio.sleep(10)
         finally:
@@ -534,7 +534,7 @@ async def test_middleware_model_text_is_used(bound_channel):
     ch, sent, clock = bound_channel
     await _drive(progress.build_progress_middleware(), _task_ai("**我先查一下资料**，稍等。"), ch)
     assert ch._pending == ("我先查一下资料，稍等。", "model")  # thinking 块被忽略，Markdown 被去掉
-    assert ch._delegating.is_set()
+    assert ch._waiting_tools.is_set()
     await ch.aclose()
 
 
@@ -549,7 +549,7 @@ async def test_middleware_falls_back_to_template(bound_channel, monkeypatch):
     ch.cancel_pending()
     monkeypatch.setattr(config, "PROGRESS_FALLBACK_ENABLED", False)
     await _drive(mw, _task_ai("", ("rag",)), ch)
-    assert ch._pending is None and ch._delegating.is_set()  # 关了兜底：不发，但状态照常
+    assert ch._pending is None and ch._waiting_tools.is_set()  # 关了兜底：不发，但状态照常
     await ch.aclose()
 
 
@@ -560,7 +560,7 @@ async def test_middleware_ignores_non_task_tools(bound_channel):
         tool_calls=[{"name": "get_current_time", "args": {}, "id": "t1", "type": "tool_call"}],
     )
     await _drive(progress.build_progress_middleware(), ai, ch)
-    assert ch._pending is None and not ch._delegating.is_set()
+    assert ch._pending is None and not ch._waiting_tools.is_set()
     await ch.aclose()
 
 
@@ -568,11 +568,11 @@ async def test_middleware_closes_gate_before_each_model_call_and_cancels_on_fina
     ch, sent, clock = bound_channel
     mw = progress.build_progress_middleware()
     await _drive(mw, _task_ai("我先查一下资料，稍等。"), ch)
-    assert ch._pending is not None and ch._delegating.is_set()
+    assert ch._pending is not None and ch._waiting_tools.is_set()
     seen_gate = []
 
     async def handler(request):  # 模型调用期间：门必须是关的
-        seen_gate.append(ch._delegating.is_set())
+        seen_gate.append(ch._waiting_tools.is_set())
         return _Resp(AIMessage(content="这是最终回答。"))
 
     await mw.awrap_model_call(object(), handler)

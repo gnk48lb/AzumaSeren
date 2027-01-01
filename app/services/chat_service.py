@@ -1,12 +1,12 @@
 """多用户多模态会话状态机与消息调度服务 (所在层: L5)
 
 会话状态不在进程内存里：会话 / 事件日志 / 挂起态在 SessionStore（sessions.db），
-模型上下文与 HITL 中断在 checkpoint（checkpoints.db），thread_id == session_id。
+模型上下文在 checkpoint（checkpoints.db），thread_id == session_id。
 process_message 只负责“写入入站事件 + wake(session_id)”，wake 不带载荷，载荷全部从事件日志里读。
 
 多用户：
-- 身份由调用方（QQ 插件 / CLI）解析成 Identity 后传入 process_message；owner 与 member 各用一张编译好的主图
-  （member 图在编译期就没有任何通往宿主机的专家），能力门控不靠运行时判断。
+- 身份由调用方（QQ 插件 / 网页端）解析成 Identity 后传入 process_message；cloud 形态下 owner 与 member 共用同一张主图
+  （直调 9 个只读信息工具，没有宿主机工具；代码与文件处理交给后台异步 job）。
 - 每个用户一把锁：同一用户串行，不同用户互不阻塞；member 另有全局并发上限（信号量），owner 不占用。
 - 所有会话读写都带 user_id；wake 按会话归属设置 RequestContext，工具层的 require_owner() 靠它做纵深防御。
 - /stop 在用户锁之外运行，中止发送者自己的当前主管回合及本用户全部进行中的后台任务；/stop n（或 /stop #n）只停指定后台任务、不动当前回合。
@@ -362,7 +362,6 @@ async def init_service() -> None:
         session_store.close_store()
         raise
     logger.info("🌐 [chat_service] 部署形态: cloud")
-    logger.info(f"🧩 [chat_service] cloud 主图专家（owner 与 member 共用）: {', '.join(built.member_experts)}")
     logger.info(
         f"⏰ [chat_service] 定时任务：{'已启用' if chat_state._agents.get('scheduled') is not None else '未启用'}"
     )

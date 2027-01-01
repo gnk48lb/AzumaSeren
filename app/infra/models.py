@@ -179,7 +179,6 @@ def _require_gemini_key():
 _MIGRATED_ROLE_CONFIG = {
     "WORKER_LLM": (config.WORKER_LLM_PROVIDER, config.WORKER_LLM_MODEL),
     "ORCHESTRATOR_LLM": (config.ORCHESTRATOR_LLM_PROVIDER, config.ORCHESTRATOR_LLM_MODEL),
-    "KNOWLEDGE_LLM": (config.KNOWLEDGE_LLM_PROVIDER, config.KNOWLEDGE_LLM_MODEL),
     "INGESTION_VLM": (config.INGESTION_VLM_PROVIDER, config.INGESTION_VLM_MODEL),
 }
 
@@ -303,10 +302,6 @@ def _make_orchestrator_llm():
     return _make_role_chat("ORCHESTRATOR_LLM")
 
 
-def _make_knowledge_llm():
-    return _make_role_chat("KNOWLEDGE_LLM")
-
-
 def _make_ingestion_vlm():
     return _make_role_chat("INGESTION_VLM")
 
@@ -329,7 +324,6 @@ _FACTORIES = {
     "reranker": _make_reranker,
     "worker_llm": _make_worker_llm,
     "orchestrator_llm": _make_orchestrator_llm,
-    "knowledge_llm": _make_knowledge_llm,
     "ingestion_vlm": _make_ingestion_vlm,
     "utility_llm": _make_utility_llm,
     "extractor_llm": _make_extractor_llm,

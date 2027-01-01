@@ -356,7 +356,7 @@ for k in keys:
     os.environ[k] = ""
 
 # 固定走 Magpie 默认路径，验证没有 Gemini key 也能离线构造 Anthropic 客户端。
-for role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "KNOWLEDGE_LLM", "INGESTION_VLM"):
+for role in ("WORKER_LLM", "ORCHESTRATOR_LLM", "INGESTION_VLM"):
     os.environ[role + "_PROVIDER"] = "magpie"
     os.environ.pop(role + "_MODEL", None)
 os.environ["MAGPIE_BASE_URL"] = "http://127.0.0.1:3425"
