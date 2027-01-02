@@ -407,7 +407,7 @@ sudo rm /etc/systemd/system/gnk48-bot.service && sudo systemctl daemon-reload
    cd /home/ubuntu/gnk48-agent && uv run python scripts/verify_cloud_data.py --no-compare
    # 预期：没有 FAIL；Milvus 的 knowledge 不是 0，知识库元数据路径一项的路径数大于 0
    ```
-6. 启动并看日志。启动信息与每一轮的执行脉络写在应用自己的日志文件 `logs/bot.log` 里；journald 里只有 `wait_for_db.sh`、NoneBot / uvicorn 自己的输出和我们的 WARNING 及以上（见根目录 README 2.18）：
+6. 启动并看日志。启动信息与每一轮的执行脉络写在应用自己的日志文件 `logs/bot.log` 里；journald 里只有 `wait_for_db.sh`、NoneBot / uvicorn 自己的输出和我们的 WARNING 及以上（见根目录 README 2.6）：
    ```bash
    sudo systemctl start gnk48-bot
    journalctl -u gnk48-bot -f
@@ -479,7 +479,7 @@ uv run python scripts/log_view.py --level WARNING --since 2h  # 最近两小时�
 du -sh logs                                                   # 日志占用
 ```
 
-排障需要更细的记录（`[Tool Call]`、查询改写原文、代码 stdout 预览、模型的思考文本）时，在 `.env` 里临时加 `APP_LOG_LEVEL=DEBUG` 或 `APP_LOG_THINKING=1`，`sudo systemctl restart gnk48-bot`；用完删掉再重启（DEBUG 量很大）。其余 `APP_LOG_*` 见根目录 README 2.18 与 `.env.example`。
+排障需要更细的记录（`[Tool Call]`、查询改写原文、代码 stdout 预览、模型的思考文本）时，在 `.env` 里临时加 `APP_LOG_LEVEL=DEBUG` 或 `APP_LOG_THINKING=1`，`sudo systemctl restart gnk48-bot`；用完删掉再重启（DEBUG 量很大）。其余 `APP_LOG_*` 见根目录 README 2.6 与 `.env.example`。
 
 **更新：** `deploy/cloud/update.sh [--ref REF] [--yes]`。若是**从重构前版本一次性升级**，先按下面的“从重构前版本升级（一次性）”小节逐项核对，再运行更新脚本。流程：检查工作区干净、有 `.env` → 拉取并对比 → 打印新增的提交与改动文件并询问 → 记录当前提交到 `/home/ubuntu/gnk48-data/last_good_commit` → 停服务 → 冷备份 → 合并（分支）或 `checkout --detach`（tag / 提交号）→ `uv sync --locked` → 若存在 `web/package-lock.json`，使用 Docker `node:24-alpine` 镜像执行 `npm ci --ignore-scripts && npm run build` 构建前端 `web/dist/`（不在宿主机装 Node；`ubuntu` 需有 `docker` 权限，构建失败或缺少 `web/dist/index.html` 会使更新整体失败退出）→ 启动 → 最多等 30 秒确认 active 并打印最近 20 行日志。启动失败不会自动回退，按提示运行 `rollback.sh`。工作区有未提交改动时它会拒绝，不会去动你的改动；仓库里的 `gnk48-bot.service` 与 `/etc` 里的不一致时只打印提醒和重装命令，不改 `/etc`。服务原本没在运行、也没设置开机自启时，更新代码后不会把它启动起来（避免切换日之前误把 bot 拉起来）。
 
@@ -487,13 +487,14 @@ du -sh logs                                                   # 日志占用
 
 ### 从重构前版本升级（一次性）
 
-按顺序执行下面每一步，确认预期结果后再继续：
+VPS 上的手册还是旧版，请在自己电脑或 GitHub 上照本节做。按顺序执行，确认预期结果后再进行下一步。
 
 1. **升级前检查**（挑没人在用的时段，停服务会打断进行中的回合）：
 
    ```bash
    cd /home/ubuntu/gnk48-agent
-   git log -1 --oneline      # 记下当前提交号，回退核对用
+   git remote -v             # 记下 origin 指向哪个仓库，第 5 步按它二选一
+   git log -1 --oneline      # 记下当前提交号，回退要用
    git status --short        # 预期：无输出（工作区干净）
    ```
 
@@ -504,65 +505,86 @@ du -sh logs                                                   # 日志占用
    ```
 
    逐项确认：
-   - `DEPLOY_MODE`：不写，或写 `cloud`。
+   - `DEPLOY_MODE`：写着的话应是 `cloud`。
    - `MODAL_IMAGE_NAME`：不写，或写 `gnk48-python-ds:v3`。
    - `MODAL_MAX_SANDBOXES_PER_USER` / `MODAL_MAX_SANDBOXES_TOTAL`：若沿用了旧示例值 `2` / `8`，**删掉或改成 `4` / `10`**（否则每个用户实际只能同时跑 1 个后台任务）。
    - `ORCHESTRATOR_LLM_*`（主管）和 `WORKER_LLM_*`（后台任务）：与测试机 `.env` 对照一致。
-   - `JOB_*`：用默认值即可（无需写入）。
-   - 预期：上面各项与测试机一致；改完 `.env` 确认权限仍为 `600`。
+   - `JOB_*`：用默认值即可（不用写）。
 
 3. **确认知识库原文件齐全**：
 
    ```bash
    ls /home/ubuntu/gnk48-agent/data/source | head
-   # 预期：能看到知识库原文文件列表（若缺失，问答仍会返回向量片段，但日志会打印 WARNING）
+   # 预期：能看到知识库原文件（缺失时问答只返回片段，日志记 WARNING）
    ```
 
 4. **确认沙箱镜像 `gnk48-python-ds:v3`**：
-   - 若生产与测试机共用同一个 Modal 账户，`:v3` 已经存在，直接跳过本步。
-   - 若不是同一个账户，先拉取或切到新代码后，用**生产**的 Modal 令牌发布并验收一次（发布脚本要在新代码上跑，会产生少量费用）：
+   - 生产与测试机共用同一个 Modal 账户：`:v3` 已经存在，跳过本步。
+   - 不是同一个账户：在**测试机**（已经是新代码）上把 `.env` 里的 `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` 临时换成生产的，跑下面两条，做完换回。
 
      ```bash
-     cd /home/ubuntu/gnk48-agent
      uv run python scripts/build_modal_image.py --name gnk48-python-ds:v3
      uv run python scripts/build_modal_image.py --name gnk48-python-ds:v3 --check-only
      # 预期：逐项验收全部通过（无 ❌），退出码 0
      ```
 
-5. **执行更新**：
+   不要为了发布镜像先在 VPS 上拉新代码：那样 `update.sh` 会认为“已是最新”直接退出，不备份、不构建、不重启。
+
+5. **执行更新**，按第 1 步看到的 origin 选一种。两种都会先列出将要更新的内容让你确认，然后停服务、备份 `storage/`、更新代码、`uv sync --locked`、用 Docker 构建 `web/dist/`、启动服务。
+
+   origin 是 `AzumaSeren`：
 
    ```bash
    cd /home/ubuntu/gnk48-agent
    deploy/cloud/update.sh
-   # 预期：自动完成停服务、备份 storage/、更新代码、uv sync --locked、用 Docker 构建 web/dist/、启动服务并打印 ✅ gnk48-bot 已是 active。
    ```
 
-6. **升级后验收**：
+   origin 还是旧仓库 `DeepAgentsRefactor`（两个仓库的提交历史不相连，直接跑 `update.sh` 升不上去；预览的提交列表会很长，属正常）：
+
+   ```bash
+   cd /home/ubuntu/gnk48-agent
+   git remote set-url origin https://github.com/gnk48lb/AzumaSeren.git   # 公开仓库，不需要部署密钥
+   git fetch origin
+   git branch old-main                                                   # 留住旧代码
+   deploy/cloud/update.sh --ref "$(git rev-parse origin/main)"
+   ```
+
+   看到 `✅ gnk48-bot 已是 active` 之后，把本地 `main` 接到新仓库（代码不变），以后照常用 `update.sh`：
+
+   ```bash
+   git branch -f main origin/main && git checkout main && git branch -u origin/main
+   git status -sb | head -n 1      # 预期：## main...origin/main
+   ```
+
+6. **升级后验收**，在 QQ（及网页端）逐项验证：
+   - 发 `/whoami`：显示“云端沙箱（Modal）”。
+   - 问一道知识库题、一条路线：直接回答并带具体数字和内容。
+   - 让它画一张图：先收到回执，稍后主动推送结果与图片，`/jobs` 能查到该任务。
+   - 建一个 2 分钟提醒：到点收到消息。
+   - 在升级前聊过的会话里续问一句：正常回复（上下文异常就发 `/reset`）。
+
+   做完再看日志：
 
    ```bash
    journalctl -u gnk48-bot --since "15 min ago" --no-pager | tail -n 30
    uv run python scripts/log_view.py --level WARNING --since 1h
-   # 预期：无异常报错；无知识库原文件缺失或启动断言告警
+   # 预期：没有异常报错，没有“知识库原文件不存在”告警
    ```
 
-   在 QQ（及网页端）逐项验证：
-   - 发 `/whoami`：预期显示“云端沙箱（Modal）”。
-   - 问一道知识库题、一条路线：预期直接回答并带具体数字/内容。
-   - 让它画一张图：预期先收到回执，稍后主动推送结果与图片，`/jobs` 能查到该任务。
-   - 建一个 2 分钟提醒：预期到点收到提醒消息。
-   - 打开升级前的旧会话续问一句：预期正常回复（若出现上下文异常，发 `/reset` 重置该会话）。
-
-7. **回退**：如果验收异常，直接运行：
+7. **回退**：验收异常时运行
 
    ```bash
    cd /home/ubuntu/gnk48-agent
    deploy/cloud/rollback.sh
-   # 预期：回到 last_good_commit，自动重建对应提交的前端 web/dist/ 并重启服务（构建失败仅告警、不影响启动）。
+   # 预期：回到 last_good_commit，重建对应版本的 web/dist/ 并重启服务（构建失败只告警）
    ```
 
-   `storage/jobs.db` 与 `storage/job_files/` 留着无害，不需要删除。
+   - “将回退到”的提交不是第 1 步记下的那个时（比如更新跑过两次），选 N 取消，改用 `deploy/cloud/rollback.sh <第 1 步的提交号>`。
+   - `storage/jobs.db`、`storage/job_files/` 留着无害。
+   - 回退后不要直接再跑 `update.sh`：没有新提交时它会把代码切回新版、报“已是最新”却不重启。等修复提交推到 `main` 后再跑；那次记下的默认回退点是出问题的版本，要回到升级前仍须显式给提交号。
+   - 第 5 步走旧仓库那段、且还没执行接 `main` 的命令就回退了的话，修复后仍按那段执行（`git branch old-main` 那行跳过）。
 
-8. **定时备份提醒**：`deploy/cloud/backup.sh` 会停服务；每周定时备份触发时，正在执行的后台任务会被标为失败并通知用户。
+8. **定时备份提醒**：`deploy/cloud/backup.sh` 会停服务；每周定时备份时正在执行的后台任务会被标为失败并通知用户。
 
 **备份：** `deploy/cloud/backup.sh [--keep N] [--dir DIR]`。冷备份 `storage/`（排除 `browser_profile` 与 `outbox_debug`，不含 `.env`），默认放 `/home/ubuntu/gnk48-data/backups`，权限 600，只保留最新 8 个。服务在跑就先停、打包完自动启动（原本没在跑就不碰它）。每周一次的 crontab 示例（`crontab -e` 里加这一行；备份会短暂停服务，选低峰时间）：
 
@@ -583,7 +605,7 @@ uv run python scripts/build_modal_image.py --name gnk48-python-ds:v3 --check-onl
 
 **回退文件交付：** 在 `.env` 里写 `MODAL_IMAGE_NAME=gnk48-python-ds:v1` 与 `CLOUD_FILE_DELIVERY_ENABLED=false`，再 `sudo systemctl restart gnk48-bot`。两项要一起改：v1 镜像里没有 pandoc 与 `/opt/delivery/`，不关开关的话提示词会声称有这些能力。只想停掉文件交付、镜像不动，就只加 `CLOUD_FILE_DELIVERY_ENABLED=false`。开关关闭后，主管与 CodeAgent 的提示词、文件清单块都逐字回到引入文件交付之前的样子。
 
-**文件交付的调参**都在 `.env` 里，不用改代码：真机发现某个后缀被 QQ 拒收就加进 `DELIVERY_DENY_EXTS`；被动回复次数不够就调小 `QQ_PASSIVE_REPLY_LIMIT`（文件数最多是它减 1）；单个文件太大发不出去就调小 `DELIVERY_MAX_FILE_MB`。各项默认值与含义见根目录 README 的 2.16。
+**文件交付的调参**都在 `.env` 里，不用改代码：真机发现某个后缀被 QQ 拒收就加进 `DELIVERY_DENY_EXTS`；被动回复次数不够就调小 `QQ_PASSIVE_REPLY_LIMIT`（文件数最多是它减 1）；单个文件太大发不出去就调小 `DELIVERY_MAX_FILE_MB`。各项默认值与含义见根目录 `.env.example`。
 
 磁盘与内存巡检：
 
@@ -598,7 +620,7 @@ docker stats --no-stream gnk48-neo4j gnk48-mysql
 
 ### 网页入口与 Cloudflare Tunnel
 
-线上网页聊天通过 Cloudflare Tunnel 出站接入，**不装 Caddy、不开放公网 80/443 端口、也不挂 Cloudflare Access**（鉴权由应用自身的 `/web` 一次性登录码与 `__Host-gnk48_web` Cookie 承担，见根目录 `README.md` 2.19 与 `docs/web_api_v1.md`）。
+线上网页聊天通过 Cloudflare Tunnel 出站接入，**不装 Caddy、不开放公网 80/443 端口、也不挂 Cloudflare Access**（鉴权由应用自身的 `/web` 一次性登录码与 `__Host-gnk48_web` Cookie 承担，见根目录 `README.md` 2.6 与 `docs/web_api_v1.md`）。
 
 - **容器与网络**：独立容器 `gnk48-cloudflared`，使用 `--network host` 直接回环转发到本机 `http://127.0.0.1:8080`（bot 默认监听 `127.0.0.1:8080`）。
 - **Token 文件**：`/home/ubuntu/gnk48-data/cloudflared.env`，仅含一行 `TUNNEL_TOKEN=<真实 token>`，权限 `600`。**严禁把真实 token 写进仓库、命令历史或截图**；它也不进 `backup.sh` 的备份，请另存密码管理器。
